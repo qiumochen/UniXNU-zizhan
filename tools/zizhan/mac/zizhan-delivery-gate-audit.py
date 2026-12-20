@@ -435,6 +435,70 @@ def audit_wave_obs15_16(wave_dir: Path) -> dict[str, Any]:
     if not cc_p2_ok:
         failures.append(f"wave1_obs15_16:cc_p2_media_diff_failed:diff={p2_diff},nonblack_pct={p2_nb}")
 
+    # 5b. Phase 101A Gate #7 anti-false-green checks (when present in summary.json)
+    boot_ori = summary.get("boot_orient_status")
+    if isinstance(boot_ori, dict):
+        boot_ok = boot_ori.get("locked") == 0 and boot_ori.get("active_ori") == 4
+        for wk in ("home_ori", "sb_ori"):
+            wv = boot_ori.get(wk)
+            if wv is not None and int(wv) > 0 and int(wv) != 4:
+                boot_ok = False
+        checks["boot_orient_native_wori4"] = {"ok": boot_ok, "status": boot_ori}
+        if not boot_ok:
+            failures.append(f"wave1_obs15_16:boot_orient_not_upright_wori4:{boot_ori}")
+
+    cc_p1_st = summary.get("cc_first_pull_p1_status")
+    if isinstance(cc_p1_st, dict):
+        cc_st_ok = cc_p1_st.get("cc_state") == 2
+        checks["cc_first_pull_state"] = {"ok": cc_st_ok, "cc_state": cc_p1_st.get("cc_state")}
+        if not cc_st_ok:
+            failures.append(f"wave1_obs15_16:cc_first_pull_state_not_2:{cc_p1_st.get('cc_state')}")
+
+    cc_dis_st = summary.get("cc_after_dismiss_status")
+    if isinstance(cc_dis_st, dict):
+        cc_dis_ok = cc_dis_st.get("cc_state") == 0
+        checks["cc_after_dismiss_state"] = {"ok": cc_dis_ok, "cc_state": cc_dis_st.get("cc_state")}
+        if not cc_dis_ok:
+            failures.append(f"wave1_obs15_16:cc_after_dismiss_state_not_0:{cc_dis_st.get('cc_state')}")
+
+    obs_klog = summary.get("obs15_16_klog")
+    if isinstance(obs_klog, dict):
+        hooks_ok = int(obs_klog.get("cc_hooks_installed") or 0) == 4
+        prewarm_ok = bool(obs_klog.get("cc_prewarm_complete"))
+        slpi_live = obs_klog.get("slpi_live_accel")
+        slpi_ok = True if slpi_live is None else (isinstance(slpi_live, dict) and bool(slpi_live.get("ok")))
+        klog_gate_ok = hooks_ok and prewarm_ok and slpi_ok
+        checks["obs15_16_klog_gate7"] = {
+            "ok": klog_gate_ok,
+            "cc_hooks_installed": obs_klog.get("cc_hooks_installed"),
+            "cc_prewarm_complete": prewarm_ok,
+            "slpi_live_ok": slpi_ok,
+        }
+        if not hooks_ok:
+            failures.append(f"wave1_obs15_16:cc_hooks_not_4:{obs_klog.get('cc_hooks_installed')}")
+        if not prewarm_ok:
+            failures.append("wave1_obs15_16:cc_prewarm_not_complete")
+        if not slpi_ok:
+            failures.append(f"wave1_obs15_16:slpi_live_accel_unhealthy:{slpi_live}")
+
+    cc_4way = summary.get("cc_4way_checks")
+    if isinstance(cc_4way, list):
+        by_ori = {int(x["ori"]): x for x in cc_4way if isinstance(x, dict) and x.get("ori") in (1, 2, 3, 4)}
+        bad_4way: list[str] = []
+        for req_o in (4, 1, 3, 2):
+            ent = by_ori.get(req_o)
+            if ent is None:
+                bad_4way.append(f"missing:{req_o}")
+                continue
+            px = ent.get("pixels") if isinstance(ent.get("pixels"), dict) else {}
+            ps = ent.get("pull_status") if isinstance(ent.get("pull_status"), dict) else {}
+            ds = ent.get("dismiss_status") if isinstance(ent.get("dismiss_status"), dict) else {}
+            if not px.get("page1_visible") or ps.get("active_ori") != req_o or ps.get("cc_state") != 2 or ds.get("cc_state") != 0:
+                bad_4way.append(f"ori{req_o}:vis={px.get('page1_visible')},act={ps.get('active_ori')},cc={ps.get('cc_state')},dis={ds.get('cc_state')}")
+        checks["cc_4way_pull"] = {"ok": len(bad_4way) == 0, "bad": bad_4way}
+        if bad_4way:
+            failures.append(f"wave1_obs15_16:cc_4way_failed:{','.join(bad_4way)}")
+
     # 6. Doctor 0/12 redlines
     if doctor is not None:
         doc_st = _extract_redline_status(doctor)
@@ -968,20 +1032,55 @@ def audit_wave_cam(
     }
 
 
-def audit_out_dir(out_dir: Path, *, freeze_since: str = "2026-12-16") -> dict[str, Any]:
+APPROVED_ATTENDED_MANIFESTS: tuple[str, ...] = (
+    "DELIVERY_MANIFEST.json",
+    "PONG_BUILD_RESULT.json",
+    "build.json",
+)
+
+
+def _find_valid_attended_manifest(entry: Path) -> str | None:
+    """Return the matched canonical manifest filename if `entry` is a directory with valid non-empty JSON."""
+    if not entry.is_dir():
+        return None
+    for rel in APPROVED_ATTENDED_MANIFESTS:
+        mp = entry / rel
+        if not mp.is_file():
+            continue
+        try:
+            raw = mp.read_text(encoding="utf-8").strip()
+            if not raw:
+                continue
+            parsed = json.loads(raw)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(parsed, dict) and len(parsed) > 0:
+            return rel
+    return None
+
+
+def audit_out_dir(
+    out_dir: Path,
+    *,
+    freeze_since: str = "2026-12-16",
+    allowed_attended: list[str] | set[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
     """Check an output directory for unauthorized post-freeze `*-attended` packages."""
     out_dir = Path(out_dir)
+    allow_set = {str(x).strip() for x in (allowed_attended or []) if str(x).strip()}
     if not out_dir.is_dir():
         return {
             "ok": False,
             "dir_name": out_dir.name,
             "freeze_since": freeze_since,
+            "approved_historical_attended": [],
             "unauthorized_attended_packages": [],
             "legacy_pre_freeze_attended_count": 0,
             "blocking_failures": [f"out_dir:missing_directory:{out_dir.name}"],
         }
 
     cutoff_ts = datetime.strptime(freeze_since, "%Y-%m-%d").timestamp()
+    approved_historical: list[dict[str, Any]] = []
     unauthorized: list[dict[str, Any]] = []
     legacy_count = 0
 
@@ -1000,6 +1099,25 @@ def audit_out_dir(out_dir: Path, *, freeze_since: str = "2026-12-16") -> dict[st
         is_post_freeze_time = mtime >= cutoff_ts
         is_post_freeze_name = bool(RE_POST_FREEZE_TAG.search(name))
         if is_post_freeze_time or is_post_freeze_name:
+            if name in allow_set:
+                manifest_name = _find_valid_attended_manifest(entry)
+                if manifest_name is not None:
+                    approved_historical.append(
+                        {
+                            "name": name,
+                            "mtime": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                            "manifest": manifest_name,
+                        }
+                    )
+                    continue
+                unauthorized.append(
+                    {
+                        "name": name,
+                        "mtime": datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M:%S"),
+                        "reason": "allowlisted_missing_valid_manifest",
+                    }
+                )
+                continue
             unauthorized.append(
                 {
                     "name": name,
@@ -1022,6 +1140,7 @@ def audit_out_dir(out_dir: Path, *, freeze_since: str = "2026-12-16") -> dict[st
         "ok": len(failures) == 0,
         "dir_name": out_dir.name,
         "freeze_since": freeze_since,
+        "approved_historical_attended": approved_historical,
         "unauthorized_attended_packages": unauthorized,
         "legacy_pre_freeze_attended_count": legacy_count,
         "blocking_failures": failures,
@@ -1035,6 +1154,7 @@ def audit_delivery_gate(
     wave_cam: Path | None = None,
     out_dir: Path | None = None,
     freeze_since: str = "2026-12-16",
+    allowed_attended: list[str] | set[str] | tuple[str, ...] | None = None,
     audio_timeline_mod: Any = None,
 ) -> dict[str, Any]:
     """Run complete read-only Carbon delivery-gate machine audit across all supplied waves."""
@@ -1043,7 +1163,11 @@ def audit_delivery_gate(
     w1 = audit_wave_obs15_16(wave_obs15_16)
     w2 = audit_wave_delivery(wave_delivery, audio_timeline_mod=tl_mod)
     w3 = audit_wave_cam(wave_cam, audio_timeline_mod=tl_mod) if wave_cam is not None else None
-    out_rep = audit_out_dir(out_dir, freeze_since=freeze_since) if out_dir is not None else None
+    out_rep = (
+        audit_out_dir(out_dir, freeze_since=freeze_since, allowed_attended=allowed_attended)
+        if out_dir is not None
+        else None
+    )
 
     blocking_failures: list[str] = []
     blocking_failures.extend(w1["blocking_failures"])
@@ -1124,6 +1248,7 @@ def format_audit_text(report: dict[str, Any]) -> str:
         lines.append(
             f"\n[out_dir_audit] {out_rep.get('dir_name')} -> {st} "
             f"(freeze_since={out_rep.get('freeze_since')}, "
+            f"approved_historical={len(out_rep.get('approved_historical_attended') or [])}, "
             f"unauthorized={len(out_rep.get('unauthorized_attended_packages') or [])}, "
             f"legacy_pre_freeze={out_rep.get('legacy_pre_freeze_attended_count')})"
         )
@@ -1172,6 +1297,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="YYYY-MM-DD cutoff date for attended package freeze check (default: 2026-12-16).",
     )
     ap.add_argument(
+        "--allow-attended",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help=(
+            "Repeatable exact directory name of a previously gate-signed historical *-attended "
+            "package to exempt in --out-dir (still requires a valid non-empty JSON manifest)."
+        ),
+    )
+    ap.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output.",
@@ -1188,6 +1323,7 @@ def main(argv: list[str] | None = None) -> int:
         wave_cam=args.wave_cam,
         out_dir=args.out_dir,
         freeze_since=args.freeze_since,
+        allowed_attended=args.allow_attended,
     )
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))

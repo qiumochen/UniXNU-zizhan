@@ -98,17 +98,20 @@ HEAVY_APP_SLUGS: frozenset[str] = frozenset(
     {"bilibili", "xhs", "kumone", "senplayer", "wechat", "photos"}
 )
 
-# Phase 89 C3: Heavy cold-launch apps (e.g. WeChat took 20.4s in Gate #3) poll until non-black
-# up to max_s instead of failing at 9.0s while still booting.
-COLD_POLL_MAX_S: dict[str, float] = {"wechat": 24.0}
+# Phase 89 C3 + Phase 101G: Heavy / CoreData cold-launch apps poll until non-black up to max_s
+# (WeChat took 20.4s in Gate #3; Notes rendered dark split-view chrome at 5.0s before list load in Gate #8).
+COLD_POLL_MAX_S: dict[str, float] = {"wechat": 24.0, "notes": 15.0}
 COLD_POLL_STEP_S: float = 2.5
 # Interior 3-column split-view non-black gate (y in [5%, 95%], excluding status/home bars):
 # Gate #3 Contacts.app dark empty split-view measured col0=(0.0595, 4.51) vs WeChat black=(0.0, 0.0).
 SPLIT_COL_NONBLACK_RATIO_MIN: float = 0.045
 SPLIT_COL_MEAN_LUMA_MIN: float = 2.5
 
-# 25-degree SLPI tilt vector locking unfolded inner panel into calibrated wori=1
-# (matches run-wave-obs15-16.py ccw90_25deg verified [4,1,3,2,4]; restored to auto before fold/sleep)
+# Phase 101A Gate #7: Unfolded MIX Fold 2 inner panel physical upright orientation is wori=4
+# (camera bar top, USB-C bottom; 25-deg upright tilt SLPI vector (0, +4145, +8888)).
+# Delivery gate verifies native cold-boot active_ori == 4 BEFORE applying WORI1_ACCEL_OVERRIDE
+# solely for the legacy pixel-measured wori=1 tap fixtures below (restored to auto before fold/sleep).
+WORI4_ACCEL_OVERRIDE: tuple[int, int, int] = (0, 4145, 8888)
 WORI1_ACCEL_OVERRIDE: tuple[int, int, int] = (4145, 0, 8888)
 
 # SpringBoard two-button system alert (1080x958 scale=2 wori=1) dismiss hotzones:
@@ -231,6 +234,7 @@ RE_ORIENT_STATUS = re.compile(
     r"Zizhan scene18:\s+(?:orient-status|boot orient state)\s+"
     r"locked=(-?\d+)\s+lock_ori=(-?\d+)\s+active_ori=(-?\d+)"
     r"(?:\s+cc_state=(-?\d+))?(?:\s+healed=(\d+))?(?:\s+fold_flag=(\d+))?"
+    r"(?:\s+home_ori=(-?\d+))?(?:\s+sb_ori=(-?\d+))?(?:\s+cc_ori=(-?\d+))?"
 )
 
 
@@ -1546,6 +1550,149 @@ def is_bili_feed_ready(
     }
 
 
+def detect_home_bar_orientation(
+    path: Path,
+    *,
+    expected_ori: int = 1,
+    min_contrast: float = 60.0,
+) -> dict[str, Any]:
+    """Detect which screen edge carries the iPadOS Home Indicator pill to catch 90-deg sideways apps.
+
+    On a 1080x958 inner panel calibrated to wori=1, the Home Bar is a centered uniform pill along
+    the bottom edge. When an app twists 90 degrees sideways (e.g. OBS-14 Bilibili rotating to
+    ori=3/4 while SpringBoard is at wori=1), the Home Bar appears vertically along the left or
+    right edge even though physical PNG dimensions remain 1080x958.
+    """
+    expected_edge_map = {1: "bottom", 2: "top", 3: "left", 4: "right"}
+    expected_edge = expected_edge_map.get(int(expected_ori), "bottom")
+    perp_edges = ("left", "right") if expected_edge in ("bottom", "top") else ("top", "bottom")
+    try:
+        w, h, rgb = decode_png_rgb(Path(path))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"decode_error:{exc}",
+            "expected_ori": int(expected_ori),
+            "expected_edge": expected_edge,
+            "edge": "unknown",
+            "scores": {},
+            "sideways_detected": False,
+            "upright_ok": False,
+        }
+    if w < 100 or h < 100:
+        return {
+            "ok": False,
+            "error": f"too_small:{w}x{h}",
+            "expected_ori": int(expected_ori),
+            "expected_edge": expected_edge,
+            "edge": "unknown",
+            "scores": {},
+            "sideways_detected": False,
+            "upright_ok": False,
+        }
+
+    def _lum(off: int) -> float:
+        return 0.299 * rgb[off] + 0.587 * rgb[off + 1] + 0.114 * rgb[off + 2]
+
+    def _scan_horiz(y0: int, y1: int) -> tuple[float, int]:
+        cx0, cx1 = int(round(0.40 * w)), int(round(0.60 * w))
+        wl0, wl1 = int(round(0.22 * w)), int(round(0.34 * w))
+        wr0, wr1 = int(round(0.66 * w)), int(round(0.78 * w))
+        best = (0.0, -1)
+        for y in range(max(0, y0), min(h, y1)):
+            row = y * w * 3
+            c = [_lum(row + x * 3) for x in range(cx0, cx1)]
+            if not c:
+                continue
+            c_avg = sum(c) / len(c)
+            c_std = (sum((v - c_avg) ** 2 for v in c) / len(c)) ** 0.5
+            if c_std > 12.0:
+                continue
+            wings = [_lum(row + x * 3) for x in range(wl0, wl1)] + [_lum(row + x * 3) for x in range(wr0, wr1)]
+            w_avg = sum(wings) / max(1, len(wings))
+            contrast = abs(w_avg - c_avg)
+            if contrast > best[0]:
+                best = (contrast, y)
+        return round(best[0], 1), best[1]
+
+    def _scan_vert(x0: int, x1: int) -> tuple[float, int]:
+        cy0, cy1 = int(round(0.35 * h)), int(round(0.65 * h))
+        wt0, wt1 = int(round(0.12 * h)), int(round(0.24 * h))
+        wb0, wb1 = int(round(0.76 * h)), int(round(0.88 * h))
+        best = (0.0, -1)
+        for x in range(max(0, x0), min(w, x1)):
+            c = [_lum((y * w + x) * 3) for y in range(cy0, cy1)]
+            if not c:
+                continue
+            c_avg = sum(c) / len(c)
+            c_std = (sum((v - c_avg) ** 2 for v in c) / len(c)) ** 0.5
+            if c_std > 12.0:
+                continue
+            wings = [_lum((y * w + x) * 3) for y in range(wt0, wt1)] + [_lum((y * w + x) * 3) for y in range(wb0, wb1)]
+            w_avg = sum(wings) / max(1, len(wings))
+            contrast = abs(w_avg - c_avg)
+            if contrast > best[0]:
+                best = (contrast, x)
+        return round(best[0], 1), best[1]
+
+    margin_y = max(18, int(round(0.025 * h)))
+    margin_x = max(18, int(round(0.025 * w)))
+    raw_scores = {
+        "bottom": _scan_horiz(h - margin_y, h - 2),
+        "top": _scan_horiz(2, margin_y),
+        "left": _scan_vert(2, margin_x),
+        "right": _scan_vert(w - margin_x, w - 2),
+    }
+    scores = {k: v[0] for k, v in raw_scores.items()}
+    best_edge = max(scores, key=lambda k: scores[k])
+    best_score = scores[best_edge]
+    detected_edge = best_edge if best_score >= min_contrast else "none"
+    expected_score = scores[expected_edge]
+    sideways_score = max(scores[perp_edges[0]], scores[perp_edges[1]])
+    sideways_detected = sideways_score >= min_contrast and sideways_score > expected_score * 1.5
+    upright_ok = (not sideways_detected) and (detected_edge in ("none", expected_edge))
+    return {
+        "ok": True,
+        "expected_ori": int(expected_ori),
+        "expected_edge": expected_edge,
+        "edge": detected_edge,
+        "scores": scores,
+        "sideways_detected": sideways_detected,
+        "upright_ok": upright_ok,
+    }
+
+
+def evaluate_bilibili_upright_orientation(
+    feed_info: dict[str, Any],
+    feed_path: Path,
+    play_paths: Sequence[Path] = (),
+    *,
+    expected_ori: int = 1,
+) -> dict[str, Any]:
+    """Combine physical PNG aspect ratio with pixel-level Home Bar orientation anti-sideways check."""
+    bili_aspect = float(feed_info.get("aspect_ratio") or 0.0)
+    aspect_ok = 1.00 <= bili_aspect <= 1.25 and bool(feed_info.get("ok"))
+    feed_orient = detect_home_bar_orientation(feed_path, expected_ori=expected_ori)
+    play_orient: dict[str, Any] | None = None
+    if play_paths:
+        play_orient = detect_home_bar_orientation(play_paths[-1], expected_ori=expected_ori)
+    sideways_detected = bool(feed_orient.get("sideways_detected")) or bool(
+        play_orient and play_orient.get("sideways_detected")
+    )
+    orient_ok = bool(feed_orient.get("upright_ok")) and (
+        True if play_orient is None else bool(play_orient.get("upright_ok"))
+    )
+    return {
+        "expected_ori": int(expected_ori),
+        "aspect_ok": aspect_ok,
+        "sideways_detected": sideways_detected,
+        "orient_ok": orient_ok,
+        "upright_aspect_ok": aspect_ok and orient_ok and not sideways_detected,
+        "feed": feed_orient,
+        "play": play_orient,
+    }
+
+
 def _file_sha256_full(path: Path) -> str:
     """Return full 64-hex SHA-256 of a file, or empty string if missing."""
     try:
@@ -1807,7 +1954,7 @@ def parse_last_orient_status(klog_text: str) -> dict[str, int] | None:
     if not matches:
         return None
     m = matches[-1]
-    return {
+    rec: dict[str, int] = {
         "locked": int(m.group(1)),
         "lock_ori": int(m.group(2)),
         "active_ori": int(m.group(3)),
@@ -1815,6 +1962,13 @@ def parse_last_orient_status(klog_text: str) -> dict[str, int] | None:
         "healed": int(m.group(5)) if m.group(5) is not None else 0,
         "fold_flag": int(m.group(6)) if m.group(6) is not None else -1,
     }
+    if m.group(7) is not None:
+        rec["home_ori"] = int(m.group(7))
+    if m.group(8) is not None:
+        rec["sb_ori"] = int(m.group(8))
+    if m.group(9) is not None:
+        rec["cc_ori"] = int(m.group(9))
+    return rec
 
 
 def extract_expected_bundle_id(target: str) -> str:
@@ -2258,9 +2412,22 @@ def evaluate_delivery_gate_verdict(
     crash_triage_rc: int,
     crash_triage_report: dict[str, Any],
     require_cam_ife0_lock: bool = False,
+    boot_orient_status: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute strict quantitative PASS/FAIL verdict across every delivery gate pillar."""
     reasons: list[str] = []
+
+    # Phase 101A Gate #7: When live boot_orient_status is provided (always passed in main()),
+    # unfolded cold boot BEFORE any op=accel must natively unlock & land upright wori=4.
+    if boot_orient_status is not None:
+        if boot_orient_status.get("locked") != 0:
+            reasons.append(f"boot_orient_locked:{boot_orient_status}")
+        if boot_orient_status.get("active_ori") != 4:
+            reasons.append(f"boot_orient_not_upright_wori4:{boot_orient_status}")
+        for wk in ("home_ori", "sb_ori"):
+            wv = boot_orient_status.get(wk)
+            if wv is not None and int(wv) > 0 and int(wv) != 4:
+                reasons.append(f"boot_orient_window_mismatch:{wk}={wv}")
 
     apps_total = int(apps_18_report.get("total") or 0)
     apps_ok = int(apps_18_report.get("nonblack_ok") or 0)
@@ -2301,6 +2468,13 @@ def evaluate_delivery_gate_verdict(
         reasons.append(
             f"bilibili_video_no_motion:pairs={bili_motion.get('moving_pairs')},"
             f"diff={bili_motion.get('max_mean_abs_diff')},psnr={bili_motion.get('min_psnr_db')}{bili_extra}"
+        )
+    bili_orient_check = bilibili_av.get("orientation_check")
+    if isinstance(bili_orient_check, dict) and bili_orient_check.get("sideways_detected"):
+        reasons.append(
+            f"bilibili_sideways_90deg:feed_edge={(bili_orient_check.get('feed') or {}).get('edge')},"
+            f"play_edge={(bili_orient_check.get('play') or {}).get('edge')},"
+            f"expected_ori={bili_orient_check.get('expected_ori')}"
         )
     if not bilibili_av.get("upright_aspect_ok", False):
         reasons.append("bilibili_aspect_ratio_invalid")
@@ -3165,9 +3339,14 @@ def main(argv: list[str] | None = None) -> int:
             )
             bili_motion_retry["attempt"] = 2
             bili_motion = bili_motion_retry
-        bili_aspect = float(bili_feed_info.get("aspect_ratio") or 0.0)
-        # Inner panel scale=2 upright geometry is 1080x958 (aspect 1.127)
-        upright_aspect_ok = 1.00 <= bili_aspect <= 1.25 and bool(bili_feed_info.get("ok"))
+        bili_expected_ori = int((cal_orient or {}).get("active_ori") or 1)
+        bili_orient_check = evaluate_bilibili_upright_orientation(
+            bili_feed_info,
+            p_bili_feed,
+            bili_frames,
+            expected_ori=bili_expected_ori,
+        )
+        upright_aspect_ok = bool(bili_orient_check["upright_aspect_ok"])
         # Exit Bilibili video player via '<' back button BEFORE key home so IJKPlayer stops
         # background audio (UIBackgroundModes: audio) and flushes ZIZHAN_AUDIO_DAEMON StopIO PCM
         _tap_scale2(host, BILI_PLAYER_CENTER_TAP)
@@ -3192,6 +3371,7 @@ def main(argv: list[str] | None = None) -> int:
             "feed_shot": bili_feed_info,
             "feed_ready": feed_ready,
             "upright_aspect_ok": upright_aspect_ok,
+            "orientation_check": bili_orient_check,
             "motion": bili_motion,
             "stage_klog": bili_stage_klog,
         }
@@ -3420,6 +3600,7 @@ def main(argv: list[str] | None = None) -> int:
             crash_triage_rc=tri_rc,
             crash_triage_report=tri_obj,
             require_cam_ife0_lock=require_ife0,
+            boot_orient_status=boot_orient or {},
         )
         summary["delivery_gate_verdict"] = verdict
     except Exception as exc:

@@ -143,6 +143,48 @@ int main(void)
     assert(zizhan_cc_needs_container_repair(1.0, 1.0, 0.0, 0.0, 1.0, 0.0, -40.0) == 1);
     assert(zizhan_cc_needs_container_repair(1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0) == 0);
 
+    /* 13. Phase 101A (OBS-15): SpringBoard cold-boot upright seed & device/home vs active split-brain sync. */
+    /* Cold boot unfolded unlocked: active=1, dev=0/5/4 -> seed target 4 */
+    assert(zizhan_sb_orient_sync_target(1, 0, 0, 0, 1, 1, 1, 0) == 4);
+    assert(zizhan_sb_orient_sync_target(1, 0, 0, 5, 1, 1, 1, 0) == 4);
+    assert(zizhan_sb_orient_sync_target(1, 0, 0, 4, 1, 1, 1, 0) == 4);
+    /* Once boot_seed_done=1 and user tilted device to 1, do not force back to 4 */
+    assert(zizhan_sb_orient_sync_target(1, 0, 0, 1, 1, 1, 1, 1) == 0);
+    /* Split-brain (SBHomeScreenWindow=4 while activeInterfaceOrientation=1): sync active -> 4 */
+    assert(zizhan_sb_orient_sync_target(1, 0, 0, 4, 1, 4, 1, 1) == 4);
+    assert(zizhan_sb_orient_sync_target(1, 0, 0, 5, 1, 4, 1, 1) == 4);
+    /* Device=3 while home=1 and active=1 (home visible): sync active -> 3 */
+    assert(zizhan_sb_orient_sync_target(1, 0, 0, 3, 1, 1, 1, 1) == 3);
+    /* Foreground app active (home_win_visible=0) after boot seed: never hijack app orientation */
+    assert(zizhan_sb_orient_sync_target(1, 0, 0, 4, 1, 4, 0, 1) == 0);
+    /* Folded outer screen, user orientation lock, or rollback switch disabled -> strictly 0 */
+    assert(zizhan_sb_orient_sync_target(1, 1, 0, 4, 1, 4, 1, 0) == 0);
+    assert(zizhan_sb_orient_sync_target(1, 0, 1, 4, 1, 4, 1, 0) == 0);
+    assert(zizhan_sb_orient_sync_target(0, 0, 0, 4, 1, 4, 1, 0) == 0);
+
+    /* 14. Phase 101A (OBS-14 alignment): Bilibili wide inner screen orientation mask. */
+    assert(zizhan_bili_effective_orient_mask(0x2UL, 1, 0) == 0x1eUL);
+    assert(zizhan_bili_effective_orient_mask(0x18UL, 1, 0) == 0x1eUL);
+    assert(zizhan_bili_effective_orient_mask(0x2UL, 1, 1) == 0x2UL);
+    assert(zizhan_bili_effective_orient_mask(0x18UL, 1, 1) == 0x2UL);
+    assert(zizhan_bili_effective_orient_mask(0x2UL, 0, 0) == 0x2UL);
+
+    /* Phase 101F: bili-universal landscape-only geometry request suppression truth table */
+    assert(zizhan_bili_should_suppress_geom_mask(0x18UL, 1) == 1);
+    assert(zizhan_bili_should_suppress_geom_mask(0x08UL, 1) == 1);
+    assert(zizhan_bili_should_suppress_geom_mask(0x10UL, 1) == 1);
+    assert(zizhan_bili_should_suppress_geom_mask(0x02UL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x04UL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x06UL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x1aUL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x1cUL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x1eUL, 1) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x00UL, 1) == 0);
+    /* Folded outer screen (on_wide_inner == 0): never suppress */
+    assert(zizhan_bili_should_suppress_geom_mask(0x18UL, 0) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x08UL, 0) == 0);
+    assert(zizhan_bili_should_suppress_geom_mask(0x10UL, 0) == 0);
+
     printf("PASS scene-orient18\n");
     return 0;
 }

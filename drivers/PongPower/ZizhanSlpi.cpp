@@ -476,8 +476,10 @@ void snsEvent(const uint8_t *d, uint32_t n) {
           raw[1] = __atomic_load_n(&gAccelOverrideRaw[1], __ATOMIC_ACQUIRE);
           raw[2] = __atomic_load_n(&gAccelOverrideRaw[2], __ATOMIC_ACQUIRE);
         }
+        const int accel_lid = (zizhan_outer_lid_closed && zizhan_outer_lid_closed() != 0) ? 1 : 0;
+        const uint32_t accel_imu_rot = zizhan_slpi_sensors::effective_imu_rot(gImuRot, accel_lid);
         int32_t v[3] = {};
-        zizhan_slpi_sensors::rotate_imu_axes(raw[0], raw[1], raw[2], gImuRot, v);
+        zizhan_slpi_sensors::rotate_imu_axes(raw[0], raw[1], raw[2], accel_imu_rot, v);
         if (gSlpiMode == 4) {
           // zizhan_accel_test=<s>: instead of the real reading, physical postures (+y upright, +x CCW, -y upside-down, -x CW)
           // in SLPI coordinates rotated by gImuRot, <s> seconds each, to see iPadOS rotate while it lies on a desk
@@ -489,7 +491,7 @@ void snsEvent(const uint8_t *d, uint32_t n) {
             static const int32_t held[4][3] = {{0, 9807, 0}, {9807, 0, 0}, {0, -9807, 0}, {-9807, 0, 0}};
             const unsigned phase = unsigned(nowMs() / 1000 / testS) % 4;
             zizhan_slpi_sensors::rotate_imu_axes(held[phase][0], held[phase][1], held[phase][2], gImuRot, v);
-          } else if (zizhan_outer_lid_closed && zizhan_outer_lid_closed() != 0) {
+          } else if (accel_lid != 0) {
             /* OUTER-04: Outer 1080x2520 cover scanout is natively upright portrait (wori=1). Force upright
              * portrait gravity (0, +9807, 0 -> HID y=-1g -> UIInterfaceOrientationPortrait=1) while folded;
              * unfolding immediately restores live gImuRot 4-way gravity auto-rotation on the 8.02" inner panel. */
@@ -499,9 +501,10 @@ void snsEvent(const uint8_t *d, uint32_t n) {
           }
           zizhan_sensor_post(16, v[0], v[1], v[2]);
         }
-        if (gAccelSamples++ < 20)
+        if (gAccelSamples++ < 20) {
           IOLog("ZIZHAN_SLPI: accel #%u x=%d y=%d z=%d rot(%u)=(%d,%d,%d) mm/s2 accuracy=%d\n",
-                gAccelSamples, raw[0], raw[1], raw[2], gImuRot, v[0], v[1], v[2], accuracy);
+                gAccelSamples, raw[0], raw[1], raw[2], accel_imu_rot, v[0], v[1], v[2], accuracy);
+        }
       } else if (msgId == 1025 && msg && gAlsFound && lo == gAlsLo && hi == gAlsHi) {
         PbIn s2 = {msg, msgLen, 0}; uint32_t f3, w3, l3; uint64_t v3; const uint8_t *p3;
         unsigned k = 0; int32_t accuracy = -1;

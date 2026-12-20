@@ -310,6 +310,8 @@ static size_t make_valid_4k_dylib(uint8_t *buf, size_t cap) {
     return signed_len;
 }
 
+static void test_phase101g_staged_fb_downsample(void);
+
 static void run_unit_tests(void) {
     /* 1. Constant-time token & bind-IP policy checks */
     const char *good = "0123456789abcdef0123456789abcdef";
@@ -478,6 +480,106 @@ static void run_unit_tests(void) {
         assert(zdbg_encode_image(tiny, 8u, 2u, 16u, false, 80, &out_len, &mime) == NULL && out_len == 0u);
         assert(zdbg_encode_image(tiny, 5000u, 2u, 20000u, false, 80, &out_len, &mime) == NULL && out_len == 0u);
     }
+    test_phase101g_staged_fb_downsample();
+}
+
+typedef struct {
+    const volatile uint8_t *va_seq[8];
+    uint32_t seq_vals[8];
+    uint32_t w;
+    uint32_t h;
+    uint32_t stride;
+    uint32_t idx;
+    uint32_t max_idx;
+    uint32_t sleep_calls;
+    uint32_t last_sleep_ms;
+} StageSnapMock;
+
+static uint32_t stage_mock_snap(void *ctx,
+                                const volatile uint8_t **va_out,
+                                uint32_t *w_out,
+                                uint32_t *h_out,
+                                uint32_t *stride_out) {
+    StageSnapMock *m = (StageSnapMock *)ctx;
+    uint32_t i = m->idx < m->max_idx ? m->idx : m->max_idx;
+    if (m->idx < m->max_idx) {
+        m->idx++;
+    }
+    if (va_out) {
+        *va_out = m->va_seq[i];
+    }
+    if (w_out) {
+        *w_out = m->w;
+    }
+    if (h_out) {
+        *h_out = m->h;
+    }
+    if (stride_out) {
+        *stride_out = m->stride;
+    }
+    return m->seq_vals[i];
+}
+
+static void stage_mock_sleep(void *ctx, uint32_t ms) {
+    StageSnapMock *m = (StageSnapMock *)ctx;
+    m->sleep_calls++;
+    m->last_sleep_ms = ms;
+}
+
+static void test_phase101g_staged_fb_downsample(void) {
+    /* 1. Staging eligibility bounds: scale=2 inner 1080x958 (~4.14 MiB) staged; scale=1 or >6 MiB falls back */
+    assert(zizhan_dbg_should_stage_frame(2u, 1080u * 4u, 958u) == 1);
+    assert(zizhan_dbg_should_stage_frame(4u, 540u * 4u, 479u) == 1);
+    assert(zizhan_dbg_should_stage_frame(2u, 540u * 4u, 1260u) == 1); /* outer scale=2 (~2.72 MiB) */
+    assert(zizhan_dbg_should_stage_frame(1u, 1080u * 4u, 958u) == 0);
+    assert(zizhan_dbg_should_stage_frame(2u, 2048u * 4u, 1024u) == 0); /* 8 MiB > 6 MiB */
+    assert(zizhan_dbg_should_stage_frame(2u, 0u, 958u) == 0);
+
+    uint8_t fb_a[16 * 12 * 4];
+    uint8_t fb_b[16 * 12 * 4];
+    for (unsigned i = 0; i < 16u * 12u; ++i) {
+        fb_a[i * 4u + 0u] = 10u; fb_a[i * 4u + 1u] = 20u; fb_a[i * 4u + 2u] = 30u; fb_a[i * 4u + 3u] = 255u;
+        fb_b[i * 4u + 0u] = 90u; fb_b[i * 4u + 1u] = 100u; fb_b[i * 4u + 2u] = 110u; fb_b[i * 4u + 3u] = 255u;
+    }
+    uint8_t stage[8 * 6 * 4];
+
+    /* 2. Stable on first pass: 1 attempt, 0 sleeps */
+    StageSnapMock m_ok = {
+        .va_seq = { fb_a },
+        .seq_vals = { 42u },
+        .w = 16u, .h = 12u, .stride = 64u, .idx = 0u, .max_idx = 0u
+    };
+    uint32_t attempts = 0u;
+    int stable = 0;
+    uint32_t seq = zizhan_dbg_downsample_staged(
+        stage, 6u, 32u, 2u, fb_a, 16u, 12u, 64u, 42u,
+        stage_mock_snap, &m_ok, stage_mock_sleep, &m_ok, &attempts, &stable);
+    assert(seq == 42u && attempts == 1u && stable == 1 && m_ok.sleep_calls == 0u);
+    assert(stage[0] == 10u && stage[1] == 20u && stage[2] == 30u && stage[3] == 255u);
+
+    /* 3. Mid-copy flip (seq 42->43, va fb_a->fb_b) retries once after 2 ms and captures clean fb_b */
+    StageSnapMock m_flip = {
+        .va_seq = { fb_b, fb_b, fb_b },
+        .seq_vals = { 43u, 43u, 43u },
+        .w = 16u, .h = 12u, .stride = 64u, .idx = 0u, .max_idx = 2u
+    };
+    seq = zizhan_dbg_downsample_staged(
+        stage, 6u, 32u, 2u, fb_a, 16u, 12u, 64u, 42u,
+        stage_mock_snap, &m_flip, stage_mock_sleep, &m_flip, &attempts, &stable);
+    assert(seq == 43u && attempts == 2u && stable == 1);
+    assert(m_flip.sleep_calls == 1u && m_flip.last_sleep_ms == 2u);
+    assert(stage[0] == 90u && stage[1] == 100u && stage[2] == 110u && stage[3] == 255u);
+
+    /* 4. Continuous flips cap strictly at 4 attempts (3 retries) and return last frame without hanging */
+    StageSnapMock m_busy = {
+        .va_seq = { fb_b, fb_a, fb_b, fb_a, fb_b, fb_a, fb_b },
+        .seq_vals = { 101u, 102u, 103u, 104u, 105u, 106u, 107u },
+        .w = 16u, .h = 12u, .stride = 64u, .idx = 0u, .max_idx = 6u
+    };
+    seq = zizhan_dbg_downsample_staged(
+        stage, 6u, 32u, 2u, fb_a, 16u, 12u, 64u, 100u,
+        stage_mock_snap, &m_busy, stage_mock_sleep, &m_busy, &attempts, &stable);
+    assert(attempts == 4u && stable == 0 && m_busy.sleep_calls == 3u && seq == 106u);
 }
 
 int main(int argc, char **argv) {

@@ -422,6 +422,106 @@ static inline void zizhan_dbg_downsample_bgra_row(uint8_t *dst_row,
     }
 }
 
+#define ZIZHAN_DBG_STAGE_MAX_BYTES (6u * 1024u * 1024u)
+#define ZIZHAN_DBG_STAGE_MAX_ATTEMPTS 4u
+
+static inline int zizhan_dbg_should_stage_frame(uint32_t scale, uint32_t out_stride, uint32_t out_h) {
+    if (scale < 2u || out_stride == 0u || out_h == 0u) {
+        return 0;
+    }
+    const size_t bytes = (size_t)out_stride * (size_t)out_h;
+    if (bytes / (size_t)out_h != (size_t)out_stride) {
+        return 0;
+    }
+    return (bytes <= ZIZHAN_DBG_STAGE_MAX_BYTES) ? 1 : 0;
+}
+
+typedef uint32_t (*zizhan_dbg_snap_fn)(void *ctx,
+                                       const volatile uint8_t **va_out,
+                                       uint32_t *w_out,
+                                       uint32_t *h_out,
+                                       uint32_t *stride_out);
+typedef void (*zizhan_dbg_sleep_fn)(void *ctx, uint32_t ms);
+
+/* Whole-frame BGRA downsample into caller-allocated `stage` buffer with zero copyout blocking.
+ * Rechecks snapshot (seq, va) after each tight pass; retries up to 3 times (4 attempts total)
+ * with 2 ms sleep if IOMFB flipped mid-copy, and always leaves a complete frame in `stage`. */
+static inline uint32_t zizhan_dbg_downsample_staged(uint8_t *stage,
+                                                    uint32_t out_h,
+                                                    uint32_t out_stride,
+                                                    uint32_t scale,
+                                                    const volatile uint8_t *init_va,
+                                                    uint32_t init_w,
+                                                    uint32_t init_h,
+                                                    uint32_t init_stride,
+                                                    uint32_t init_seq,
+                                                    zizhan_dbg_snap_fn snap_fn,
+                                                    void *snap_ctx,
+                                                    zizhan_dbg_sleep_fn sleep_fn,
+                                                    void *sleep_ctx,
+                                                    uint32_t *attempts_out,
+                                                    int *stable_out) {
+    const volatile uint8_t *va = init_va;
+    uint32_t cur_stride = init_stride;
+    uint32_t cur_seq = init_seq;
+    uint32_t attempts = 0u;
+    int stable = 0;
+
+    if (!stage || !va || out_h == 0u || out_stride == 0u) {
+        if (attempts_out) {
+            *attempts_out = 0u;
+        }
+        if (stable_out) {
+            *stable_out = 0;
+        }
+        return cur_seq;
+    }
+
+    for (uint32_t attempt = 0u; attempt < ZIZHAN_DBG_STAGE_MAX_ATTEMPTS; ++attempt) {
+        attempts = attempt + 1u;
+        for (uint32_t y = 0u; y < out_h; ++y) {
+            zizhan_dbg_downsample_bgra_row(stage + (size_t)y * (size_t)out_stride,
+                                           va, cur_stride, init_w, init_h, y, scale);
+        }
+        __atomic_thread_fence(__ATOMIC_ACQ_REL);
+        if (!snap_fn) {
+            stable = 1;
+            break;
+        }
+        const volatile uint8_t *va_after = NULL;
+        uint32_t w_after = 0u, h_after = 0u, stride_after = 0u;
+        const uint32_t seq_after = snap_fn(snap_ctx, &va_after, &w_after, &h_after, &stride_after);
+        if (seq_after == cur_seq && va_after == va) {
+            stable = 1;
+            break;
+        }
+        if (attempt + 1u >= ZIZHAN_DBG_STAGE_MAX_ATTEMPTS) {
+            break;
+        }
+        if (sleep_fn) {
+            sleep_fn(sleep_ctx, 2u);
+        }
+        const volatile uint8_t *va_next = NULL;
+        uint32_t w_next = 0u, h_next = 0u, stride_next = 0u;
+        const uint32_t seq_next = snap_fn(snap_ctx, &va_next, &w_next, &h_next, &stride_next);
+        if (!va_next || w_next != init_w || h_next != init_h ||
+            stride_next < init_w * 4u || stride_next > 16384u) {
+            break;
+        }
+        va = va_next;
+        cur_stride = stride_next;
+        cur_seq = seq_next;
+    }
+
+    if (attempts_out) {
+        *attempts_out = attempts;
+    }
+    if (stable_out) {
+        *stable_out = stable;
+    }
+    return cur_seq;
+}
+
 /* Hot-UI crash-rollback state machine shared by kern_exec.c and ASan host tests. */
 typedef struct {
     uint32_t state;               /* ZizhanHotUiMode: 0=stock, 1=confirmed, 2=trial */

@@ -1,28 +1,26 @@
 # 待人工验证清单
 
-> **✅ 2026-12-19 04:56 CST 永久 Carbon 交付门禁 #6 `DELIVERY_GATE_PASS` 正式解冻公告**：
-> - **永久「Carbon 全功能交付回归门禁」已通过**：独立 Carbon（`gemini-4-carbon`, `thought_level=high`）于 `2026-12-19 03:02–04:50 CST` 在冻结 `v63`/`v63-cam` 内核 + 机内活动 OS `fix-phase99a-safari-sync-uaf-v98-64g` 上完成三波次全功能回归与 **`54/54` 必审 PNG 逐帧目视终审 100% GREEN**，`zizhan-delivery-gate-audit.py` 输出 **`MACHINE_PASS`（`blocking_failures=0`, `out_dir_audit PASS unauthorized=0`）**，正式签发 **`DELIVERY_GATE_PASS`**（详见 [Carbon 门禁 #6 终审通过报告](2026-12-19-carbon-delivery-gate6-pass.md)）：
->   - [x] **Wave 1（`v63-cam`）`100% PASS`**：真实 `IMX766 C-PHY LOCKED ife0=1`（`WM24=['0x9f540000']`, `ov13b10_fallback=0`）、`18/18` App、Safari 立体声 `523,040` 帧 + 原生 B 站立体声 `779,821` 帧、`Camera→Photos`、外屏与深睡唤醒、`0/13` 红线、`blocking=0`（5× `SafariBookmarksSyncAgent error=3` 下零崩溃）。
->   - [x] **Wave 2（标准 `v63`）`100% PASS`**：`18/18` App、Safari 首轮直出非静音立体声 `475,416` 帧 + 原生 B 站正立立体声 `1,213,428` 帧、`Camera→Photos`、外屏与深睡唤醒（`saved_max=2047`）、`audio-timeline startio_healthy (5× StartIO PASS, 0× -66681)`、`0/13` 红线、`blocking=0`（7× `SafariBookmarksSyncAgent error=3` 下零崩溃）。
->   - [x] **Wave 3（`OBS-15/16` 专项）`100% PASS`**：25° 四向五步旋转 `[4,1,3,2,4]`、冷启首次下拉控制中心直落第 1 页（`white=6.493% / blue=2417`）、方向锁 `0->1->0`、第 2 页媒体大卡片（`diff=7.897`）、合盖锁 `1->0`、`0/13` 红线、`blocking=0`。
-> - **唯一解冻在场有声候选包**：仅解冻并登记下方 **1 枚**主在场候选包 `$ZIZHAN_SRC/out/delivery-20261219-v63-v98-attended/pong-xnu-initial.img`（已通过 `zizhan-pre-attended-smoke.py --require-delivery-unlock` 全三波次 `GO FOR ATTENDED / ATTENDED_UNLOCK_READY` 验真；无人值守时段严禁启动，仅限 Yuxuan 本人在场手动引导）；所有旧版 `next-fix-1215-v59-*` 维持 `BLOCKED_BY_OBS15_OBS16` 历史归档状态，禁止再交付。
+> **✅ 2026-12-20 10:10 CST 永久 Carbon 交付门禁 #9B `DELIVERY_GATE_PASS` 正式解冻公告**：
+> - **永久「Carbon 全功能交付回归门禁 #9B」已通过**：独立 Carbon（`gemini-4-carbon`, `thought_level=high`）于 `2026-12-20 07:00–10:04 CST` 在冻结 `v67`/`v67-cam` 内核 + 机内活动 OS `fix-phase101f-bili-geom-v101-64g` 上完成三波次全功能回归、联合机审 **`MACHINE_PASS`（`blocking_failures=0`, `35/35` 检查项全绿）** 与 **`73` 张 PNG 逐帧目视（含 `57/57` 必审图）+ `94/94` PNG 逐行零黑带/零撕裂扫描 100% GREEN**，正式签发 **`DELIVERY_GATE_PASS`**（详见 [Phase 101 与门禁 #9B 终审通过报告](2026-12-20-phase101-obs14-15-16-gate9b-pass.md)）：
+>   - [x] **Wave 1（标准 `v67`）`100% PASS`（`13/13`）**：冷启零注入原生正立 `wori=4`（`locked=0, active=home=sb=4`）、`18/18` App（`notes` 首拍即过）、Safari 立体声 `537,519` 帧（3× `SyncAgent error=3` 零崩）、Bilibili 正立立体声 `847,678` 帧（`sideways=False, open=0`）、`Camera→Photos`、外屏与深睡唤醒（`saved_max=2047`）、`audio-timeline startio_healthy (7/7)`、`0/13` 红线、`total=0/blocking=0`、`42/42` PNG 零撕裂。
+>   - [x] **Wave 2（相机 `v67-cam`）`100% PASS`（`8/8`）**：真实 **`3× IMX766 C-PHY LOCKED ife0=1`**（`wm24=0x9f540000, ov13b10_fallback=0`）、`18/18` App、Safari `442,481` + Bilibili 正立 `898,379` 帧、`Camera→Photos`、`0/13` 红线、`blocking=0`、`37/37` PNG 零撕裂。
+>   - [x] **Wave 3（`OBS-15/16` 专项 `wave-b-obs15-16-r2`）`100% PASS`（`14/14`）**：零 `op=accel` 平放冷启原生 `wori=4`、`hooks=4/4`、`prewarm=True`、首拉 `cc_state=2->0`（`white=6.441%, blue=2412`）、方向锁 `0->1->0`、P2 媒体（`diff=6.696`）、`[4,1,3,2,4]` 四窗同步 + `[4,1,3,2]` `20 pt` 状态栏下拉全部 `cc_state=2->0`（`settle_polls=0/1/0/0, recapture=False`）、live SLPI `acc=3 / norm=1.0091`、`OUTER-04` 闭环、`0/13` 红线、`blocking=0`、`15/15` PNG 零撕裂。
+> - **唯一新解冻在场有声候选包**：`$ZIZHAN_SRC/out/delivery-20261220-v67-v101-attended/pong-xnu-initial.img`（`0059c1b10394…`，随包 `DELIVERY_MANIFEST.json`，`daily-use-regression.py --dry-run` 硬拒绝 `rc=2`；无人值守时段严禁启动，仅限 Yuxuan 本人在场手动引导）。旧版 `delivery-20261219-v63-v98-attended` 已由本次 Phase 101 `OBS-14/15/16` 90° 根治包替代。
 
 ---
 
-## 2026-12-19 唯一在场有声候选包与人工验收清单（`v63` + `fix-phase99a-safari-sync-uaf-v98-64g`，Carbon 门禁 #6 `DELIVERY_GATE_PASS`）
+## 2026-12-20 唯一新在场有声候选包与人工验收清单（`v67` + `fix-phase101f-bili-geom-v101-64g`，Carbon 门禁 #9B `DELIVERY_GATE_PASS`）
 
 ### 1. 唯一在场有声候选包信息（100% 纯主机打包，零触碰手机）
 
 | 字段 | 锁定值 |
 | --- | --- |
-| 镜像路径 | `$ZIZHAN_SRC/out/delivery-20261219-v63-v98-attended/pong-xnu-initial.img` |
-| 镜像大小 / SHA-256 | `102,572,032 B` / `2de7f9e1610d91505f42e57467880b9e9c32dab93e901b00e800b85cd4b01033` |
-| 冻结内核 & 引导器 | `v63` 预链内核 `c30492c6a2cca37f…` + `DarwinBoot24.efi` `2beccbb1f7e3d62f…`（与 Gate #6 逐字节一致，`zizhan-tier1` `9,983.94 MiB` 5 banks） |
-| 机内活动 OS 窗口 | `fix-phase99a-safari-sync-uaf-v98-64g`（`/data/hackios/root-64g.img`，`pong_shngroot_4k=87919104`，`OS d628931269d5`、`UI d11dc329a88c`、`audio_hal f0d2e5e02ddc`、`init ad00613c46c3`） |
-| 启动参数边界 | `cmdline = 959 B <= 1020 B`（显式 `pong_autoreset=0` 无 5 分钟自动重启）；`/chosen zizhan-boot-args = 163 B <= 1020 B`（`dups=[]`，含 `zizhan_audio_attended=1 zizhan_user_present=1 zizhan_amp_lvl=1 zizhan_haptics_dry=0`，无 `zizhan_pulse_dry=1`/`zizhan_haptics_dry=1`）；默认 `zizhan_outer_native=0`、`zizhan_cam_ife0=0` |
-| 门禁与防误启校验 | `zizhan-pre-attended-smoke.py --require-delivery-unlock` 全三波次 **`GO FOR ATTENDED / ATTENDED_UNLOCK_READY`（`rc=0`）**；`daily-use-regression.py --mode smoke --dry-run` **`rc=2` 硬拒绝无人脚本误启** |
-
-> **与 `v63-cam`（`zizhan_cam_ife0=1`）的关系说明**：`v63-cam` 使用与本包**完全相同**的冻结 `v63` 内核（`c30492c6a2cc…`），仅额外开启实验参数 `zizhan_cam_ife0=1`（强制主摄走 `IMX766 IFE_0` RAW10；按主干基线约定当前默认关闭，默认走 `OV13B10`）。为严守「唯一在场候选包、不滥造未登记包」纪律，本次仅产出上述主在场候选包；如完成下方主包验收后还需同场对比 `IMX766 IFE_0` 白天画质，可在主机端用 `ci_boot_ufs.sh` 15 秒按需增打单枚 `zizhan_cam_ife0=1` 对比包。
+| 镜像路径 | `$ZIZHAN_SRC/out/delivery-20261220-v67-v101-attended/pong-xnu-initial.img` |
+| 镜像大小 / SHA-256 | `102,572,032 B` / `0059c1b103941f8f223df192380cae4226b655570bcc6d86e25c41de7516ccbf` |
+| 冻结内核 & 引导器 | `v67` 预链内核 `1b703e4660df3d6fd47cf3ccff9d14228331f00c305e6657115befb6bc6051b6`（与门禁 #9B 冻结 `v67`/`v67-cam` 逐字节一致）+ `DarwinBoot24.efi` `2beccbb1f7e3d62f…` + `DELIVERY_MANIFEST.json` |
+| 机内活动 OS 窗口 | `fix-phase101f-bili-geom-v101-64g`（`/data/hackios/root-64g.img`，`pong_shngroot_4k=87919104`，`OS f61a380617ec`、`UI a3874d0d6f26`、`audio_hal f0d2e5e02ddc`、`init ad00613c46c3`） |
+| 启动参数边界 | `cmdline = 959 B <= 1020 B`（显式 `pong_autoreset=0` 无 5 分钟自动重启）；`/chosen zizhan-boot-args = 163 B`（含 `zizhan_audio_attended=1 zizhan_user_present=1 zizhan_amp_lvl=1 zizhan_haptics_dry=0`，无 `zizhan_debugd=1` / `zizhan_pulse_dry=1` / `zizhan_haptics_dry=1`）；默认 `zizhan_outer_native=0`、`zizhan_cam_ife0=0` |
+| 门禁与防误启校验 | 独立 Carbon 门禁 #9B **`DELIVERY_GATE_PASS`（`35/35` checks, `73` PNG 目视, `94/94` 零撕裂）**；`daily-use-regression.py --mode smoke --require-silent-bootargs --dry-run` **`rc=2` 硬拒绝无人脚本误启** |
 
 ### 2. Yuxuan 本人在场一键启动命令（严禁无人值守执行）
 
@@ -31,33 +29,34 @@
 ```bash
 export ZIZHAN_SRC="$PWD/src.noindex"
 ZIZHAN_USER_PRESENT=yes bash "$ZIZHAN_SRC/wt-fix-cb-cm-wifi/tools/zizhan/mac/boot.sh" \
-  "$ZIZHAN_SRC/out/delivery-20261219-v63-v98-attended/pong-xnu-initial.img"
+  "$ZIZHAN_SRC/out/delivery-20261220-v67-v101-attended/pong-xnu-initial.img"
 ```
 
-> **验完切回原厂 Android**：长按电源键 3 秒回到 Fastboot 后执行 `fastboot boot "$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img"`（零分区写入，原厂 Android 与 64 GiB iPadOS 双根卷原封不动）。
+> **验完切回原厂 Android**：长按电源键回到 Fastboot 后执行 `fastboot boot "$ZIZHAN_SRC/../backup/2026-11-21-m3/boot_b.stock.img"`（零分区写入，原厂 Android 与 64 GiB iPadOS 双根卷原封不动）。
 
-### 3. 人工在场分项验收清单（预计 10–15 分钟）
+### 3. 人工在场重点验收清单（预计 10–15 分钟）
 
-1. **[ ] 实时外放立体声 + 触觉反馈（`OBS-17` 听音终验）**
-   - 打开 **Safari** 播放 B 站带声视频（确认解静音后外放双扬立体声清晰洪亮、音画同步、无卡顿爆音），再打开 **原生 B 站 App** 播放视频，实测冷启/热切均有稳定外放立体声。
-   - 按实体音量 `+ / -` 键验证系统音量条与实际外放音量平滑联动；交互/点按体验 X 轴线性马达触觉反馈是否清脆正常。
-2. **[ ] `OBS-15` 真机四向旋转与传感器手感**
-   - 展开内屏在主屏或应用内手持轻倾（约 25°）顺时针 / 逆时针做四向旋转（含上下倒置与回正），确认旋转触发灵敏度、屏幕朝向与陀螺仪体感自然准确、无反向或卡死。
-3. **[ ] `OBS-16` 控制中心首次下拉直落第一页 + 方向锁 + 媒体页**
-   - 开机后**首次**从右上角下拉控制中心，确认直接完整显示**第 1 页主控页**（Wi-Fi/蓝牙/亮度/音量/方向锁）；
-   - 点按「旋转锁定」按钮，确认顶部弹出 `旋转锁定：打开 / 关闭` 且锁定时旋转真正锁定、解锁后恢复旋转；
-   - 切到第 2 页确认独立媒体播放控制大卡片显示正常，上滑/点击空白处干净收起回主屏。
-4. **[ ] 白天自然光 `Camera -> Photos` 实拍（`OBS-11 / PARK-02`）**
-   - 在白天或充足自然光环境下打开桌面原版 **`Camera.app`**，观察取景画面流畅度与色彩，按快门实拍照片；
-   - 点击左下角缩略图直跳原生 **`Photos.app`**，查看成片清晰度、色彩、方向与双指缩放浏览（若需进一步对比 `IMX766 IFE_0` RAW10 主摄画质，可于主包验毕按需临时增打 `zizhan_cam_ife0=1` 对比包）。
-5. **[ ] 外屏合盖时钟 & 深睡唤醒（`OBS-01`）**
-   - 合上折叠屏观察外屏 `540×1260` 竖向锁屏时钟与界面显示，再展开确认内屏平滑恢复且方向解锁；
-   - 短按电源键熄屏静置片刻进入深睡，再次短按电源键亮屏解锁，确认亮屏迅速、无灰条纹、无黄蒙屏，时间与网络状态正常。
-6. **[ ] Wi-Fi / 蓝牙 / 18 款常用 App 流畅度**
-   - 确认 Wi-Fi 自动联网顺滑、蓝牙开关正常；
-   - 随手切换常用应用（设置、备忘录、日历、提醒事项、通讯录、时钟、文件、计算器、IPA 安装器、兼容套件、小红书、Kumone、SenPlayer、微信、Safari、B 站、相机、照片等），确认多任务驻留流畅、无闪退或黑屏。
-7. **[ ] （可选 · 另行拍板）`M4` 离电脑双系统引导菜单物理落盘决策**
+1. **[ ] 展开平放/手持四向旋转与按当前显示方向下拉控制中心（`OBS-15` & `OBS-16` 核心回归终验）**
+   - 展开内屏平放桌面冷启，确认桌面直接正立显示（摄像头模组在顶部、USB-C 在底部，无 90° 横歪）；
+   - 开机后**首次**按当前显示内容右上角状态栏下拉控制中心，确认直接完整显示**第 1 页主控页**（Wi-Fi/蓝牙/亮度/音量/方向锁），点按「旋转锁定」见 `旋转锁定：打开 / 关闭`，切换第 2 页媒体大卡片正常并可干净收起；
+   - 手持内屏向四个方向（正立、顺时针 90°、逆时针 90°、倒置 180°）轻倾旋转，确认界面、状态栏与控制中心**始终严格朝当前物理握持方向正立**，且每个方向下按当前视觉右上角状态栏下拉均可顺滑拉出控制中心（零 90° 手势错乱）。
+2. **[ ] 原生 Bilibili App 任意方向正立与出声（`OBS-14` 核心终验）**
+   - 打开原生 **Bilibili**，分别在默认展开正立及旋转 90° 握持状态下浏览首页瀑布流与视频播放页，确认全屏正立铺满无 90° 侧躺错乱、`<` 返回键位置准确、视频画面流畅且立体声外放清晰同步。
+3. **[ ] 扬声器外放立体声 + 线性马达触觉反馈（`OBS-17` 听音终验）**
+   - 打开 **Safari** 播放带声视频确认双扬立体声外放洪亮清晰、音画同步无爆音，连续切换多个 App 后再进 B 站仍稳定出声；
+   - 实体音量 `+ / -` 键平滑联动，交互点按体验 X 轴线性马达触感清脆自然。
+4. **[ ] 白天自然光 `Camera -> Photos` 与 `IMX766` 相机实拍成片（`OBS-11 / PARK-02`）**
+   - 在充足自然光下打开桌面原版 **`Camera.app`**，观察取景流畅度与色彩、快门实拍并点左下角缩略图直跳原生 **`Photos.app`** 查看成片清晰度与方向（如需同场对比实验性 `IMX766 IFE_0` RAW10 主摄实拍，可验毕主包后按需增打单枚 `zizhan_cam_ife0=1` 对比包）。
+5. **[ ] 外屏合盖时钟、深睡唤醒与常用 18 款 App 流畅度（`OBS-01`）**
+   - 合盖确认外屏 `540×1260` 竖向时钟正常、展开恢复内屏且自动解锁方向；短按电源键熄屏深睡再亮屏唤醒确认流畅无异常；随手切换设置、备忘录、微信、小红书等常用应用确认无闪退黑屏。
+6. **[ ] （可选 · 另行拍板）`M4` 离电脑双系统引导菜单物理落盘决策**
    - [M4 交付就绪报告](2026-12-12-dualboot-m4-ready.md) 保持纯内存预演 PASS 就绪；本次验收零分区写入，是否授权落盘留待体验后单独拍板。
+
+---
+
+## 2026-12-19 归档：Gate #6 `v63` 在场候选包（已由 2026-12-20 `delivery-20261220-v67-v101-attended` 替代）
+
+> 历史归档：`$ZIZHAN_SRC/out/delivery-20261219-v63-v98-attended/pong-xnu-initial.img`（`2de7f9e1610d…`，[Gate #6 报告](2026-12-19-carbon-delivery-gate6-pass.md)）在人工现场初验暴露展开内屏 90° 方向与下拉手势错乱后已暂停验收并由 Phase 101 + 门禁 #9B 签字的 `delivery-20261220-v67-v101-attended` 正式取代，仅作历史对比留档。
 
 ---
 

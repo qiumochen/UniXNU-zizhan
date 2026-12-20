@@ -242,12 +242,72 @@ static void test_du359_f32_monotonic_clamp_and_autobright_rewind() {
   assert(step_autobright(ab, 1000000, out, 7500, &out));
   assert(out == lux_to_dbv(1000000));
 
-  /* OBS-15 (15-B): Folded outer-screen effective_imu_rot sync for gyro/mag */
+  /* OBS-15 (15-B): Folded outer-screen effective_imu_rot sync for gyro/mag/accel */
   assert(effective_imu_rot(kDefaultImuRot, 0) == 1u);
   assert(effective_imu_rot(kDefaultImuRot, 1) == 0u);
   assert(effective_imu_rot(3u, 0) == 3u);
   assert(effective_imu_rot(3u, 1) == 0u);
   assert(effective_imu_rot(5u, 0) == 1u);
+}
+
+static void test_phase101a_four_posture_imu_to_hid_chain() {
+  /* Phase 101A end-to-end 4-posture proof on unfolded inner panel (effective_imu_rot(1, 0) == 1):
+   * SLPI right-hand raw (m/s^2 * 1000) -> rotate_imu_axes(..., 1, out) -> iOS HID accel (-out / 9807)
+   * -> expected UIDeviceOrientation (1=Portrait, 2=UpsideDown, 3=LandscapeLeft, 4=LandscapeRight).
+   * Note: HID/SpringBoard mapping for MIX Fold 2 inner panel:
+   *   - Upright normal hold (camera bar top, USB-C bottom): raw=(0, +9807, 0) -> out=(-9807, 0, 0)
+   *     -> HID=(+1, 0, 0) -> UIDeviceOrientationLandscapeRight (4) -> UIInterfaceOrientationLandscapeLeft (wori=4).
+   *   - Rotate 90 deg CCW: raw=(-9807, 0, 0) -> out=(0, -9807, 0) -> HID=(0, +1, 0) -> wori=2? Wait:
+   *     check exact signs: out[0]=-raw[1], out[1]=raw[0], hid=(-out[0], -out[1], -out[2])/9807
+   *     = (+raw[1], -raw[0], -raw[2])/9807.
+   *     In ZizhanOrientFilter: -y -> 1, +y -> 2, -x -> 3, +x -> 4. */
+  struct PostureCase {
+    int32_t raw_x, raw_y, raw_z;
+    int32_t exp_out_x, exp_out_y, exp_out_z;
+    int exp_hid_dom_axis; /* 0=x, 1=y */
+    int exp_hid_sign;     /* +1 or -1 */
+    int exp_wori;
+  };
+  const PostureCase cases[4] = {
+      /* 1. Normal upright inner hold (USB-C bottom, camera bar top): +Y_slpi up -> hid (+1, 0, 0) -> wori=4 */
+      {     0,  9807, 0, -9807,     0, 0, 0, +1, 4},
+      /* 2. Rotated 90 deg CW (USB-C left, native fb top): +X_slpi up -> hid (0, -1, 0) -> wori=1 */
+      {  9807,     0, 0,     0,  9807, 0, 1, -1, 1},
+      /* 3. Upside-down inner hold (USB-C top, camera bar bottom): -Y_slpi up -> hid (-1, 0, 0) -> wori=3 */
+      {     0, -9807, 0,  9807,     0, 0, 0, -1, 3},
+      /* 4. Rotated 90 deg CCW (USB-C right): -X_slpi up -> hid (0, +1, 0) -> wori=2 */
+      { -9807,     0, 0,     0, -9807, 0, 1, +1, 2},
+  };
+  const uint32_t rot_unfolded = effective_imu_rot(kDefaultImuRot, 0);
+  assert(rot_unfolded == 1u);
+  for (int i = 0; i < 4; ++i) {
+    int32_t v[3] = {};
+    rotate_imu_axes(cases[i].raw_x, cases[i].raw_y, cases[i].raw_z, rot_unfolded, v);
+    assert(v[0] == cases[i].exp_out_x);
+    assert(v[1] == cases[i].exp_out_y);
+    assert(v[2] == cases[i].exp_out_z);
+    /* iOS HID negates SLPI proper acceleration: hx = -v[0]/9807, hy = -v[1]/9807 */
+    const int32_t hid[2] = {-v[0], -v[1]};
+    const int axis = cases[i].exp_hid_dom_axis;
+    assert(hid[axis] == cases[i].exp_hid_sign * 9807);
+    assert(hid[1 - axis] == 0);
+    int wori = 0;
+    if (axis == 1) {
+      wori = (hid[1] < 0) ? 1 : 2;
+    } else {
+      wori = (hid[0] < 0) ? 3 : 4;
+    }
+    assert(wori == cases[i].exp_wori);
+  }
+
+  /* Folded outer screen (lid=1): effective_imu_rot forces 0 (no 90 deg rotation) so upright outer
+   * hold (raw=(0, +9807, 0)) yields out=(0, +9807, 0) -> HID=(0, -1, 0) -> Portrait wori=1. */
+  const uint32_t rot_folded = effective_imu_rot(kDefaultImuRot, 1);
+  assert(rot_folded == 0u);
+  int32_t v_fold[3] = {};
+  rotate_imu_axes(0, 9807, 0, rot_folded, v_fold);
+  assert(v_fold[0] == 0 && v_fold[1] == 9807 && v_fold[2] == 0);
+  assert(-v_fold[1] == -9807); /* Portrait (-y) */
 }
 
 int main() {
@@ -260,6 +320,7 @@ int main() {
   test_du244_sensor_stall_and_clock_wrap_isolation();
   test_du297_monotonic_clock_rewind_and_burst_isolation();
   test_du359_f32_monotonic_clamp_and_autobright_rewind();
+  test_phase101a_four_posture_imu_to_hid_chain();
   printf("slpi-sensors: PASS\n");
   return 0;
 }

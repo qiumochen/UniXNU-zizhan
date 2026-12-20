@@ -33,6 +33,7 @@ from datetime import datetime
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -49,15 +50,35 @@ DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 
-# Raw unrotated 2160x1916 ZizhanDebugBridge inner-panel coordinates for wori=4 (upright unfolded):
-# Visual top edge lies along raw x=0; visual top-right (status bar Wi-Fi/battery) is at raw x~24, y~180.
-WORI4_CC_PULL_SWIPE = (24, 180, 640, 180)
+# Raw unrotated 2160x1916 ZizhanDebugBridge inner-panel coordinates (1 pt = 2 px):
+# Phase 101C Gate #7 calibrates all 4 Control Center pull starts to 20 pt (40 px) from each
+# orientation's visual top edge: strictly INSIDE the iPadOS 18 24 pt (48 px) status-bar edge
+# hotzone (avoids triggering Spotlight at 32 pt), yet strictly ABOVE the legacy 18.88 pt
+# touch.c EDGE_TOP regression threshold (18.88 pt < 20 pt < 24 pt).
+#
+# Verified against live 22H374 4-orientation captures (battery 99% = visual top-right corner,
+# within ~100 pt of the visual right edge; 180 pt falls outside the CC status-bar hotzone):
+#   Let (W, H) = (2160, 1916), visual top-right status bar offset = (u_from_right, d_from_top = 40):
+#   - wori=1 (0 deg,   fb top=y=0,   right=x=2159): (fb_x, fb_y) = (W - 160, 40) -> (2000, 40) -> (2000, 640), quad="tr" (80 pt from right)
+#   - wori=4 (90 CCW,  fb top=x=0,   right=y=0):    (fb_x, fb_y) = (40, 180)     -> (40, 180)  -> (640, 180),  quad="tl" (90 pt from right)
+#   - wori=3 (90 CW,   fb top=x=2159,right=y=1915): (fb_x, fb_y) = (W-1-40,H-180)-> (2119,1736)-> (1519,1736), quad="br" (90 pt from right)
+#   - wori=2 (180 deg, fb top=y=1915,right=x=0):    (fb_x, fb_y) = (160, H-1-40) -> (160, 1875)-> (160, 1275), quad="bl" (80 pt from right)
+WORI4_CC_PULL_SWIPE = (40, 180, 640, 180)
 # Measured directly on 22H374 wori=4 scale=2 screenshot (292, 321) -> raw (584, 642).
 WORI4_ORIENT_LOCK_TAP = (584, 642)
 # Visual swipe UP in wori=4 maps to raw right-to-left swipe across the Control Center panel.
 WORI4_CC_PAGE2_SWIPE = (1500, 500, 400, 500)
 # Empty blurred backdrop well outside Control Center tiles in wori=4 (raw 2160x1916) to dismiss CC.
 WORI4_CC_DISMISS_TAP = (1750, 1500)
+
+# Phase 101E Gate #7 4-orientation Control Center 20 pt (40 px) pull/dismiss spec in raw 2160x1916 px:
+CC_4WAY_PULL_SPEC: dict[int, dict[str, Any]] = {
+    4: {"pull": (40, 180, 640, 180), "dismiss": (1750, 1500), "quadrant": "tl"},
+    1: {"pull": (2000, 40, 2000, 640), "dismiss": (400, 1500), "quadrant": "tr"},
+    3: {"pull": (2119, 1736, 1519, 1736), "dismiss": (400, 400), "quadrant": "br"},
+    2: {"pull": (160, 1875, 160, 1275), "dismiss": (1750, 400), "quadrant": "bl"},
+}
+REQUIRED_CC_4WAY_ORIS: tuple[int, ...] = (4, 1, 3, 2)
 
 # 25-degree tilt postures in physical SLPI mm/s^2 (sin 25 deg = 0.4226 g = 4145, cos 25 deg = 0.9063 g = 8888):
 # Through ZizhanSlpi rotate_imu_axes(gImuRot=1) -> touch.c negation -> held_orientation():
@@ -77,6 +98,7 @@ RE_ORIENT_STATUS = re.compile(
     r"Zizhan scene18:\s+(?:orient-status|boot orient state)\s+"
     r"locked=(-?\d+)\s+lock_ori=(-?\d+)\s+active_ori=(-?\d+)"
     r"(?:\s+cc_state=(-?\d+))?(?:\s+healed=(\d+))?(?:\s+fold_flag=(\d+))?"
+    r"(?:\s+home_ori=(-?\d+))?(?:\s+sb_ori=(-?\d+))?(?:\s+cc_ori=(-?\d+))?"
 )
 RE_UNBALANCED_CALLS = re.compile(r"Unbalanced calls to begin/end appearance transitions", re.IGNORECASE)
 RE_NIL_LAYER_STATE = re.compile(r"trying to set state of nil layer", re.IGNORECASE)
@@ -85,6 +107,15 @@ RE_CC_PREWARM = re.compile(r"Zizhan cc18:\s+cold-boot prewarm complete")
 RE_HID_FLAGS = re.compile(r"Zizhan sensors HID:[^\n]*gyro_invert=(\d+),\s*low_tilt=(\d+)")
 RE_BOOT_HEAL_UNLOCKED = re.compile(r"Zizhan scene18:\s+boot orient heal unlocked stale lock_ori=1")
 RE_HEALTH_CRASHES = re.compile(r"\bCrashes:\s*(\d+)")
+RE_SLPI_ACCEL_OVERRIDE_ON = re.compile(r"ZIZHAN_SLPI:\s+accel override ON\b")
+RE_SLPI_ACCEL_OVERRIDE_OFF = re.compile(r"ZIZHAN_SLPI:\s+accel override OFF\b")
+RE_SLPI_ACCEL_LIVE = re.compile(
+    r"ZIZHAN_SLPI:\s+accel\s+#(\d+)\s+x=(-?\d+)\s+y=(-?\d+)\s+z=(-?\d+)\s+"
+    r"rot\((\d+)\)=\((-?\d+),(-?\d+),(-?\d+)\)\s+mm/s2\s+accuracy=(-?\d+)"
+)
+SLPI_GRAVITY_MM_S2 = 9806.65
+SLPI_NORM_G_MIN = 0.85
+SLPI_NORM_G_MAX = 1.15
 
 
 def now_cst() -> str:
@@ -306,22 +337,35 @@ def load_rgb_image(img_path: Path) -> tuple[int, int, bytes]:
                 pass
 
 
-def analyze_cc_page1_pixels(img_path: Path) -> dict[str, Any]:
-    """Quantify white% and blue pixel count inside the wori=4 Control Center Page 1 ROI.
+def analyze_cc_page1_pixels(img_path: Path, ori: int = 4) -> dict[str, Any]:
+    """Quantify white% and blue pixel count inside the Control Center Page 1 ROI for `ori` (1..4).
 
-    In raw unrotated 2160x1916 (or scale=2 1080x958) wori=4 frames, the visual top-right
-    Control Center grid occupies the upper-left quadrant [0..w/2, 0..h/2].
+    In raw unrotated 2160x1916 (or scale=2 1080x958) frames, visual top-right Control Center
+    maps to:
+      - wori=4: top-left quadrant     [0..w/2, 0..h/2]
+      - wori=1: top-right quadrant    [w/2..w, 0..h/2]
+      - wori=3: bottom-right quadrant [w/2..w, h/2..h]
+      - wori=2: bottom-left quadrant  [0..w/2, h/2..h]
     """
     w, h, data = load_rgb_image(img_path)
-    rw, rh = max(1, w // 2), max(1, h // 2)
+    hw, hh = max(1, w // 2), max(1, h // 2)
+    if ori == 1:
+        x0, y0, x1, y1, quad = hw, 0, w, hh, "tr"
+    elif ori == 3:
+        x0, y0, x1, y1, quad = hw, hh, w, h, "br"
+    elif ori == 2:
+        x0, y0, x1, y1, quad = 0, hh, hw, h, "bl"
+    else:
+        x0, y0, x1, y1, quad = 0, 0, hw, hh, "tl"
+    rw, rh = max(1, x1 - x0), max(1, y1 - y0)
     row_stride = w * 3
     total_roi = rw * rh
     white_roi = 0
     blue_roi = 0
     nonblack_roi = 0
-    for y in range(rh):
-        base = y * row_stride
-        end = base + rw * 3
+    for y in range(y0, y1):
+        base = y * row_stride + x0 * 3
+        end = y * row_stride + x1 * 3
         for i in range(base, end, 3):
             r = data[i]
             g = data[i + 1]
@@ -338,6 +382,8 @@ def analyze_cc_page1_pixels(img_path: Path) -> dict[str, Any]:
     return {
         "width": w,
         "height": h,
+        "ori": ori,
+        "quadrant": quad,
         "roi_width": rw,
         "roi_height": rh,
         "white_pixels": white_roi,
@@ -346,6 +392,31 @@ def analyze_cc_page1_pixels(img_path: Path) -> dict[str, Any]:
         "nonblack_pct": round(nonblack_pct, 3),
         "page1_visible": white_pct > 3.5 and blue_roi > 400,
     }
+
+
+def capture_cc_4way_steady(
+    *,
+    capture_fn: Callable[[], Path],
+    analyze_fn: Callable[[Path], dict[str, Any]],
+    cc_state: int | None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    settle_s: float = 0.4,
+) -> tuple[Path, dict[str, Any], bool]:
+    """Capture a Control Center 4-way frame with at most one 0.4s steady-frame recapture.
+
+    Strictly preserves `white_pct > 3.5%` and `blue_pixels > 400` thresholds; only recaptures
+    once when `cc_state == 2` is already confirmed live but the first snapshot caught a mid-scan
+    compositor band. Never recaptures when `cc_state != 2`.
+    """
+    p = capture_fn()
+    px = analyze_fn(p)
+    if cc_state == 2 and not px.get("page1_visible"):
+        if settle_s > 0.0:
+            sleep_fn(settle_s)
+        p2 = capture_fn()
+        px2 = analyze_fn(p2)
+        return p2, px2, True
+    return p, px, False
 
 
 def compute_image_diff(path_a: Path, path_b: Path) -> dict[str, Any]:
@@ -375,13 +446,72 @@ def parse_last_orient_status(klog_text: str) -> dict[str, int] | None:
     if not matches:
         return None
     m = matches[-1]
-    return {
+    rec: dict[str, int] = {
         "locked": int(m.group(1)),
         "lock_ori": int(m.group(2)),
         "active_ori": int(m.group(3)),
         "cc_state": int(m.group(4)) if m.group(4) is not None else -1,
         "healed": int(m.group(5)) if m.group(5) is not None else 0,
         "fold_flag": int(m.group(6)) if m.group(6) is not None else -1,
+    }
+    if m.group(7) is not None:
+        rec["home_ori"] = int(m.group(7))
+    if m.group(8) is not None:
+        rec["sb_ori"] = int(m.group(8))
+    if m.group(9) is not None:
+        rec["cc_ori"] = int(m.group(9))
+    return rec
+
+
+def parse_slpi_live_accel_health(klog_text: str) -> dict[str, Any]:
+    """Audit live physical SLPI accelerometer samples outside `accel override ON..OFF` spans.
+
+    Requires at least one live sample with `accuracy == 3` and gravity vector norm in
+    `[0.85 g, 1.15 g]` (`SLPI_GRAVITY_MM_S2 = 9806.65 mm/s^2`).
+    """
+    override_active = False
+    live_total = 0
+    valid_samples = 0
+    max_accuracy = -1
+    norms_g: list[float] = []
+    last_sample: dict[str, Any] | None = None
+    for line in (klog_text or "").splitlines():
+        if RE_SLPI_ACCEL_OVERRIDE_ON.search(line):
+            override_active = True
+            continue
+        if RE_SLPI_ACCEL_OVERRIDE_OFF.search(line):
+            override_active = False
+            continue
+        if override_active:
+            continue
+        m = RE_SLPI_ACCEL_LIVE.search(line)
+        if not m:
+            continue
+        live_total += 1
+        rx, ry, rz = int(m.group(2)), int(m.group(3)), int(m.group(4))
+        acc = int(m.group(9))
+        if acc > max_accuracy:
+            max_accuracy = acc
+        norm_g = math.sqrt(rx * rx + ry * ry + rz * rz) / SLPI_GRAVITY_MM_S2
+        norms_g.append(norm_g)
+        last_sample = {
+            "seq": int(m.group(1)),
+            "raw": [rx, ry, rz],
+            "rot": int(m.group(5)),
+            "rotated": [int(m.group(6)), int(m.group(7)), int(m.group(8))],
+            "accuracy": acc,
+            "norm_g": round(norm_g, 4),
+        }
+        if acc == 3 and SLPI_NORM_G_MIN <= norm_g <= SLPI_NORM_G_MAX:
+            valid_samples += 1
+    return {
+        "ok": valid_samples >= 1,
+        "live_samples": live_total,
+        "valid_samples": valid_samples,
+        "max_accuracy": max_accuracy,
+        "min_norm_g": round(min(norms_g), 4) if norms_g else None,
+        "max_norm_g": round(max(norms_g), 4) if norms_g else None,
+        "last_sample": last_sample,
     }
 
 
@@ -396,6 +526,7 @@ def analyze_obs15_16_klog(klog_text: str) -> dict[str, Any]:
     gyro_invert = int(hid_m.group(1)) if hid_m else -1
     low_tilt = int(hid_m.group(2)) if hid_m else -1
     boot_heal_unlocked = bool(RE_BOOT_HEAL_UNLOCKED.search(klog_text or ""))
+    slpi_live = parse_slpi_live_accel_health(klog_text or "")
     return {
         "unbalanced_calls_count": unbalanced_count,
         "nil_layer_state_count": nil_layer_count,
@@ -404,7 +535,26 @@ def analyze_obs15_16_klog(klog_text: str) -> dict[str, Any]:
         "hid_gyro_invert": gyro_invert,
         "hid_low_tilt": low_tilt,
         "boot_heal_unlocked_stale_lock1": boot_heal_unlocked,
+        "slpi_live_accel": slpi_live,
     }
+
+
+def _check_window_tree_consistency(
+    status: dict[str, int] | None, expected_ori: int, *, require_cc_ori: bool = False
+) -> list[str]:
+    """Return mismatch tags if reported home_ori/sb_ori/cc_ori disagrees with expected_ori."""
+    if not isinstance(status, dict):
+        return []
+    errs: list[str] = []
+    for key in ("home_ori", "sb_ori"):
+        val = status.get(key)
+        if val is not None and int(val) > 0 and int(val) != expected_ori:
+            errs.append(f"{key}={val}!=expected_{expected_ori}")
+    if require_cc_ori:
+        cc_val = status.get("cc_ori")
+        if cc_val is not None and int(cc_val) > 0 and int(cc_val) != expected_ori:
+            errs.append(f"cc_ori={cc_val}!=expected_{expected_ori}")
+    return errs
 
 
 def evaluate_obs15_16_verdict(
@@ -413,10 +563,12 @@ def evaluate_obs15_16_verdict(
     upright_status: dict[str, int] | None,
     cc_p1_pixels: dict[str, Any],
     cc_p1_status: dict[str, int] | None,
+    cc_after_dismiss_status: dict[str, int] | None = None,
     orient_lock_on_status: dict[str, int] | None,
     orient_lock_off_status: dict[str, int] | None,
     cc_p2_diff: dict[str, Any],
     rotation_steps: list[dict[str, Any]],
+    cc_4way_checks: list[dict[str, Any]] | None = None,
     fold_closed_status: dict[str, int] | None,
     fold_open_status: dict[str, int] | None,
     klog_stats: dict[str, Any],
@@ -425,20 +577,32 @@ def evaluate_obs15_16_verdict(
     doctor_report: dict[str, Any],
     crash_blocking_count: int = 0,
 ) -> dict[str, Any]:
-    """Compute strict quantitative PASS/FAIL verdict for OBS-15 & OBS-16."""
+    """Compute strict anti-false-green quantitative PASS/FAIL verdict for OBS-15 & OBS-16 (Gate #7)."""
     reasons: list[str] = []
 
+    # Gate #7 Redline 1: Cold boot BEFORE any op=accel must natively unlock & land upright wori=4.
     if not boot_status or boot_status.get("locked") != 0:
         reasons.append(f"boot_not_unlocked:{boot_status}")
+    if not boot_status or boot_status.get("active_ori") != 4:
+        reasons.append(f"boot_native_wori_not_4:{boot_status}")
+    for mismatch in _check_window_tree_consistency(boot_status, 4):
+        reasons.append(f"boot_window_tree_mismatch:{mismatch}")
     if not upright_status or upright_status.get("active_ori") != 4:
         reasons.append(f"upright_wori_not_4:{upright_status}")
 
+    # Gate #7 Redline 2: CC first-pull pixels + strict cc_state==2 (NO -1 bypass!) + dismiss cc_state==0.
     if not cc_p1_pixels.get("page1_visible"):
         reasons.append(
             f"cc_page1_blank:white_pct={cc_p1_pixels.get('white_pct')},blue={cc_p1_pixels.get('blue_pixels')}"
         )
-    if cc_p1_status and cc_p1_status.get("cc_state") not in (2, -1):
-        reasons.append(f"cc_state_not_presented:{cc_p1_status.get('cc_state')}")
+    if not cc_p1_status or cc_p1_status.get("cc_state") != 2:
+        reasons.append(f"cc_state_not_presented:{cc_p1_status.get('cc_state') if cc_p1_status else None}")
+    for mismatch in _check_window_tree_consistency(cc_p1_status, 4, require_cc_ori=True):
+        reasons.append(f"cc_p1_window_tree_mismatch:{mismatch}")
+    if not cc_after_dismiss_status or cc_after_dismiss_status.get("cc_state") != 0:
+        reasons.append(
+            f"cc_dismiss_state_not_0:{cc_after_dismiss_status.get('cc_state') if cc_after_dismiss_status else None}"
+        )
 
     if not orient_lock_on_status or orient_lock_on_status.get("locked") != 1:
         reasons.append(f"orient_lock_tap_on_failed:{orient_lock_on_status}")
@@ -452,20 +616,55 @@ def evaluate_obs15_16_verdict(
     rot_seq_expected = [step.get("expected_ori") for step in rotation_steps]
     if not rotation_steps or rot_seq_actual != rot_seq_expected:
         reasons.append(f"rotation_sequence_mismatch:actual={rot_seq_actual},expected={rot_seq_expected}")
+    for step in rotation_steps:
+        exp_o = int(step.get("expected_ori") or 0)
+        if exp_o in (1, 2, 3, 4):
+            for mismatch in _check_window_tree_consistency(step, exp_o):
+                reasons.append(f"rot_wori{exp_o}_window_tree_mismatch:{mismatch}")
+
+    # Gate #7 Redline 3: 4-way [4, 1, 3, 2] 32-pt edge Control Center pull + dismiss verification.
+    seen_4way: dict[int, dict[str, Any]] = {}
+    for item in cc_4way_checks or []:
+        if isinstance(item, dict) and item.get("ori") in REQUIRED_CC_4WAY_ORIS:
+            seen_4way[int(item["ori"])] = item
+    for req_ori in REQUIRED_CC_4WAY_ORIS:
+        entry = seen_4way.get(req_ori)
+        if entry is None:
+            reasons.append(f"cc_4way_missing_ori:{req_ori}")
+            continue
+        px = entry.get("pixels") if isinstance(entry.get("pixels"), dict) else {}
+        pull_st = entry.get("pull_status") if isinstance(entry.get("pull_status"), dict) else {}
+        dis_st = entry.get("dismiss_status") if isinstance(entry.get("dismiss_status"), dict) else {}
+        if not px.get("page1_visible"):
+            reasons.append(f"cc_4way_wori{req_ori}_page1_blank:{px.get('white_pct')}/{px.get('blue_pixels')}")
+        if pull_st.get("active_ori") != req_ori or pull_st.get("cc_state") != 2:
+            reasons.append(
+                f"cc_4way_wori{req_ori}_pull_state_failed:active={pull_st.get('active_ori')},cc={pull_st.get('cc_state')}"
+            )
+        for mismatch in _check_window_tree_consistency(pull_st, req_ori, require_cc_ori=True):
+            reasons.append(f"cc_4way_wori{req_ori}_window_tree_mismatch:{mismatch}")
+        if dis_st.get("cc_state") != 0:
+            reasons.append(f"cc_4way_wori{req_ori}_dismiss_state_not_0:{dis_st.get('cc_state')}")
 
     if not fold_closed_status or fold_closed_status.get("locked") != 1 or fold_closed_status.get("fold_flag") != 1:
         reasons.append(f"fold_closed_flag_failed:{fold_closed_status}")
     if not fold_open_status or fold_open_status.get("locked") != 0 or fold_open_status.get("fold_flag") != 0:
         reasons.append(f"fold_open_unlock_failed:{fold_open_status}")
 
+    # Gate #7 Redline 2 & 5: strict hooks==4, prewarm==True, live SLPI norm in [0.85g, 1.15g] & accuracy==3.
     if int(klog_stats.get("unbalanced_calls_count") or 0) != 0:
         reasons.append(f"unbalanced_calls={klog_stats.get('unbalanced_calls_count')}")
-    if int(klog_stats.get("cc_hooks_installed") or 0) < 3:
+    if int(klog_stats.get("cc_hooks_installed") or 0) != 4:
         reasons.append(f"cc_hooks_incomplete={klog_stats.get('cc_hooks_installed')}")
+    if not bool(klog_stats.get("cc_prewarm_complete")):
+        reasons.append("cc_prewarm_not_complete")
     if int(klog_stats.get("hid_gyro_invert", -1)) != 0 or int(klog_stats.get("hid_low_tilt", -1)) != 1:
         reasons.append(
             f"hid_flags_unexpected:gyro_invert={klog_stats.get('hid_gyro_invert')},low_tilt={klog_stats.get('hid_low_tilt')}"
         )
+    slpi_live = klog_stats.get("slpi_live_accel")
+    if not isinstance(slpi_live, dict) or not slpi_live.get("ok"):
+        reasons.append(f"slpi_live_accel_unhealthy:{slpi_live}")
 
     m_cr = RE_HEALTH_CRASHES.search(health_text or "")
     health_crashes = int(m_cr.group(1)) if m_cr else -1
@@ -497,6 +696,7 @@ def evaluate_obs15_16_verdict(
         "blocking_crashes": crash_blocking_count,
         "rotation_actual": rot_seq_actual,
         "rotation_expected": rot_seq_expected,
+        "cc_4way_passed_oris": [o for o in REQUIRED_CC_4WAY_ORIS if o in seen_4way and not any(f"cc_4way_wori{o}_" in r for r in reasons)],
     }
 
 
@@ -507,6 +707,110 @@ def _default_run_cmd(
     timeout: float = 120.0,
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=timeout)
+
+
+class IncrementalKlogCollector:
+    """Lossless incremental klog stitcher using debugd `X-Zizhan-Next-Seq` cursors with bounded retries.
+
+    Eliminates repeated full `log --since 0` re-transfers (>1.2 MiB per query) while preserving
+    a complete, un-wrapped `klog-obs15-16.txt` for `klog-doctor`, `crash-triage`, and Gate #7 audit.
+    """
+
+    def __init__(
+        self,
+        fetch_chunk_fn: Callable[[int, int], tuple[bytes, int, int, int]],
+        *,
+        max_chunk_bytes: int = 65536,
+        max_retries: int = 3,
+        retry_sleep_s: float = 0.4,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._fetch_chunk = fetch_chunk_fn
+        self._max_chunk_bytes = max_chunk_bytes
+        self._max_retries = max(0, int(max_retries))
+        self._retry_sleep_s = max(0.0, float(retry_sleep_s))
+        self._sleep = sleep_fn
+        self.next_seq: int = 0
+        self.total_seq: int = 0
+        self.dropped_total: int = 0
+        self.pulls: int = 0
+        self.retries_total: int = 0
+        self._buf = bytearray()
+
+    def _fetch_with_retry(self, since: int) -> tuple[bytes, int, int, int]:
+        attempt = 0
+        while True:
+            try:
+                return self._fetch_chunk(since, self._max_chunk_bytes)
+            except Exception:
+                if attempt >= self._max_retries:
+                    raise
+                attempt += 1
+                self.retries_total += 1
+                if self._retry_sleep_s > 0.0:
+                    self._sleep(self._retry_sleep_s)
+
+    def pull(self, *, max_chunks: int = 128) -> int:
+        """Pull all unread console bytes starting from `self.next_seq`."""
+        self.pulls += 1
+        added = 0
+        for _ in range(max_chunks):
+            raw, nseq, tseq, dropped = self._fetch_with_retry(self.next_seq)
+            if dropped > 0:
+                self.dropped_total += dropped
+            if raw:
+                self._buf.extend(raw)
+                added += len(raw)
+            self.total_seq = max(self.total_seq, tseq)
+            if nseq <= self.next_seq:
+                break
+            self.next_seq = nseq
+            if nseq >= tseq:
+                break
+        return added
+
+    def full_bytes(self) -> bytes:
+        return bytes(self._buf)
+
+    def full_text(self) -> str:
+        return bytes(self._buf).decode("latin-1", errors="replace")
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "total_bytes": len(self._buf),
+            "next_seq": self.next_seq,
+            "total_seq": self.total_seq,
+            "pulls": self.pulls,
+            "dropped_total": self.dropped_total,
+            "retries_total": self.retries_total,
+        }
+
+
+def poll_cc_state_settled(
+    query_fn: Callable[[], dict[str, int] | None],
+    *,
+    max_attempts: int = 6,
+    poll_wait_s: float = 0.6,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+) -> tuple[dict[str, int] | None, int]:
+    """Bounded poll while Control Center is in transient cc_state==1 (Presenting).
+
+    Stops immediately on cc_state==2 (Presented), cc_state==0 (Dismissed), or any non-1 state.
+    Never relaxes the strict verdict requirement that cc_state must settle to 2.
+    Returns `(latest_status, settle_polls)` where `settle_polls` counts extra polls after the first.
+    """
+    attempts = max(1, int(max_attempts))
+    st = query_fn()
+    settle_polls = 0
+    while (
+        settle_polls < (attempts - 1)
+        and isinstance(st, dict)
+        and st.get("cc_state") == 1
+    ):
+        sleep_fn(poll_wait_s)
+        st = query_fn()
+        settle_polls += 1
+    return st, settle_polls
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -711,35 +1015,51 @@ def main(argv: list[str] | None = None) -> int:
             zctl_mod.take_one_shot(cli, "inner", 2, "png", 85, p)
             return p
 
+        def _fetch_klog_chunk(since: int, max_bytes: int) -> tuple[bytes, int, int, int]:
+            _, hdrs, raw = cli.request("GET", "/api/klog", {"since": since, "zone": 0, "max": max_bytes})
+            low_hdrs = {str(k).lower(): v for k, v in (hdrs or {}).items()}
+            try:
+                nseq = int(low_hdrs.get("x-zizhan-next-seq", since))
+            except (TypeError, ValueError):
+                nseq = since + len(raw)
+            try:
+                tseq = int(low_hdrs.get("x-zizhan-total-seq", nseq))
+            except (TypeError, ValueError):
+                tseq = nseq
+            dropped = 1 if str(low_hdrs.get("x-zizhan-dropped", "0")) == "1" else 0
+            return raw, nseq, tseq, dropped
+
+        klog_collector = IncrementalKlogCollector(
+            _fetch_klog_chunk,
+            max_chunk_bytes=65536,
+            max_retries=3,
+            retry_sleep_s=0.4,
+        )
+
         def _query_orient_status(wait_s: float = 0.8) -> dict[str, int] | None:
             _req("POST", "/api/open", {"target": "orient-status"})
             time.sleep(wait_s)
-            lp = _zctl(host, "log", "--since", "0", timeout=35)
-            return parse_last_orient_status(lp.stdout or "")
+            klog_collector.pull()
+            return parse_last_orient_status(klog_collector.full_text())
 
         # Extend WDT & wait for SpringBoard + cover_orient_lock_watch(6s) + CC prewarm(8.5s) + SLPI ready
         _req("POST", "/api/keepalive", {"seconds": 360})
         _req("POST", "/api/open", {"target": "wake"})
         time.sleep(12.0)
 
-        early_lp = _zctl(host, "log", "--since", "0", timeout=35)
-        (out_dir / "klog-boot-early.txt").write_text(early_lp.stdout or "", encoding="utf-8", errors="replace")
+        klog_collector.pull()
+        (out_dir / "klog-boot-early.txt").write_bytes(klog_collector.full_bytes())
 
         boot_status = _query_orient_status(1.0)
         summary["boot_orient_status"] = boot_status
 
-        # Ensure unlocked inner screen is in upright wori=4 before first CC pull
-        # (if phone rests flat FaceUp on desk after unlocking stale lock_ori=1, tilt 25 deg upright once)
-        if not boot_status or boot_status.get("active_ori") != 4:
-            _req("POST", "/api/input", {"op": "accel", "x": 0, "y": 4145, "z": 8888})
-            time.sleep(2.5)
-            upright_status = _query_orient_status(0.8)
-        else:
-            upright_status = boot_status
+        # Gate #7 anti-false-green: NEVER paper over a sideways cold boot (active_ori != 4)
+        # by injecting op=accel before the first Control Center pull! Record the native state verbatim.
+        upright_status = boot_status
         summary["upright_orient_status"] = upright_status
         _cap("01-home-upright-wori4.png")
 
-        # === OBS-16: Cold-boot VERY FIRST Control Center pull ===
+        # === OBS-16: Cold-boot VERY FIRST Control Center pull (20 pt = 40 px status-bar edge start) ===
         x0, y0, x1, y1 = WORI4_CC_PULL_SWIPE
         _req(
             "POST",
@@ -747,11 +1067,16 @@ def main(argv: list[str] | None = None) -> int:
             {"op": "swipe", "panel": "inner", "x0": x0, "y0": y0, "x1": x1, "y1": y1, "ms": 260, "steps": 14},
         )
         time.sleep(1.5)
+        cc_p1_status, cc_p1_settle_polls = poll_cc_state_settled(
+            lambda: _query_orient_status(0.8),
+            max_attempts=6,
+            poll_wait_s=0.6,
+        )
         p_cc1 = _cap("02-cc-first-pull-p1.png")
-        cc_p1_pixels = analyze_cc_page1_pixels(p_cc1)
-        cc_p1_status = _query_orient_status(0.8)
+        cc_p1_pixels = analyze_cc_page1_pixels(p_cc1, ori=4)
         summary["cc_first_pull_p1_pixels"] = cc_p1_pixels
         summary["cc_first_pull_p1_status"] = cc_p1_status
+        summary["cc_first_pull_settle_polls"] = cc_p1_settle_polls
 
         # Tap Orientation Lock button ON -> verify locked==1, then tap OFF -> verify locked==0
         tx, ty = WORI4_ORIENT_LOCK_TAP
@@ -786,30 +1111,81 @@ def main(argv: list[str] | None = None) -> int:
         p_dismiss = _cap("05b-home-after-cc-dismiss.png")
         dismiss_diff = compute_image_diff(p_cc2, p_dismiss)
         summary["cc_dismiss_diff"] = dismiss_diff
-        summary["cc_after_dismiss_status"] = _query_orient_status(0.8)
+        cc_after_dismiss_status = _query_orient_status(0.8)
+        summary["cc_after_dismiss_status"] = cc_after_dismiss_status
 
-        # === OBS-15: 25-degree 4-way rotation tour (4 -> 1 -> 3 -> 2 -> 4) ===
+        # === OBS-15 & OBS-16 Gate #7: 25-deg 4-way rotation tour (4 -> 1 -> 3 -> 2 -> 4)
+        #     + 32 pt (64 px) edge Control Center pull & dismiss verification in all 4 orientations ===
         rotation_steps: list[dict[str, Any]] = []
+        cc_4way_checks: list[dict[str, Any]] = []
+        cc_4way_done: set[int] = set()
         for idx, (label, ax, ay, az, exp_ori) in enumerate(ROTATION_25DEG_SEQUENCE, start=1):
             _req("POST", "/api/input", {"op": "accel", "x": ax, "y": ay, "z": az})
             time.sleep(2.5)
             st_r = _query_orient_status(0.8)
             shot_name = f"06-rot-{idx:02d}-{label}-wori{exp_ori}.png"
             _cap(shot_name)
-            rotation_steps.append(
-                {
-                    "index": idx,
-                    "label": label,
-                    "raw_accel": [ax, ay, az],
-                    "expected_ori": exp_ori,
-                    "actual_ori": st_r.get("active_ori") if st_r else -1,
-                    "locked": st_r.get("locked") if st_r else -1,
-                    "shot": shot_name,
-                }
-            )
+            step_rec: dict[str, Any] = {
+                "index": idx,
+                "label": label,
+                "raw_accel": [ax, ay, az],
+                "expected_ori": exp_ori,
+                "actual_ori": st_r.get("active_ori") if st_r else -1,
+                "locked": st_r.get("locked") if st_r else -1,
+                "shot": shot_name,
+            }
+            if st_r:
+                for wk in ("home_ori", "sb_ori", "cc_ori"):
+                    if wk in st_r:
+                        step_rec[wk] = st_r[wk]
+            rotation_steps.append(step_rec)
+
+            # Once per distinct orientation (4, 1, 3, 2), verify 20 pt (40 px) edge CC pull + dismiss
+            if exp_ori in CC_4WAY_PULL_SPEC and exp_ori not in cc_4way_done:
+                cc_4way_done.add(exp_ori)
+                spec_4 = CC_4WAY_PULL_SPEC[exp_ori]
+                px0, py0, px1, py1 = spec_4["pull"]
+                _req(
+                    "POST",
+                    "/api/input",
+                    {"op": "swipe", "panel": "inner", "x0": px0, "y0": py0, "x1": px1, "y1": py1, "ms": 260, "steps": 14},
+                )
+                time.sleep(1.5)
+                cc_shot_name = f"06-rot-{idx:02d}-cc-pull-wori{exp_ori}.png"
+                st_pull4, pull4_settle_polls = poll_cc_state_settled(
+                    lambda: _query_orient_status(0.8),
+                    max_attempts=6,
+                    poll_wait_s=0.6,
+                )
+                _, px_4, recapture_used = capture_cc_4way_steady(
+                    capture_fn=lambda nm=cc_shot_name: _cap(nm),
+                    analyze_fn=lambda p, o=exp_ori: analyze_cc_page1_pixels(p, ori=o),
+                    cc_state=st_pull4.get("cc_state") if st_pull4 else None,
+                    sleep_fn=time.sleep,
+                    settle_s=0.4,
+                )
+                dx4, dy4 = spec_4["dismiss"]
+                _req("POST", "/api/input", {"op": "tap", "panel": "inner", "x": dx4, "y": dy4, "ms": 60})
+                time.sleep(1.5)
+                st_dis4 = _query_orient_status(0.8)
+                cc_4way_checks.append(
+                    {
+                        "ori": exp_ori,
+                        "quadrant": spec_4["quadrant"],
+                        "pull_swipe_px": list(spec_4["pull"]),
+                        "dismiss_tap_px": list(spec_4["dismiss"]),
+                        "shot": cc_shot_name,
+                        "settle_polls": pull4_settle_polls,
+                        "recapture_used": recapture_used,
+                        "pixels": px_4,
+                        "pull_status": st_pull4,
+                        "dismiss_status": st_dis4,
+                    }
+                )
         summary["rotation_25deg_steps"] = rotation_steps
+        summary["cc_4way_checks"] = cc_4way_checks
         _req("POST", "/api/input", {"op": "accel", "state": "auto"})
-        time.sleep(0.8)
+        time.sleep(2.0)
 
         # Keep display awake & refresh WDT before fold/unfold + final klog capture
         _req("POST", "/api/keepalive", {"seconds": 360})
@@ -840,11 +1216,13 @@ def main(argv: list[str] | None = None) -> int:
         summary["health"] = health_text
         summary["health_rc"] = health_rc
 
-        full_lp = _zctl(host, "log", "--since", "0", timeout=45)
-        klog_text = full_lp.stdout or ""
+        klog_collector.pull()
+        klog_bytes = klog_collector.full_bytes()
+        klog_text = klog_collector.full_text()
         klog_path = out_dir / "klog-obs15-16.txt"
-        klog_path.write_text(klog_text, encoding="utf-8", errors="replace")
-        summary["klog_bytes"] = len(klog_text)
+        klog_path.write_bytes(klog_bytes)
+        summary["klog_bytes"] = len(klog_bytes)
+        summary["klog_collector"] = klog_collector.stats()
 
         doctor_mod = _load_sibling_module("zizhan-klog-doctor.py")
         doctor_rep = doctor_mod.analyze_klog(
@@ -896,10 +1274,12 @@ def main(argv: list[str] | None = None) -> int:
             upright_status=upright_status,
             cc_p1_pixels=cc_p1_pixels,
             cc_p1_status=cc_p1_status,
+            cc_after_dismiss_status=cc_after_dismiss_status,
             orient_lock_on_status=orient_lock_on_status,
             orient_lock_off_status=orient_lock_off_status,
             cc_p2_diff=cc_p2_diff,
             rotation_steps=rotation_steps,
+            cc_4way_checks=cc_4way_checks,
             fold_closed_status=fold_closed_status,
             fold_open_status=fold_open_status,
             klog_stats=klog_stats,
@@ -912,6 +1292,15 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:
         summary["error"] = str(exc)
     finally:
+        if "klog_collector" in locals() and not (out_dir / "klog-obs15-16.txt").is_file():
+            try:
+                partial_bytes = klog_collector.full_bytes()
+                if partial_bytes:
+                    (out_dir / "klog-obs15-16.txt").write_bytes(partial_bytes)
+                    summary.setdefault("klog_bytes", len(partial_bytes))
+                    summary.setdefault("klog_collector", klog_collector.stats())
+            except Exception:
+                pass
         if booted_ios:
             print("[return] Returning to fastboot -> stock Android (pure-RAM boot_b.stock.img)...", flush=True)
             try:

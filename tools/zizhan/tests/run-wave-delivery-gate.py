@@ -758,6 +758,43 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertAlmostEqual(dwell_fail, 24.0, places=1)
             self.assertGreaterEqual(polls_fail, 7)
 
+            # 6) Phase 101G: Notes cold-launch polls up to 15.0s and stops early once list renders
+            self.assertEqual(self.mod.COLD_POLL_MAX_S.get("notes"), 15.0)
+            notes_calls: list[str] = []
+            notes_sleeps: list[float] = []
+
+            def _fake_notes_cap(nm: str):
+                notes_calls.append(nm)
+                # Initial 2.5s + 2 polls (7.5s) still dark chrome; 4th capture (10.0s) renders ready
+                if len(notes_calls) < 4:
+                    return p_wx_black, dict(wb_info)
+                return p_wx_ready, dict(wr_info)
+
+            p_n_out, info_n_out, dwell_n_out, polls_n = self.mod.wait_for_app_ready(
+                idx=2,
+                slug="notes",
+                initial_dwell_s=2.5,
+                capture_fn=_fake_notes_cap,
+                sleep_fn=lambda s: notes_sleeps.append(float(s)),
+            )
+            self.assertEqual(p_n_out, p_wx_ready)
+            self.assertTrue(info_n_out["ok"])
+            self.assertEqual(polls_n, 3)
+            self.assertAlmostEqual(dwell_n_out, 10.0, places=1)
+            self.assertLessEqual(sum(notes_sleeps), 15.0)
+
+            # Cap Notes wait at 15.0s if permanently dark (never relaxes pixel thresholds)
+            _, info_n_fail, dwell_n_fail, polls_n_fail = self.mod.wait_for_app_ready(
+                idx=2,
+                slug="notes",
+                initial_dwell_s=2.5,
+                capture_fn=lambda nm: (p_wx_black, dict(wb_info)),
+                sleep_fn=lambda s: None,
+            )
+            self.assertFalse(info_n_fail["ok"])
+            self.assertAlmostEqual(dwell_n_fail, 15.0, places=1)
+            self.assertEqual(polls_n_fail, 5)
+
     def test_c2_safari_muted_autoplay_toast_detector(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             d = Path(td)
@@ -2086,6 +2123,141 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
                 any("bilibili_video_no_motion" in r and "reason=cyclic_frame_repeat" in r for r in verdict["reasons"]),
                 verdict["reasons"],
             )
+
+    def test_phase101a_gate7_boot_orient_wori4_requirement(self) -> None:
+        self.assertEqual(self.mod.WORI4_ACCEL_OVERRIDE, (0, 4145, 8888))
+        st = self.mod.parse_last_orient_status(
+            "Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori=4 cc_state=0 fold_flag=0 home_ori=4 sb_ori=4 cc_ori=4"
+        )
+        self.assertEqual(st["active_ori"], 4)
+        self.assertEqual(st["home_ori"], 4)
+        self.assertEqual(st["sb_ori"], 4)
+
+        base_kw = dict(
+            apps_18_report={"total": 18, "nonblack_ok": 18, "missing_spawns": [], "transition_failed": []},
+            safari_av={"motion": {"ok": True, "moving_pairs": 2}, "stage_klog": {"webkit_media_hits": 1, "audio_pcm": {"ok": True, "nonzero_sessions": 1}}},
+            bilibili_av={"motion": {"ok": True, "moving_pairs": 2}, "upright_aspect_ok": True, "stage_klog": {"bili_audio_active_hits": 1, "audio_pcm": {"stereo_ok": True, "stereo_sessions": 1}}},
+            camera_photos={"viewfinder_ok": True, "thumb_updated": True, "photos_opened": True, "opened_via": "camera_thumb", "stage_klog": {"photo_exif_count": 1, "open_pass_count": 1}},
+            outer_sleep={"outer_ok": True, "sleep_wake_ok": True},
+            klog_invariants={
+                "audio_pcm": {"ok": True, "stereo_ok": True, "nonzero_sessions": 2, "stereo_sessions": 2},
+                "audio_hal": {"ok": True},
+                "gpu_bo_pool": {"ok": True, "pool_mib": 1536, "fell_back_max": 0},
+                "wifi_dhcp": {"ok": True},
+                "bt_ibs": {"ok": True},
+                "silence_invariant": {"ok": True},
+                "obs01_sleep": {"ok": True},
+            },
+            health_rc=0,
+            health_text="Verdict: PASS  Crashes: 0",
+            doctor_rc=0,
+            doctor_report={"overall_verdict": "PASS", "redlines": {}},
+            crash_triage_rc=0,
+            crash_triage_report={"crash_count": 0, "blocking_crash_count": 0},
+        )
+        v_ok = self.mod.evaluate_delivery_gate_verdict(
+            **base_kw,
+            boot_orient_status={"locked": 0, "active_ori": 4, "home_ori": 4, "sb_ori": 4},
+        )
+        self.assertEqual(v_ok["verdict"], "PASS", v_ok)
+
+        v_sideways = self.mod.evaluate_delivery_gate_verdict(
+            **base_kw,
+            boot_orient_status={"locked": 0, "active_ori": 1, "home_ori": 4, "sb_ori": 1},
+        )
+        self.assertEqual(v_sideways["verdict"], "FAIL")
+        self.assertTrue(any("boot_orient_not_upright_wori4" in r for r in v_sideways["reasons"]), v_sideways["reasons"])
+        self.assertTrue(any("boot_orient_window_mismatch:sb_ori=1" in r for r in v_sideways["reasons"]), v_sideways["reasons"])
+
+    def test_phase101f_bilibili_sideways_90deg_blocked(self) -> None:
+        """Gate #7 anti-false-green: 1080x958 frame with left/right vertical Home Bar must fail upright_aspect_ok."""
+        w, h = 270, 240  # Exact 1.125 aspect ratio matching 1080x958 inner panel
+
+        def _make_homebar_png(path: Path, edge: str) -> None:
+            buf = bytearray([245, 245, 245] * (w * h))
+            # Add colorful feed card interior so analyze_png() marks frame non-black & ok
+            for y in range(40, 190):
+                for x in range(40, 230):
+                    off = (y * w + x) * 3
+                    buf[off : off + 3] = bytes([(x * 3) % 220 + 20, (y * 2) % 200 + 30, 140])
+            if edge == "bottom":
+                for y in range(h - 7, h - 4):
+                    for x in range(int(0.39 * w), int(0.61 * w)):
+                        off = (y * w + x) * 3
+                        buf[off : off + 3] = b"\x00\x00\x00"
+            elif edge == "left":
+                for y in range(int(0.30 * h), int(0.70 * h)):
+                    for x in range(3, 6):
+                        off = (y * w + x) * 3
+                        buf[off : off + 3] = b"\x00\x00\x00"
+            elif edge == "right":
+                for y in range(int(0.30 * h), int(0.70 * h)):
+                    for x in range(w - 6, w - 3):
+                        off = (y * w + x) * 3
+                        buf[off : off + 3] = b"\x00\x00\x00"
+            _write_rgb_png(path, w, h, bytes(buf))
+
+        with tempfile.TemporaryDirectory() as td:
+            p_upright = Path(td) / "bili-upright.png"
+            p_left = Path(td) / "bili-sideways-ori3.png"
+            p_right = Path(td) / "bili-sideways-ori4.png"
+            _make_homebar_png(p_upright, "bottom")
+            _make_homebar_png(p_left, "left")
+            _make_homebar_png(p_right, "right")
+
+            info_up = self.mod.analyze_png(p_upright)
+            chk_up = self.mod.evaluate_bilibili_upright_orientation(info_up, p_upright, [p_upright], expected_ori=1)
+            self.assertTrue(chk_up["upright_aspect_ok"], chk_up)
+            self.assertFalse(chk_up["sideways_detected"], chk_up)
+            self.assertEqual(chk_up["feed"]["edge"], "bottom")
+
+            # Exact wave-c-v66-cam failure mode: physical aspect is 1.125 (passes old check!),
+            # but vertical Home Bar on left edge proves 90-deg sideways ori=3 rotation.
+            info_left = self.mod.analyze_png(p_left)
+            self.assertTrue(1.00 <= info_left["aspect_ratio"] <= 1.25)
+            chk_left = self.mod.evaluate_bilibili_upright_orientation(info_left, p_left, [p_left], expected_ori=1)
+            self.assertFalse(chk_left["upright_aspect_ok"], chk_left)
+            self.assertTrue(chk_left["sideways_detected"], chk_left)
+            self.assertEqual(chk_left["feed"]["edge"], "left")
+
+            info_right = self.mod.analyze_png(p_right)
+            chk_right = self.mod.evaluate_bilibili_upright_orientation(info_right, p_right, [p_right], expected_ori=1)
+            self.assertFalse(chk_right["upright_aspect_ok"], chk_right)
+            self.assertTrue(chk_right["sideways_detected"], chk_right)
+            self.assertEqual(chk_right["feed"]["edge"], "right")
+
+            # Also verify verdict blocks when sideways_detected=True even if motion/audio passed
+            verdict = self.mod.evaluate_delivery_gate_verdict(
+                apps_18_report={"total": 18, "nonblack_ok": 18, "missing_spawns": [], "transition_failed": []},
+                safari_av={"motion": {"ok": True, "moving_pairs": 2}, "stage_klog": {"webkit_media_hits": 1, "audio_pcm": {"ok": True, "nonzero_sessions": 1}}},
+                bilibili_av={
+                    "motion": {"ok": True, "moving_pairs": 2},
+                    "upright_aspect_ok": chk_left["upright_aspect_ok"],
+                    "orientation_check": chk_left,
+                    "stage_klog": {"bili_audio_active_hits": 1, "audio_pcm": {"stereo_ok": True, "stereo_sessions": 1}},
+                },
+                camera_photos={"viewfinder_ok": True, "thumb_updated": True, "photos_opened": True, "opened_via": "camera_thumb", "stage_klog": {"photo_exif_count": 1, "open_pass_count": 1}},
+                outer_sleep={"outer_ok": True, "sleep_wake_ok": True},
+                klog_invariants={
+                    "audio_pcm": {"ok": True, "stereo_ok": True, "nonzero_sessions": 2, "stereo_sessions": 2},
+                    "audio_hal": {"ok": True},
+                    "gpu_bo_pool": {"ok": True, "pool_mib": 1536, "fell_back_max": 0},
+                    "wifi_dhcp": {"ok": True},
+                    "bt_ibs": {"ok": True},
+                    "silence_invariant": {"ok": True},
+                    "obs01_sleep": {"ok": True},
+                },
+                health_rc=0,
+                health_text="Verdict: PASS  Crashes: 0",
+                doctor_rc=0,
+                doctor_report={"overall_verdict": "PASS", "redlines": {}},
+                crash_triage_rc=0,
+                crash_triage_report={"crash_count": 0, "blocking_crash_count": 0},
+                boot_orient_status={"locked": 0, "active_ori": 4, "home_ori": 4, "sb_ori": 4},
+            )
+            self.assertEqual(verdict["verdict"], "FAIL")
+            self.assertTrue(any("bilibili_sideways_90deg" in r for r in verdict["reasons"]), verdict["reasons"])
+            self.assertIn("bilibili_aspect_ratio_invalid", verdict["reasons"])
 
 
 if __name__ == "__main__":

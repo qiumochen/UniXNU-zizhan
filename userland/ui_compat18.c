@@ -4197,26 +4197,29 @@ static unsigned long zizhan_main_scene_supported_orientations(id self,SEL select
         }
     }
     if(has_client) {
-        /* OBS-14: bili-universal forces iPad landscape (ori=3, 958x1080) even though zizhan's
-         * upright inner panel (ori=1, 1080x958) is already wider than tall. Keep it upright when
-         * SpringBoard's orientation lock is Portrait (1) unless opted out. */
-        if ((orig & 0x2UL) == 0UL && (orig & 0x18UL) != 0UL && !boot_option("zizhan_no_bili_compat=1")) {
-            int sb_locked = 0;
-            long sb_lock_ori = 0;
-            zizhan_query_lock_manager(&sb_locked, &sb_lock_ori);
-            if (sb_locked && sb_lock_ori == 1L) {
-                id capp = (fast_h || (hcls && method_abi(class_getInstanceMethod(hcls, abi->s_app), "@", 0, "")))
-                              ? ((id(*)(id, SEL))objc_msgSend)(self, abi->s_app) : nil;
-                if (capp) {
-                    SEL s_bid = sel_registerName("bundleIdentifier");
-                    id bid = method_abi(class_getInstanceMethod(object_getClass(capp), s_bid), "@", 0, "")
-                                 ? ((id(*)(id, SEL))objc_msgSend)(capp, s_bid) : nil;
-                    char bbuf[64] = "";
-                    if (bid && CFGetTypeID((CFTypeRef)bid) == CFStringGetTypeID() &&
-                        CFStringGetCString((CFStringRef)bid, bbuf, sizeof(bbuf), kCFStringEncodingUTF8) &&
-                        strcmp(bbuf, "tv.danmaku.bilianime") == 0) {
+        /* Phase 101A / OBS-14: On unfolded inner panel, upright is wori=4 (0x10UL) and free 4-way
+         * rotation is 0x1eUL. Only force Portrait 0x2UL for bili-universal when the user explicitly
+         * locked orientation 1 in SpringBoard (or set zizhan_bili_legacy_wori1=1). Otherwise keep
+         * all 4 orientations enabled so bili-universal matches wori=4 upright without 90-deg mismatch. */
+        if ((orig & 0x1eUL) != 0x1eUL && !boot_option("zizhan_no_bili_compat=1")) {
+            id capp = (fast_h || (hcls && method_abi(class_getInstanceMethod(hcls, abi->s_app), "@", 0, "")))
+                          ? ((id(*)(id, SEL))objc_msgSend)(self, abi->s_app) : nil;
+            if (capp) {
+                SEL s_bid = sel_registerName("bundleIdentifier");
+                id bid = method_abi(class_getInstanceMethod(object_getClass(capp), s_bid), "@", 0, "")
+                             ? ((id(*)(id, SEL))objc_msgSend)(capp, s_bid) : nil;
+                char bbuf[64] = "";
+                if (bid && CFGetTypeID((CFTypeRef)bid) == CFStringGetTypeID() &&
+                    CFStringGetCString((CFStringRef)bid, bbuf, sizeof(bbuf), kCFStringEncodingUTF8) &&
+                    strcmp(bbuf, "tv.danmaku.bilianime") == 0) {
+                    int sb_locked = 0;
+                    long sb_lock_ori = 0;
+                    zizhan_query_lock_manager(&sb_locked, &sb_lock_ori);
+                    const int bili_legacy = boot_option("zizhan_bili_legacy_wori1=1") ? 1 : 0;
+                    if (bili_legacy || (sb_locked && sb_lock_ori == 1L)) {
                         return 0x2UL;
                     }
+                    return orig | 0x1eUL;
                 }
             }
         }
@@ -4694,16 +4697,64 @@ static void zizhan_flag_unlink(const char *path)
 static id zizhan_cc_shared_controller(void)
 {
     Class cls=objc_lookUpClass("SBControlCenterController");
-    if(!cls) {
+    if(cls) {
+        SEL s_if=sel_registerName("sharedInstanceIfExists");
+        if(method_abi(class_getClassMethod(cls,s_if),"@",0,"")) {
+            id ctrl=((id(*)(Class,SEL))objc_msgSend)(cls,s_if);
+            if(ctrl) {
+                return ctrl;
+            }
+        }
+        SEL s_sh=sel_registerName("sharedInstance");
+        if(method_abi(class_getClassMethod(cls,s_sh),"@",0,"")) {
+            id ctrl=((id(*)(Class,SEL))objc_msgSend)(cls,s_sh);
+            if(ctrl) {
+                return ctrl;
+            }
+        }
+    }
+    /* 22H374 SpringBoard hosts SBControlCenterController per SBWindowScene rather than a class singleton. */
+    Class app_cls=objc_lookUpClass("UIApplication");
+    SEL s_shared=sel_registerName("sharedApplication");
+    id app=(app_cls && method_abi(class_getClassMethod(app_cls,s_shared),"@",0,""))?
+        ((id(*)(Class,SEL))objc_msgSend)(app_cls,s_shared):nil;
+    if(!app) {
         return nil;
     }
-    SEL s_if=sel_registerName("sharedInstanceIfExists");
-    if(method_abi(class_getClassMethod(cls,s_if),"@",0,"")) {
-        return ((id(*)(Class,SEL))objc_msgSend)(cls,s_if);
+    SEL s_ccc=sel_registerName("controlCenterController");
+    SEL s_wsm=sel_registerName("windowSceneManager");
+    if(method_abi(class_getInstanceMethod(object_getClass(app),s_wsm),"@",0,"")) {
+        id wsm=((id(*)(id,SEL))objc_msgSend)(app,s_wsm);
+        if(wsm) {
+            SEL s_aws=sel_registerName("activeDisplayWindowScene");
+            if(method_abi(class_getInstanceMethod(object_getClass(wsm),s_aws),"@",0,"")) {
+                id ws=((id(*)(id,SEL))objc_msgSend)(wsm,s_aws);
+                if(ws && method_abi(class_getInstanceMethod(object_getClass(ws),s_ccc),"@",0,"")) {
+                    id ctrl=((id(*)(id,SEL))objc_msgSend)(ws,s_ccc);
+                    if(ctrl) {
+                        return ctrl;
+                    }
+                }
+            }
+        }
     }
-    SEL s_sh=sel_registerName("sharedInstance");
-    if(method_abi(class_getClassMethod(cls,s_sh),"@",0,"")) {
-        return ((id(*)(Class,SEL))objc_msgSend)(cls,s_sh);
+    SEL s_scenes=sel_registerName("connectedScenes");
+    if(method_abi(class_getInstanceMethod(object_getClass(app),s_scenes),"@",0,"")) {
+        id scenes=((id(*)(id,SEL))objc_msgSend)(app,s_scenes);
+        SEL s_all=sel_registerName("allObjects");
+        if(scenes && method_abi(class_getInstanceMethod(object_getClass(scenes),s_all),"@",0,"")) {
+            id arr=((id(*)(id,SEL))objc_msgSend)(scenes,s_all);
+            CFIndex n=arr?CFArrayGetCount((CFArrayRef)arr):0;
+            for(CFIndex i=0;i<n && i<16;++i) {
+                id sc=(id)CFArrayGetValueAtIndex((CFArrayRef)arr,i);
+                if(sc && method_abi(class_getInstanceMethod(object_getClass(sc),s_ccc),"@",0,"")) {
+                    id ctrl=((id(*)(id,SEL))objc_msgSend)(sc,s_ccc);
+                    if(ctrl) {
+                        return ctrl;
+                    }
+                }
+            }
+        }
     }
     return nil;
 }
@@ -4739,6 +4790,94 @@ static long zizhan_sb_active_orientation(void)
     }
     return -1L;
 }
+static long zizhan_sb_device_orientation(void)
+{
+    Class dev_cls=objc_lookUpClass("UIDevice");
+    SEL s_cur=sel_registerName("currentDevice");
+    SEL s_ori=sel_registerName("orientation");
+    id dev=(dev_cls && method_abi(class_getClassMethod(dev_cls,s_cur),"@",0,""))?
+        ((id(*)(Class,SEL))objc_msgSend)(dev_cls,s_cur):nil;
+    if(dev && method_abi(class_getInstanceMethod(object_getClass(dev),s_ori),"qQ",0,"")) {
+        return ((long(*)(id,SEL))objc_msgSend)(dev,s_ori);
+    }
+    return -1L;
+}
+static void zizhan_sb_window_tree_oris(long *home_ori_out, int *home_vis_out,
+                                       long *sb_ori_out, long *cc_ori_out,
+                                       int log_windows)
+{
+    long home_ori=-1L, sb_ori=-1L, cc_ori=-1L;
+    int home_vis=0;
+    Class win_cls=objc_lookUpClass("UIWindow");
+    SEL s_allw=sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+    id wins=nil;
+    if(win_cls && method_abi(class_getClassMethod(win_cls,s_allw),"@",2,"BB")) {
+        wins=((id(*)(Class,SEL,BOOL,BOOL))objc_msgSend)(win_cls,s_allw,YES,NO);
+    } else if(win_cls && method_abi(class_getClassMethod(win_cls,s_allw),"@",2,"cc")) {
+        wins=((id(*)(Class,SEL,BOOL,BOOL))objc_msgSend)(win_cls,s_allw,YES,NO);
+    }
+    SEL s_wori=sel_registerName("_windowInterfaceOrientation");
+    SEL s_hidden=sel_registerName("isHidden");
+    CFIndex nw=wins?CFArrayGetCount((CFArrayRef)wins):0;
+    for(CFIndex wi=0;wi<nw && wi<32;++wi) {
+        id w=(id)CFArrayGetValueAtIndex((CFArrayRef)wins,wi);
+        if(!w) {
+            continue;
+        }
+        const char *cname=object_getClassName(w);
+        if(!cname) {
+            continue;
+        }
+        const int is_home=(strcmp(cname,"SBHomeScreenWindow")==0);
+        const int is_sb=(strcmp(cname,"SBStatusBarWindow")==0);
+        const int is_cc=(strcmp(cname,"SBControlCenterWindow")==0);
+        if(!is_home && !is_sb && !is_cc) {
+            continue;
+        }
+        Class wcls=object_getClass(w);
+        long wori=method_abi(class_getInstanceMethod(wcls,s_wori),"qQ",0,"")?
+            ((long(*)(id,SEL))objc_msgSend)(w,s_wori):-1L;
+        int hidden=method_abi(class_getInstanceMethod(wcls,s_hidden),"Bc",0,"")?
+            (int)((BOOL(*)(id,SEL))objc_msgSend)(w,s_hidden):0;
+        if(is_home) {
+            home_ori=wori;
+            home_vis=hidden?0:1;
+        } else if(is_sb) {
+            sb_ori=wori;
+        } else if(is_cc) {
+            cc_ori=wori;
+        }
+        if(log_windows) {
+            orientation_log_window("SpringBoard",w);
+        }
+    }
+    if(home_ori_out) {
+        *home_ori_out=home_ori;
+    }
+    if(home_vis_out) {
+        *home_vis_out=home_vis;
+    }
+    if(sb_ori_out) {
+        *sb_ori_out=sb_ori;
+    }
+    if(cc_ori_out) {
+        *cc_ori_out=cc_ori;
+    }
+}
+static void zizhan_cc_sync_window_orientation(id main_vc);
+
+static uint64_t zizhan_monotonic_ms_now(void)
+{
+    static mach_timebase_info_data_t tb = {0, 0};
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    if (tb.denom == 0) {
+        return 0ull;
+    }
+    return (mach_absolute_time() * tb.numer / tb.denom) / 1000000ull;
+}
+
 static void zizhan_log_orient_status(const char *tag)
 {
     int locked=-1;
@@ -4757,9 +4896,12 @@ static void zizhan_log_orient_status(const char *tag)
     }
     long active_ori=zizhan_sb_active_orientation();
     long cc_state=zizhan_cc_current_presentation_state();
-    fprintf(stderr,"Zizhan scene18: %s locked=%d lock_ori=%ld active_ori=%ld cc_state=%ld fold_flag=%d\n",
+    long home_ori=-1L, sb_ori=-1L, cc_ori=-1L;
+    int home_vis=0;
+    zizhan_sb_window_tree_oris(&home_ori,&home_vis,&sb_ori,&cc_ori,1);
+    fprintf(stderr,"Zizhan scene18: %s locked=%d lock_ori=%ld active_ori=%ld cc_state=%ld fold_flag=%d home_ori=%ld sb_ori=%ld cc_ori=%ld\n",
         tag?tag:"orient-status",locked,lock_ori,active_ori,cc_state,
-        zizhan_flag_exists(ZIZHAN_FOLD_ORIENT_LOCK_FLAG));
+        zizhan_flag_exists(ZIZHAN_FOLD_ORIENT_LOCK_FLAG),home_ori,sb_ori,cc_ori);
 }
 
 static void cover_orient_lock_watch(void *unused)
@@ -4768,19 +4910,33 @@ static void cover_orient_lock_watch(void *unused)
     static int was_closed=0;
     static int saved_state=0;
     static int boot_heal_done=0;
+    static int boot_seed_done=0;
     static int unlock_fold_ori_enabled=-1;
+    static int unfolded_seed_enabled=-1;
     static int fast_poll=-1;
+    static unsigned sb_ready_posts=0u;
+    static uint64_t last_sb_ready_ms=0ull;
+    static long last_cc_synced_ori=-1L;
     if(fast_poll<0) {
         fast_poll=boot_option("zizhan_cover_fast_poll=1")?1:0;
     }
     if(unlock_fold_ori_enabled<0) {
         unlock_fold_ori_enabled=boot_option("zizhan_unlock_fold_ori=0")?0:1;
     }
+    if(unfolded_seed_enabled<0) {
+        unfolded_seed_enabled=boot_option("zizhan_unfolded_seed_ori=0")?0:1;
+    }
     const int q=zizhan_cam_ctl_query_fast();
     const int closed=(int)(((uint32_t)q>>6)&1u);
-    /* P1-6: In normal unfolded inner-screen steady state (after boot self-heal completes,
-     * !closed && !was_closed && !saved_state), skip all ObjC reflection and relax poll to 1500 ms. */
-    if(boot_heal_done && !closed && !was_closed && !saved_state) {
+    /* P1-6 / Phase 101C: In normal unfolded inner-screen steady state (after boot self-heal &
+     * boot seed complete), skip heavy fold-lock ObjC reflection and only keep SBControlCenterWindow
+     * synchronized whenever activeInterfaceOrientation changes. */
+    if(boot_heal_done && boot_seed_done && !closed && !was_closed && !saved_state) {
+        long active_ori=zizhan_sb_active_orientation();
+        if(active_ori>=1L && active_ori<=4L && active_ori!=last_cc_synced_ori) {
+            zizhan_cc_sync_window_orientation(nil);
+            last_cc_synced_ori=active_ori;
+        }
         const int64_t delay_ns=(fast_poll?300:1500)*(int64_t)NSEC_PER_MSEC;
         dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,delay_ns),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
         return;
@@ -4855,8 +5011,42 @@ static void cover_orient_lock_watch(void *unused)
             zizhan_flag_unlink(ZIZHAN_FOLD_ORIENT_LOCK_FLAG);
             fprintf(stderr,"Zizhan scene18: cover unfolded -> restored user lock=%d\n",act-10);
         }
+        /* Phase 101C: Darwin notify handshake with backboardd sensors_thread so unfolded cold boot
+         * resting flat on a desk receives a fresh 5 -> 4 HID orientation edge AFTER SpringBoard
+         * has subscribed to CoreMotion. Never fires while folded or user-locked. */
+        long active_ori=zizhan_sb_active_orientation();
+        if(!closed && unfolded_seed_enabled && !boot_seed_done) {
+            if(has_locked) {
+                locked=(int)((BOOL(*)(id,SEL))objc_msgSend)(lm,s_locked);
+            }
+            if(locked) {
+                boot_seed_done=1;
+            } else if(active_ori==4L || (active_ori>=2L && active_ori<=4L)) {
+                boot_seed_done=1;
+            } else if(active_ori==1L) {
+                const uint64_t now_ms=zizhan_monotonic_ms_now();
+                if(sb_ready_posts<2u && (sb_ready_posts==0u || (now_ms>=last_sb_ready_ms && (now_ms-last_sb_ready_ms)>=3000ull))) {
+                    sb_ready_posts++;
+                    last_sb_ready_ms=now_ms;
+                    (void)notify_post("dev.unixnu.zizhan.sb_orient_ready");
+                    long home_ori=-1L, sb_ori=-1L, cc_ori=-1L;
+                    int home_vis=0;
+                    zizhan_sb_window_tree_oris(&home_ori,&home_vis,&sb_ori,&cc_ori,0);
+                    fprintf(stderr,"Zizhan scene18: posted sb_orient_ready #%u (active_ori=%ld dev=%ld home=%ld sb=%ld)\n",
+                        sb_ready_posts,active_ori,zizhan_sb_device_orientation(),home_ori,sb_ori);
+                } else if(sb_ready_posts>=2u && now_ms>=last_sb_ready_ms && (now_ms-last_sb_ready_ms)>=3000ull) {
+                    boot_seed_done=1;
+                }
+            }
+        } else if(!unfolded_seed_enabled) {
+            boot_seed_done=1;
+        }
+        if(active_ori>=1L && active_ori<=4L && active_ori!=last_cc_synced_ori) {
+            zizhan_cc_sync_window_orientation(nil);
+            last_cc_synced_ori=active_ori;
+        }
     }
-    const int64_t next_ns=((!boot_heal_done || closed || fast_poll)?300:1500)*(int64_t)NSEC_PER_MSEC;
+    const int64_t next_ns=((!boot_heal_done || (!closed && !boot_seed_done) || closed || fast_poll)?300:1500)*(int64_t)NSEC_PER_MSEC;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW,next_ns),dispatch_get_main_queue(),NULL,cover_orient_lock_watch);
 }
 
@@ -4871,7 +5061,8 @@ struct zizhan_cc_layout_rect {
 };
 static ZizhanCcFirstPullState g_cc_first_pull_state;
 static bool g_cc_hooks_installed;
-static void (*cc_begin_pres_original)(id,SEL,BOOL,BOOL);
+static id (*cc_begin_pres_id_original)(id,SEL,BOOL,BOOL);
+static void (*cc_begin_pres_void_original)(id,SEL,BOOL,BOOL);
 static void (*cc_eval_cont_original)(id,SEL,CGPoint);
 static void (*cc_update_pres_original)(id,SEL,id,id);
 static void (*cc_end_pres_original)(id,SEL,id);
@@ -4990,13 +5181,76 @@ static unsigned zizhan_cc_repair_module_views(id main_vc, double snapped_progres
     return repaired;
 }
 
-static void zizhan_cc_begin_presentation(id self, SEL selector, BOOL animated, BOOL interactive)
+static void zizhan_cc_sync_window_orientation(id main_vc)
 {
-    const int is_first=zizhan_cc_on_begin_presentation(&g_cc_first_pull_state,1);
-    void (*orig)(id,SEL,BOOL,BOOL)=__atomic_load_n(&cc_begin_pres_original,__ATOMIC_ACQUIRE);
-    if(orig) {
-        orig(self,selector,animated,interactive);
+    long active_ori=zizhan_sb_active_orientation();
+    if(active_ori<1L || active_ori>4L) {
+        return;
     }
+    id ctrl=zizhan_cc_shared_controller();
+    if(ctrl) {
+        SEL s_upd=sel_registerName("_updateWindowOrientation");
+        if(method_abi(class_getInstanceMethod(object_getClass(ctrl),s_upd),"v",0,"")) {
+            ((void(*)(id,SEL))objc_msgSend)(ctrl,s_upd);
+        }
+    }
+    id win=nil;
+    if(ctrl) {
+        SEL s_win=sel_registerName("window");
+        if(method_abi(class_getInstanceMethod(object_getClass(ctrl),s_win),"@",0,"")) {
+            win=((id(*)(id,SEL))objc_msgSend)(ctrl,s_win);
+        }
+    }
+    if(!win && main_vc) {
+        SEL s_view=sel_registerName("view");
+        if(method_abi(class_getInstanceMethod(object_getClass(main_vc),s_view),"@",0,"")) {
+            id v=((id(*)(id,SEL))objc_msgSend)(main_vc,s_view);
+            SEL s_win=sel_registerName("window");
+            if(v && method_abi(class_getInstanceMethod(object_getClass(v),s_win),"@",0,"")) {
+                win=((id(*)(id,SEL))objc_msgSend)(v,s_win);
+            }
+        }
+    }
+    if(!win) {
+        return;
+    }
+    Class wcls=object_getClass(win);
+    SEL s_wori=sel_registerName("_windowInterfaceOrientation");
+    if(!method_abi(class_getInstanceMethod(wcls,s_wori),"qQ",0,"")) {
+        return;
+    }
+    long cur_ori=((long(*)(id,SEL))objc_msgSend)(win,s_wori);
+    if(cur_ori==active_ori) {
+        return;
+    }
+    zizhan_cc_run_without_animation(^{
+        SEL s_leg=sel_registerName("_legacySetRotatableViewOrientation:updateStatusBar:duration:force:");
+        SEL s_rot=sel_registerName("_rotateWindowToOrientation:updateStatusBar:duration:skipCallbacks:");
+        SEL s_set=sel_registerName("_setWindowInterfaceOrientation:");
+        if(method_abi(class_getInstanceMethod(wcls,s_leg),"v",4,"qBdB") ||
+           method_abi(class_getInstanceMethod(wcls,s_leg),"v",4,"qcdc")) {
+            ((void(*)(id,SEL,long,BOOL,double,BOOL))objc_msgSend)(win,s_leg,active_ori,NO,0.0,YES);
+        } else if(method_abi(class_getInstanceMethod(wcls,s_rot),"v",4,"qBdB") ||
+                  method_abi(class_getInstanceMethod(wcls,s_rot),"v",4,"qcdc")) {
+            ((void(*)(id,SEL,long,BOOL,double,BOOL))objc_msgSend)(win,s_rot,active_ori,NO,0.0,NO);
+        } else if(method_abi(class_getInstanceMethod(wcls,s_set),"v",1,"q")) {
+            ((void(*)(id,SEL,long))objc_msgSend)(win,s_set,active_ori);
+        }
+        SEL s_needs=sel_registerName("setNeedsLayout");
+        SEL s_lay=sel_registerName("layoutIfNeeded");
+        if(method_abi(class_getInstanceMethod(wcls,s_needs),"v",0,"")) {
+            ((void(*)(id,SEL))objc_msgSend)(win,s_needs);
+        }
+        if(method_abi(class_getInstanceMethod(wcls,s_lay),"v",0,"")) {
+            ((void(*)(id,SEL))objc_msgSend)(win,s_lay);
+        }
+    });
+    long after_ori=((long(*)(id,SEL))objc_msgSend)(win,s_wori);
+    fprintf(stderr,"Zizhan cc18: synced CC window orientation %ld -> %ld (active=%ld)\n",cur_ori,after_ori,active_ori);
+}
+
+static void zizhan_cc_after_begin_presentation(id self, int is_first)
+{
     if(is_first && self) {
         SEL s_pvc=sel_registerName("pagingViewController");
         if(method_abi(class_getInstanceMethod(object_getClass(self),s_pvc),"@",0,"")) {
@@ -5009,6 +5263,27 @@ static void zizhan_cc_begin_presentation(id self, SEL selector, BOOL animated, B
             }
         }
     }
+}
+
+static id zizhan_cc_begin_presentation_id(id self, SEL selector, BOOL animated, BOOL interactive)
+{
+    zizhan_cc_sync_window_orientation(self);
+    const int is_first=zizhan_cc_on_begin_presentation(&g_cc_first_pull_state,1);
+    id (*orig)(id,SEL,BOOL,BOOL)=__atomic_load_n(&cc_begin_pres_id_original,__ATOMIC_ACQUIRE);
+    id ret=orig?orig(self,selector,animated,interactive):nil;
+    zizhan_cc_after_begin_presentation(self,is_first);
+    return ret;
+}
+
+static void zizhan_cc_begin_presentation_void(id self, SEL selector, BOOL animated, BOOL interactive)
+{
+    zizhan_cc_sync_window_orientation(self);
+    const int is_first=zizhan_cc_on_begin_presentation(&g_cc_first_pull_state,1);
+    void (*orig)(id,SEL,BOOL,BOOL)=__atomic_load_n(&cc_begin_pres_void_original,__ATOMIC_ACQUIRE);
+    if(orig) {
+        orig(self,selector,animated,interactive);
+    }
+    zizhan_cc_after_begin_presentation(self,is_first);
 }
 
 static void zizhan_cc_eval_continuation(id self, SEL selector, CGPoint location)
@@ -5101,11 +5376,18 @@ static void springboard_cc_first_pull_policy(void)
     Method m_upd=class_getInstanceMethod(cls,sel_registerName("_updatePresentationForTransitionState:withCompletionHander:"));
     Method m_end=class_getInstanceMethod(cls,sel_registerName("_endPresentationWithUUID:"));
     int hooked=0;
-    if(m_begin && (method_abi(m_begin,"v",2,"BB") || method_abi(m_begin,"v",2,"cc"))) {
+    if(m_begin && (method_abi(m_begin,"@",2,"BB") || method_abi(m_begin,"@",2,"cc"))) {
         IMP p=method_getImplementation(m_begin);
         if(p) {
-            __atomic_store_n(&cc_begin_pres_original,(void(*)(id,SEL,BOOL,BOOL))p,__ATOMIC_RELEASE);
-            (void)method_setImplementation(m_begin,(IMP)zizhan_cc_begin_presentation);
+            __atomic_store_n(&cc_begin_pres_id_original,(id(*)(id,SEL,BOOL,BOOL))p,__ATOMIC_RELEASE);
+            (void)method_setImplementation(m_begin,(IMP)zizhan_cc_begin_presentation_id);
+            hooked++;
+        }
+    } else if(m_begin && (method_abi(m_begin,"v",2,"BB") || method_abi(m_begin,"v",2,"cc"))) {
+        IMP p=method_getImplementation(m_begin);
+        if(p) {
+            __atomic_store_n(&cc_begin_pres_void_original,(void(*)(id,SEL,BOOL,BOOL))p,__ATOMIC_RELEASE);
+            (void)method_setImplementation(m_begin,(IMP)zizhan_cc_begin_presentation_void);
             hooked++;
         }
     }
@@ -6980,15 +7262,21 @@ static void zizhan_bili_ffplay_set_int_opt(id self, SEL _cmd, long long val, id 
     zizhan_bili_ijk_set_int_opt_impl(__atomic_load_n(&gOrigBiliFfplaySetIntOpt, __ATOMIC_ACQUIRE), self, _cmd, val, key);
 }
 
+static int zizhan_bili_legacy_wori1(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        cached = boot_option("zizhan_bili_legacy_wori1=1") ? 1 : 0;
+    }
+    return cached;
+}
+
 static unsigned long zizhan_bili_app_supp_ori(id self, SEL _cmd, id window) {
     IMP orig_imp = __atomic_load_n(&gOrigBiliAppSuppOri, __ATOMIC_ACQUIRE);
     unsigned long orig = orig_imp
                              ? ((unsigned long(*)(id, SEL, id))orig_imp)(self, _cmd, window)
-                             : 0x2UL;
-    unsigned long ret = orig;
-    if (zizhan_bili_on_wide_inner_screen()) {
-        ret = 0x2UL; /* UIInterfaceOrientationMaskPortrait -> 1080x958 upright wide */
-    }
+                             : 0x1eUL;
+    unsigned long ret = zizhan_bili_effective_orient_mask(
+        orig, zizhan_bili_on_wide_inner_screen() ? 1 : 0, zizhan_bili_legacy_wori1());
     static atomic_uint oriLogs = 0;
     if (atomic_fetch_add(&oriLogs, 1u) < 4u) {
         fprintf(stderr, "ZIZHAN_BILI_COMPAT: appSuppOri orig=0x%lx -> ret=0x%lx\n", orig, ret);
@@ -7000,11 +7288,9 @@ static unsigned long zizhan_bili_del_supp_ori(id self, SEL _cmd, id app, id wind
     IMP orig_imp = __atomic_load_n(&gOrigBiliDelSuppOri, __ATOMIC_ACQUIRE);
     unsigned long orig = orig_imp
                              ? ((unsigned long(*)(id, SEL, id, id))orig_imp)(self, _cmd, app, window)
-                             : 0x2UL;
-    unsigned long ret = orig;
-    if (zizhan_bili_on_wide_inner_screen()) {
-        ret = 0x2UL; /* UIInterfaceOrientationMaskPortrait -> 1080x958 upright wide */
-    }
+                             : 0x1eUL;
+    unsigned long ret = zizhan_bili_effective_orient_mask(
+        orig, zizhan_bili_on_wide_inner_screen() ? 1 : 0, zizhan_bili_legacy_wori1());
     static atomic_uint delOriLogs = 0;
     if (atomic_fetch_add(&delOriLogs, 1u) < 8u) {
         fprintf(stderr, "ZIZHAN_BILI_COMPAT: delSuppOri orig=0x%lx -> ret=0x%lx\n", orig, ret);
@@ -7016,13 +7302,21 @@ static unsigned long zizhan_bili_vc_supp_ori(id self, SEL _cmd) {
     IMP orig_imp = __atomic_load_n(&gOrigBiliVcSuppOri, __ATOMIC_ACQUIRE);
     unsigned long orig = orig_imp
                              ? ((unsigned long(*)(id, SEL))orig_imp)(self, _cmd)
-                             : 0x2UL;
+                             : 0x1eUL;
     unsigned long ret = orig;
-    if (zizhan_bili_on_wide_inner_screen() && orig != 0UL && (orig & 0x2UL) == 0UL) {
-        ret = orig | 0x2UL; /* ensure non-empty intersection with Portrait 0x2 */
-        static atomic_uint vcOriLogs = 0;
-        if (atomic_fetch_add(&vcOriLogs, 1u) < 6u) {
-            fprintf(stderr, "ZIZHAN_BILI_COMPAT: vcSuppOri orig=0x%lx -> ret=0x%lx\n", orig, ret);
+    if (zizhan_bili_on_wide_inner_screen() && orig != 0UL) {
+        if (zizhan_bili_legacy_wori1()) {
+            if ((orig & 0x2UL) == 0UL) {
+                ret = orig | 0x2UL;
+            }
+        } else if ((orig & 0x1eUL) != 0x1eUL) {
+            ret = orig | 0x1eUL;
+        }
+        if (ret != orig) {
+            static atomic_uint vcOriLogs = 0;
+            if (atomic_fetch_add(&vcOriLogs, 1u) < 6u) {
+                fprintf(stderr, "ZIZHAN_BILI_COMPAT: vcSuppOri orig=0x%lx -> ret=0x%lx\n", orig, ret);
+            }
         }
     }
     return ret;
@@ -7033,7 +7327,7 @@ static void zizhan_bili_scene_req_geom(id self, SEL _cmd, id prefs, id handler) 
         SEL sOri = sel_registerName("interfaceOrientations");
         if (method_abi(class_getInstanceMethod(object_getClass(prefs), sOri), "Q", 0, "")) {
             unsigned long mask = ((unsigned long(*)(id, SEL))objc_msgSend)(prefs, sOri);
-            if ((mask & 0x2UL) == 0UL && (mask & 0x18UL) != 0UL) {
+            if (zizhan_bili_should_suppress_geom_mask(mask, 1)) {
                 static atomic_uint geomLogs = 0;
                 if (atomic_fetch_add(&geomLogs, 1u) < 8u) {
                     fprintf(stderr, "ZIZHAN_BILI_COMPAT: suppressed landscape-only geometry update mask=0x%lx\n", mask);
@@ -7127,8 +7421,11 @@ static void zizhan_bili_compat_policy(void) {
     }
     Class vcCls = objc_lookUpClass("UIViewController");
     if (vcCls && !__atomic_load_n(&gOrigBiliVcSuppOri, __ATOMIC_ACQUIRE)) {
-        Method m = class_getInstanceMethod(vcCls, sel_registerName("_supportedInterfaceOrientations"));
-        if (m && method_abi(m, "Q", 0, "")) {
+        Method m = class_getInstanceMethod(vcCls, sel_registerName("__supportedInterfaceOrientations"));
+        if (!m) {
+            m = class_getInstanceMethod(vcCls, sel_registerName("_supportedInterfaceOrientations"));
+        }
+        if (m && method_abi(m, "Qq", 0, "")) {
             zizhan_swizzle_release_imp(m, (IMP)zizhan_bili_vc_supp_ori, &gOrigBiliVcSuppOri);
         }
     }

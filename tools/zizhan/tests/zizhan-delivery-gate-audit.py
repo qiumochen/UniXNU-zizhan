@@ -607,6 +607,129 @@ class DeliveryGateAuditTests(unittest.TestCase):
                 rep_fail["blocking_failures"],
             )
 
+    def test_phase101a_gate7_wave1_anti_false_green_audit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-audit-g7-") as td:
+            root = Path(td)
+            w1 = _build_wave1(self.mod, root)
+            w2 = _build_wave2(self.mod, root)
+            sum_p = w1 / "summary.json"
+            base_s = json.loads(sum_p.read_text(encoding="utf-8"))
+
+            # Populate strict Gate #7 passing fields -> MACHINE_PASS
+            base_s["boot_orient_status"] = {"locked": 0, "active_ori": 4, "home_ori": 4, "sb_ori": 4}
+            base_s["cc_first_pull_p1_status"] = {"locked": 0, "active_ori": 4, "cc_state": 2}
+            base_s["cc_after_dismiss_status"] = {"locked": 0, "active_ori": 4, "cc_state": 0}
+            base_s["obs15_16_klog"] = {
+                "cc_hooks_installed": 4,
+                "cc_prewarm_complete": True,
+                "slpi_live_accel": {"ok": True, "valid_samples": 3},
+            }
+            base_s["cc_4way_checks"] = [
+                {
+                    "ori": o,
+                    "pixels": {"page1_visible": True},
+                    "pull_status": {"active_ori": o, "cc_state": 2},
+                    "dismiss_status": {"cc_state": 0},
+                }
+                for o in (4, 1, 3, 2)
+            ]
+            sum_p.write_text(json.dumps(base_s), encoding="utf-8")
+            rep_ok = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2)
+            self.assertEqual(rep_ok["machine_verdict"], "MACHINE_PASS", rep_ok["blocking_failures"])
+
+            # Mutate to Gate #6 false-green signature (boot=1, hooks=3, prewarm=False, cc_state=-1) -> MACHINE_FAIL
+            bad_s = dict(base_s)
+            bad_s["boot_orient_status"] = {"locked": 0, "active_ori": 1}
+            bad_s["cc_first_pull_p1_status"] = {"locked": 0, "active_ori": 4, "cc_state": -1}
+            bad_s["obs15_16_klog"] = {
+                "cc_hooks_installed": 3,
+                "cc_prewarm_complete": False,
+                "slpi_live_accel": {"ok": False, "valid_samples": 0},
+            }
+            sum_p.write_text(json.dumps(bad_s), encoding="utf-8")
+            rep_bad = self.mod.audit_delivery_gate(wave_obs15_16=w1, wave_delivery=w2)
+            self.assertEqual(rep_bad["machine_verdict"], "MACHINE_FAIL")
+            bf = rep_bad["blocking_failures"]
+            self.assertTrue(any("boot_orient_not_upright_wori4" in x for x in bf), bf)
+            self.assertTrue(any("cc_first_pull_state_not_2:-1" in x for x in bf), bf)
+            self.assertTrue(any("cc_hooks_not_4:3" in x for x in bf), bf)
+            self.assertTrue(any("cc_prewarm_not_complete" in x for x in bf), bf)
+            self.assertTrue(any("slpi_live_accel_unhealthy" in x for x in bf), bf)
+
+    def test_phase101h_out_dir_allow_attended_historical_whitelist(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="zizhan-audit-allow-") as td:
+            root = Path(td)
+            w1 = _build_wave1(self.mod, root)
+            w2 = _build_wave2(self.mod, root)
+            out_dir = root / "out"
+            out_dir.mkdir()
+
+            hist_name = "delivery-20261219-v63-v98-attended"
+            hist_dir = out_dir / hist_name
+            hist_dir.mkdir()
+            manifest_p = hist_dir / "DELIVERY_MANIFEST.json"
+            manifest_p.write_text(json.dumps({"gate": 6, "signed": True}), encoding="utf-8")
+
+            # 1) Default (empty allowlist) MUST still block post-freeze *-attended package
+            rep_def = self.mod.audit_out_dir(out_dir, freeze_since="2026-12-16")
+            self.assertFalse(rep_def["ok"])
+            self.assertEqual(len(rep_def["unauthorized_attended_packages"]), 1)
+            self.assertEqual(rep_def["approved_historical_attended"], [])
+
+            # 2) Explicit allowlist + valid DELIVERY_MANIFEST.json -> PASS and recorded in approved_historical_attended
+            rep_ok = self.mod.audit_out_dir(
+                out_dir, freeze_since="2026-12-16", allowed_attended=[hist_name]
+            )
+            self.assertTrue(rep_ok["ok"], rep_ok)
+            self.assertEqual(rep_ok["unauthorized_attended_packages"], [])
+            self.assertEqual(len(rep_ok["approved_historical_attended"]), 1)
+            self.assertEqual(rep_ok["approved_historical_attended"][0]["name"], hist_name)
+            self.assertEqual(rep_ok["approved_historical_attended"][0]["manifest"], "DELIVERY_MANIFEST.json")
+
+            # CLI --allow-attended end-to-end integration
+            rc_cli = self.mod.main(
+                [
+                    "--wave-obs15-16", str(w1),
+                    "--wave-delivery", str(w2),
+                    "--out-dir", str(out_dir),
+                    "--allow-attended", hist_name,
+                    "--json",
+                ]
+            )
+            self.assertEqual(rc_cli, 0)
+
+            # 3a) Allowlisted package missing valid manifest (deleted or empty/invalid JSON) -> MUST STILL BLOCK
+            manifest_p.unlink()
+            rep_no_man = self.mod.audit_out_dir(
+                out_dir, freeze_since="2026-12-16", allowed_attended=[hist_name]
+            )
+            self.assertFalse(rep_no_man["ok"])
+            self.assertEqual(rep_no_man["approved_historical_attended"], [])
+            self.assertTrue(
+                any("allowlisted_missing_valid_manifest" in f for f in rep_no_man["blocking_failures"]),
+                rep_no_man["blocking_failures"],
+            )
+
+            # Invalid/empty JSON manifest must also be rejected
+            manifest_p.write_text("{}", encoding="utf-8")
+            rep_empty_man = self.mod.audit_out_dir(
+                out_dir, freeze_since="2026-12-16", allowed_attended=[hist_name]
+            )
+            self.assertFalse(rep_empty_man["ok"])
+
+            # 3b) Restore valid manifest, add an extra non-allowlisted post-freeze *-attended -> MUST STILL BLOCK
+            manifest_p.write_text(json.dumps({"gate": 6, "signed": True}), encoding="utf-8")
+            rogue_dir = out_dir / "phase101h-20261220-v67-attended"
+            rogue_dir.mkdir()
+            (rogue_dir / "DELIVERY_MANIFEST.json").write_text(json.dumps({"rogue": True}), encoding="utf-8")
+            rep_rogue = self.mod.audit_out_dir(
+                out_dir, freeze_since="2026-12-16", allowed_attended=[hist_name]
+            )
+            self.assertFalse(rep_rogue["ok"])
+            self.assertEqual(len(rep_rogue["approved_historical_attended"]), 1)
+            self.assertEqual(len(rep_rogue["unauthorized_attended_packages"]), 1)
+            self.assertEqual(rep_rogue["unauthorized_attended_packages"][0]["name"], rogue_dir.name)
+
 
 if __name__ == "__main__":
     unittest.main()

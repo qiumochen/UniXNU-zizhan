@@ -70,6 +70,48 @@ MAX_PRELINK_CMDLINE_UTF8_BYTES = 1020
 MAX_CHOSEN_BOOT_ARGS_BYTES = 1020
 MAX_COMBINED_BOOT_ARGS_BYTES = 2047
 DEFAULT_MAX_BATTERY_TEMP_TENTHS_C = 430
+REQUIRED_ADT_CPUS = 8
+
+
+def validate_adt_cpu_count(cpus: int | str, allow_non8: bool = False) -> int:
+    """Validate XNU ADT --cpus count for SM8475 (4+3+1).
+
+    CPUS in ci_boot_ufs.sh maps directly to ADT cpu_count (NOT compiler -j jobs).
+    Passing CPUS=4 hides all big/prime cores and hangs boot on the console log page.
+    """
+    if isinstance(cpus, bool):
+        raise ValueError(
+            f"invalid CPUS={cpus!r}: expected integer 8 for XNU ADT --cpus "
+            "(use ZIZHAN_BUILD_JOBS or JOBS for compiler concurrency)"
+        )
+    if isinstance(cpus, str):
+        raw = cpus.strip()
+        if not re.fullmatch(r"[0-9]+", raw):
+            raise ValueError(
+                f"invalid CPUS={cpus!r}: expected integer 8 for XNU ADT --cpus "
+                "(keep CPUS=8 for packaging; use ZIZHAN_BUILD_JOBS or JOBS for compiler concurrency)"
+            )
+        val = int(raw, 10)
+    elif isinstance(cpus, int):
+        val = cpus
+    else:
+        raise ValueError(
+            f"invalid CPUS={cpus!r}: expected integer 8 for XNU ADT --cpus "
+            "(use ZIZHAN_BUILD_JOBS or JOBS for compiler concurrency)"
+        )
+    if val < 1 or val > REQUIRED_ADT_CPUS:
+        raise ValueError(
+            f"CPUS={val} out of SM8475 range [1, {REQUIRED_ADT_CPUS}]: keep CPUS=8 for ADT packaging "
+            "and use ZIZHAN_BUILD_JOBS or JOBS for compiler concurrency"
+        )
+    if val != REQUIRED_ADT_CPUS and not allow_non8:
+        raise ValueError(
+            f"CPUS={val} rejected: CPUS sets XNU ADT --cpus (not compiler -j jobs). "
+            f"SM8475 (4+3+1) requires CPUS={REQUIRED_ADT_CPUS}; non-8 hides big/prime cores and hangs boot. "
+            "Keep CPUS=8 for packaging and use ZIZHAN_BUILD_JOBS or JOBS for compiler concurrency "
+            "(set ZIZHAN_ALLOW_NON8_CPUS=1 only for intentional bring-up diagnostics)"
+        )
+    return val
 
 
 def canonical_bootarg_key(token: str) -> str:
@@ -414,6 +456,10 @@ def _cli() -> int:
     p_trial.add_argument("name")
     p_trial.add_argument("--allow-reinstall", action="store_true")
 
+    p_cpus = sub.add_parser("check-cpus")
+    p_cpus.add_argument("cpus")
+    p_cpus.add_argument("--allow-non8", action="store_true")
+
     p_cycle = sub.add_parser("preflight-cycle")
     p_cycle.add_argument("--image", required=True)
     p_cycle.add_argument("--run", required=True)
@@ -432,6 +478,8 @@ def _cli() -> int:
             validate_output_dir(ns.output_dir)
         elif ns.cmd == "check-trial-name":
             validate_trial_name(ns.name, allow_reinstall=ns.allow_reinstall)
+        elif ns.cmd == "check-cpus":
+            validate_adt_cpu_count(ns.cpus, allow_non8=ns.allow_non8)
         elif ns.cmd == "preflight-cycle":
             validate_output_name(ns.run)
             if not ns.allow_attended_no_autoreset:

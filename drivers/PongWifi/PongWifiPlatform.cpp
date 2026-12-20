@@ -16,6 +16,7 @@
 #include "PongWifiInputs.h"
 #include "PongWifiTestInputs.h"
 #include "PongWifiMsi.h"
+#include "ZizhanWifiMacPlan.h"
 #include "QcomRpmh.h"
 #include "../PongPower/ZizhanRpmhBatch.h"
 #include "../PongPower/ZizhanRpmhReceipt.h"
@@ -1043,10 +1044,11 @@ extern "C" void pong_smmu_lease_unlock(void) {
  if(lk) { IOLockUnlock(lk); }
 }
 
-/* Phase 102: Derive a deterministic locally-administered unicast QCA6490 station MAC
- * (02:03:7f:XX:YY:ZZ) from /chosen unique-chip-id (+ chip-id / board-id) so en0 keeps a
- * stable DHCP IPv4 lease across cold boots without storing any device MAC in source control.
- * Explicit boot-arg zizhan_wifi_random_mac=1 restores QCA6490 firmware's per-boot random MAC. */
+/* Phase 102 / UAT-47: Derive a deterministic locally-administered unicast QCA6490 station MAC
+ * (02:03:7f:XX:YY:ZZ) from /chosen unique-chip-id (+ chip-id) via ZizhanWifiMacPlan.h so en0
+ * keeps a stable DHCP IPv4 lease across cold boots without storing any device MAC in source.
+ * Explicit boot-arg zizhan_wifi_random_mac=1 or missing/invalid unique-chip-id safely falls back
+ * to QCA6490 firmware's per-boot random MAC. */
 extern "C" int pong_wifi_board_mac(uint8_t out[6]) {
  if(!out) {
   return -1;
@@ -1062,68 +1064,39 @@ extern "C" int pong_wifi_board_mac(uint8_t out[6]) {
   memcpy(out,cachedMac,6);
   return 0;
  }
- uint64_t seed=0x5a495a48414e5746ULL; /* "ZIZHANWF" */
- bool haveChipId=false;
+ ZizhanWifiMacInput in={};
+ in.random_mac_flag=0u;
  IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
  if(chosen) {
   if(auto *explicitMac=OSDynamicCast(OSData,chosen->getProperty("mac-address-wifi0"))) {
-   if(explicitMac->getLength()==6u) {
-    const uint8_t *m=static_cast<const uint8_t *>(explicitMac->getBytesNoCopy());
-    bool nonZero=false;
-    for(unsigned i=0u;i<6u;++i) {
-     if(m[i]!=0u) {
-      nonZero=true;
-     }
-    }
-    if(nonZero && (m[0]&1u)==0u) {
-     memcpy(cachedMac,m,6);
-     __atomic_store_n(&cachedReady,1,__ATOMIC_RELEASE);
-     memcpy(out,cachedMac,6);
-     chosen->release();
-     return 0;
-    }
-   }
+   in.explicit_mac=static_cast<const uint8_t *>(explicitMac->getBytesNoCopy());
+   in.explicit_mac_len=explicitMac->getLength();
   }
   if(auto *ecid=OSDynamicCast(OSData,chosen->getProperty("unique-chip-id"))) {
-   const uint8_t *b=static_cast<const uint8_t *>(ecid->getBytesNoCopy());
-   const unsigned n=ecid->getLength();
-   for(unsigned i=0u;i<n;++i) {
-    seed^=uint64_t(b[i]);
-    seed*=0x100000001b3ULL;
-   }
-   if(n>0u) {
-    haveChipId=true;
-   }
+   in.unique_chip_id=static_cast<const uint8_t *>(ecid->getBytesNoCopy());
+   in.unique_chip_id_len=ecid->getLength();
   }
   if(auto *cid=OSDynamicCast(OSData,chosen->getProperty("chip-id"))) {
-   const uint8_t *b=static_cast<const uint8_t *>(cid->getBytesNoCopy());
-   const unsigned n=cid->getLength();
-   for(unsigned i=0u;i<n;++i) {
-    seed^=uint64_t(b[i])<<8;
-    seed*=0x100000001b3ULL;
-   }
+   in.chip_id=static_cast<const uint8_t *>(cid->getBytesNoCopy());
+   in.chip_id_len=cid->getLength();
   }
+ }
+ uint8_t mac[6]={0,0,0,0,0,0};
+ ZizhanWifiMacSource src=ZIZHAN_WIFI_MAC_SOURCE_NONE;
+ const int rc=zizhan_wifi_derive_board_mac(&in,mac,&src);
+ if(chosen) {
   chosen->release();
  }
- /* SplitMix64 finalizer */
- uint64_t h=seed+0x9e3779b97f4a7c15ULL;
- h=(h^(h>>30))*0xbf58476d1ce4e5b9ULL;
- h=(h^(h>>27))*0x94d049bb133111ebULL;
- h=h^(h>>31);
- uint8_t mac[6];
- mac[0]=0x02u; /* IEEE 802 locally-administered unicast */
- mac[1]=0x03u;
- mac[2]=0x7fu;
- mac[3]=uint8_t((h>>16)&0xffu);
- mac[4]=uint8_t((h>>8)&0xffu);
- mac[5]=uint8_t(h&0xffu);
- if((mac[3]|mac[4]|mac[5])==0u) {
-  mac[5]=0x01u;
+ if(rc!=0) {
+  memset(out,0,6);
+  return -1;
  }
  memcpy(cachedMac,mac,6);
  __atomic_store_n(&cachedReady,1,__ATOMIC_RELEASE);
  memcpy(out,mac,6);
- IOLog("PongWifi: deterministic board MAC %02x:%02x:%02x:%02x:%02x:%02x (chip_id=%d)\n",
-  mac[0],mac[1],mac[2],mac[3],mac[4],mac[5],haveChipId?1:0);
+ if(src==ZIZHAN_WIFI_MAC_SOURCE_DERIVED) {
+  IOLog("PongWifi: deterministic board MAC %02x:%02x:%02x:%02x:%02x:%02x (chip_id=1)\n",
+   mac[0],mac[1],mac[2],mac[3],mac[4],mac[5]);
+ }
  return 0;
 }

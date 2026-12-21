@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import sys
 import tempfile
 import threading
@@ -69,10 +70,23 @@ def load_pin_state() -> dict:
 def save_pin_state(st: dict) -> None:
     pin_state_path.write_text(json.dumps(st), encoding="utf-8")
 
-def print_pin_entry(entry: dict) -> None:
-    print(f"pin={entry['pin']} size={entry['size']}")
+def print_pin_entry(entry: dict, *, force_pin_zero: bool = False) -> None:
+    pin_out = 0 if force_pin_zero else entry["pin"]
+    print(f"pin={pin_out} size={entry['size']}")
     for ext in entry["extents"]:
         print(f"EXT {ext['logical']} {ext['physical']} {ext['length']} {ext['flags']}")
+
+def pinalloc_bin_status(bin_path: str) -> tuple[bool, str, bool]:
+    p = map_remote(bin_path)
+    if p.is_file():
+        raw = p.read_bytes()
+        sha = hashlib.sha256(raw).hexdigest()
+        is_new = b"f2fs-nocow-pin" in raw
+        return True, sha, is_new
+    if os.environ.get("FAKE_PINALLOC_MISSING") == "1":
+        return False, "", False
+    # Default virtual up-to-date pinalloc when test does not pre-seed a binary file
+    return True, "a" * 64, True
 
 if not args:
     sys.exit(1)
@@ -98,42 +112,120 @@ if cmd == "shell":
     if script.startswith("su -c "):
         script = shlex.split(script[len("su -c "):])[0]
 
+    # probe remote pinalloc binary version + sha256
+    m = re.search(r"if \[ -x (\S+) \]; then h=\$\(sha256sum (\S+)", script)
+    if m:
+        pin_bin = shlex.split(m.group(1))[0]
+        exists, sha, is_new = pinalloc_bin_status(pin_bin)
+        if not exists:
+            print("MISSING")
+        elif is_new:
+            print(f"EXISTS {sha} pinalloc 2 (f2fs-nocow-pin,allow-fragmented)")
+        else:
+            print(f"EXISTS {sha} usage: pinalloc create PATH BYTES | pinalloc map PATH")
+        sys.exit(0)
+
+    # atomic pinalloc binary deploy: mkdir -p ... && cp STAGE TMP && chmod 755 TMP && mv -f TMP PIN && rm -f STAGE
+    m = re.search(
+        r"cp (\S+) (\S+) && chmod 755 (\S+) && mv -f (\S+) (\S+) && rm -f (\S+)$",
+        script,
+    )
+    if m:
+        src = map_remote(shlex.split(m.group(1))[0])
+        tmp_dst = map_remote(shlex.split(m.group(2))[0])
+        final_dst = map_remote(shlex.split(m.group(5))[0])
+        final_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, tmp_dst)
+        tmp_dst.chmod(0o755)
+        tmp_dst.replace(final_dst)
+        if src.exists():
+            src.unlink()
+        sys.exit(0)
+
+    # df -Pk /data
+    m = re.search(r"^df -Pk (\S+)$", script)
+    if m:
+        mount = shlex.split(m.group(1))[0]
+        free_kib = int(os.environ.get("FAKE_ADB_DATA_FREE_KIB", str(64 * 1024 * 1024)))
+        total_kib = max(free_kib + 10 * 1024 * 1024, 128 * 1024 * 1024)
+        used_kib = total_kib - free_kib
+        print("Filesystem     1024-blocks      Used Available Capacity Mounted on")
+        print(f"/dev/block/dm-42 {total_kib} {used_kib} {free_kib} 20% {mount}")
+        sys.exit(0)
+
     # pinalloc map: if [ -e TARGET ]; then PIN map TARGET; else echo MISSING; fi
     m = re.search(r"if \[ -e (\S+) \]; then (\S+) map (\S+); else echo MISSING; fi", script)
     if m:
+        pin_bin = shlex.split(m.group(2))[0]
         target = shlex.split(m.group(3))[0]
+        _, _, is_new = pinalloc_bin_status(pin_bin)
         p = map_remote(target)
         st = load_pin_state()
         if not p.exists() and target not in st:
             print("MISSING")
             sys.exit(0)
         if target in st:
-            print_pin_entry(st[target])
+            print_pin_entry(st[target], force_pin_zero=not is_new)
             sys.exit(0)
         sz = p.stat().st_size
         print(f"pin=0 size={sz}")
         print(f"EXT 0 4194304 {sz} 1")
         sys.exit(0)
 
-    # pinalloc create (with optional rm -f for --recreate-unpinned)
-    m = re.search(r"(\S+) create (\S+) (\d+)$", script)
+    # pinalloc create [--allow-fragmented] TARGET BYTES (with optional rm -f)
+    m = re.search(r"(\S+) create (?:(--allow-fragmented) )?(\S+) (\d+)$", script)
     if m:
-        target = shlex.split(m.group(2))[0]
-        size = int(m.group(3))
+        pin_bin = shlex.split(m.group(1))[0]
+        allow_frag = bool(m.group(2))
+        target = shlex.split(m.group(3))[0]
+        size = int(m.group(4))
+        _, _, is_new = pinalloc_bin_status(pin_bin)
+        if allow_frag and not is_new:
+            print("usage: pinalloc create PATH BYTES | pinalloc map PATH")
+            sys.exit(2)
         p = map_remote(target)
         if "rm -f " in script and p.exists():
             p.unlink()
         elif p.exists():
             print("ERR open errno=17")
             sys.exit(1)
+        st = load_pin_state()
+        if allow_frag:
+            # Spacer file: record logical size without allocating gigabytes on host disk.
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"SPACER")
+            entry = {
+                "pin": 1,
+                "size": size,
+                "extents": [
+                    {"logical": 0, "physical": 4 * 1024 * 1024, "length": size // 2, "flags": 4096},
+                    {"logical": size // 2, "physical": 8 * 1024 * 1024 + size, "length": size - (size // 2), "flags": 4097},
+                ],
+            }
+            st[target] = entry
+            save_pin_state(st)
+            print_pin_entry(entry)
+            sys.exit(0)
+
+        always_frag = os.environ.get("FAKE_PINALLOC_ALWAYS_FRAG") == "1"
+        frag_thresh_gib = int(os.environ.get("FAKE_PINALLOC_FRAG_UNTIL_SPACER_GIB", "0") or "0")
+        spacer_entry = st.get("/data/hackios/.esp-spacer.tmp")
+        spacer_size = int(spacer_entry["size"]) if isinstance(spacer_entry, dict) else 0
+        if always_frag or (frag_thresh_gib > 0 and spacer_size < frag_thresh_gib * (1 << 30)):
+            # Real pinalloc create unlinks the fragmented file and prints ERR fragmented errno=22.
+            st.pop(target, None)
+            save_pin_state(st)
+            print("pin=1 size=" + str(size))
+            print("ERR fragmented errno=22")
+            sys.exit(1)
+
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"")
         phys_alloc = int(os.environ.get("FAKE_PINALLOC_PHYS", str(4 * 1024 * 1024)))
-        st = load_pin_state()
         entry = {
             "pin": 1,
             "size": size,
-            "extents": [{"logical": 0, "physical": phys_alloc, "length": size, "flags": 1}],
+            "extents": [{"logical": 0, "physical": phys_alloc, "length": size, "flags": 4097}],
         }
         st[target] = entry
         save_pin_state(st)
@@ -296,12 +388,20 @@ if cmd == "shell":
         print(f"{h.hexdigest()}  {m.group(1)}")
         sys.exit(0)
 
-    # cleanup stage file
-    m = re.search(r"^rm -f (\S+)$", script)
+    # cleanup stage / spacer files: rm -f FILE [FILE2] [&& sync]
+    m = re.search(r"^rm -f (.+?)(?: && sync)?$", script)
     if m:
-        p = map_remote(shlex.split(m.group(1))[0])
-        if p.exists():
-            p.unlink()
+        st = load_pin_state()
+        changed_st = False
+        for raw_tok in shlex.split(m.group(1)):
+            p = map_remote(raw_tok)
+            if p.exists():
+                p.unlink()
+            if raw_tok in st:
+                st.pop(raw_tok, None)
+                changed_st = True
+        if changed_st:
+            save_pin_state(st)
         sys.exit(0)
 
     print(f"UNHANDLED_FAKE_ADB_SHELL: {script}", file=sys.stderr)
@@ -935,6 +1035,313 @@ class EspSyncTests(unittest.TestCase):
                 with userdata_file.open("rb") as fh:
                     fh.seek(phys0)
                     self.assertEqual(hashlib.sha256(fh.read(total_size)).hexdigest(), v1_sha)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    @staticmethod
+    def _make_fake_aarch64_elf(dst: Path, *, marker: bytes = b"pinalloc 2 (f2fs-nocow-pin,allow-fragmented)\n") -> Path:
+        hdr = bytearray(64)
+        hdr[0:4] = b"\x7fELF"
+        hdr[4] = 2  # ELFCLASS64
+        hdr[5] = 1  # ELFDATA2LSB
+        hdr[6] = 1  # EV_CURRENT
+        struct.pack_into("<H", hdr, 16, 2)    # ET_EXEC
+        struct.pack_into("<H", hdr, 18, 183)  # EM_AARCH64
+        dst.write_bytes(bytes(hdr) + marker)
+        return dst
+
+    def test_pinned_raw_upgrades_outdated_pinalloc_and_fixes_pin0(self):
+        stage_mod = _load_mod("zizhan_esp_stage_pr4", "tools/zizhan/mac/zizhan-esp-stage.py")
+        sync_mod = _load_mod("zizhan_esp_sync_pr4", "tools/zizhan/mac/esp-sync.py")
+        with tempfile.TemporaryDirectory(prefix="zizhan-pinned-pinalloc-upg-") as td:
+            base = Path(td)
+            fake_adb, dev_root, log_file = self._make_fake_adb(base)
+            userdata_file = self._init_fake_userdata(dev_root, total_mib=44)
+            _, img_v1 = self._build_esp_image(stage_mod, base, "v1", cand_fill=b"\x33", fat_size_mib=36)
+            phys0 = 4 * 1024 * 1024
+            total_size = 36 * 1024 * 1024
+
+            # Seed an old 2026-10-30 pinalloc binary (lacks f2fs-nocow-pin / allow-fragmented)
+            remote_pin = dev_root / "data/local/tmp/pinalloc"
+            remote_pin.parent.mkdir(parents=True, exist_ok=True)
+            remote_pin.write_bytes(b"\x7fELF" + b"\x00" * 60 + b"usage: pinalloc create PATH BYTES | pinalloc map PATH\n")
+
+            # Existing healthy contiguous pinned esp.img (old pinalloc misreports pin=0!)
+            esp_stub = dev_root / "data/hackios/esp.img"
+            esp_stub.parent.mkdir(parents=True, exist_ok=True)
+            esp_stub.write_bytes(b"")
+            (dev_root / ".pinalloc_state.json").write_text(
+                json.dumps({
+                    "/data/hackios/esp.img": {
+                        "pin": 1,
+                        "size": total_size,
+                        "extents": [{"logical": 0, "physical": phys0, "length": total_size, "flags": 4097}],
+                    }
+                }),
+                encoding="utf-8",
+            )
+
+            new_pin_bin = self._make_fake_aarch64_elf(base / "pinalloc-v2")
+            new_pin_sha = hashlib.sha256(new_pin_bin.read_bytes()).hexdigest()
+
+            env_keys = ("FAKE_ADB_ROOT", "FAKE_ADB_LOG", "FAKE_PINALLOC_PHYS", "FAKE_PINALLOC_MISSING")
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["FAKE_ADB_ROOT"] = str(dev_root)
+                os.environ["FAKE_ADB_LOG"] = str(log_file)
+                os.environ["FAKE_PINALLOC_PHYS"] = str(phys0)
+                os.environ.pop("FAKE_PINALLOC_MISSING", None)
+
+                transport = sync_mod.AdbTransport(adb_bin=str(fake_adb), use_su=True)
+
+                # 1. Without upgrade, old pinalloc returns pin=0 -> fails with PINNED_RAW_UNPINNED
+                with self.assertRaisesRegex(ValueError, "PINNED_RAW_UNPINNED"):
+                    sync_mod.sync_esp_image(
+                        img_path=img_v1,
+                        mode="sync",
+                        storage_backend="pinned-raw",
+                        auto_deploy_pinalloc=False,
+                        transport=transport,
+                    )
+
+                # 2. If remote pinalloc is outdated and no local binary exists -> fails with PINALLOC_OUTDATED
+                with self.assertRaisesRegex(RuntimeError, "PINALLOC_OUTDATED"):
+                    transport.ensure_remote_pinalloc(sync_mod.DEFAULT_PINALLOC_BIN, local_bin=None)
+
+                # 3. With local_pinalloc_bin provided -> pushes + chmod 755 + verifies -> pin=1 without recreating esp.img
+                res = sync_mod.sync_esp_image(
+                    img_path=img_v1,
+                    mode="sync",
+                    storage_backend="pinned-raw",
+                    local_pinalloc_bin=new_pin_bin,
+                    transport=transport,
+                )
+                self.assertTrue(res["ok"])
+                self.assertFalse(res["created"])
+                self.assertTrue(res["pinned"])
+                self.assertTrue(res["pinalloc_deploy"]["upgraded"])
+                self.assertEqual(res["pinalloc_deploy"]["reason"], "outdated_caps")
+                self.assertEqual(res["pinalloc_deploy"]["sha256"], new_pin_sha)
+                self.assertEqual(hashlib.sha256(remote_pin.read_bytes()).hexdigest(), new_pin_sha)
+                self.assertEqual(remote_pin.stat().st_mode & 0o777, 0o755)
+                with userdata_file.open("rb") as fh:
+                    fh.seek(phys0)
+                    self.assertEqual(hashlib.sha256(fh.read(total_size)).hexdigest(), res["local_sha256"])
+
+                # 4. Subsequent sync sees matching sha256 + caps -> no redundant push
+                res2 = sync_mod.sync_esp_image(
+                    img_path=img_v1,
+                    mode="sync",
+                    storage_backend="pinned-raw",
+                    local_pinalloc_bin=new_pin_bin,
+                    transport=transport,
+                )
+                self.assertTrue(res2["ok"])
+                self.assertFalse(res2["pinalloc_deploy"]["upgraded"])
+                self.assertEqual(res2["pinalloc_deploy"]["reason"], "already_current")
+
+                # 5. If host has clang+lld (e.g. Mac Studio), verify real source build produces ELF64 AArch64 with caps
+                if sync_mod.find_aarch64_clang() is not None:
+                    built = sync_mod.build_local_pinalloc(base / "built-pinalloc")
+                    self.assertIsNotNone(built)
+                    assert built is not None
+                    built_path, built_sha = built
+                    self.assertEqual(built_sha, sync_mod.validate_local_pinalloc_elf(built_path))
+                    self.assertIn(b"f2fs-nocow-pin", built_path.read_bytes())
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_pinned_raw_fragmented_triggers_spacer_ladder_and_cleans_up(self):
+        stage_mod = _load_mod("zizhan_esp_stage_pr5", "tools/zizhan/mac/zizhan-esp-stage.py")
+        sync_mod = _load_mod("zizhan_esp_sync_pr5", "tools/zizhan/mac/esp-sync.py")
+        with tempfile.TemporaryDirectory(prefix="zizhan-pinned-spacer-") as td:
+            base = Path(td)
+            fake_adb, dev_root, log_file = self._make_fake_adb(base)
+            userdata_file = self._init_fake_userdata(dev_root, total_mib=48)
+            _, img_v1 = self._build_esp_image(stage_mod, base, "v1", cand_fill=b"\x44", fat_size_mib=36)
+            phys0 = 8 * 1024 * 1024
+            total_size = 36 * 1024 * 1024
+            mib = 1 << 20
+
+            with userdata_file.open("rb") as fh:
+                canary_before = fh.read(phys0)
+                fh.seek(phys0 + total_size)
+                canary_after = fh.read()
+
+            # Pre-populate fragmented 6-extent esp.img mirroring real MIX Fold 2 state
+            esp_stub = dev_root / "data/hackios/esp.img"
+            esp_stub.parent.mkdir(parents=True, exist_ok=True)
+            esp_stub.write_bytes(b"")
+            (dev_root / ".pinalloc_state.json").write_text(
+                json.dumps({
+                    "/data/hackios/esp.img": {
+                        "pin": 1,
+                        "size": total_size,
+                        "extents": [
+                            {"logical": i * 6 * mib, "physical": (4 + i * 8) * mib, "length": 6 * mib, "flags": 4097 if i == 5 else 4096}
+                            for i in range(6)
+                        ],
+                    }
+                }),
+                encoding="utf-8",
+            )
+            new_pin_bin = self._make_fake_aarch64_elf(base / "pinalloc-v2")
+
+            env_keys = (
+                "FAKE_ADB_ROOT",
+                "FAKE_ADB_LOG",
+                "FAKE_PINALLOC_PHYS",
+                "FAKE_PINALLOC_FRAG_UNTIL_SPACER_GIB",
+                "FAKE_PINALLOC_ALWAYS_FRAG",
+                "FAKE_ADB_DATA_FREE_KIB",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["FAKE_ADB_ROOT"] = str(dev_root)
+                os.environ["FAKE_ADB_LOG"] = str(log_file)
+                os.environ["FAKE_PINALLOC_PHYS"] = str(phys0)
+                os.environ["FAKE_PINALLOC_FRAG_UNTIL_SPACER_GIB"] = "4"
+                os.environ.pop("FAKE_PINALLOC_ALWAYS_FRAG", None)
+                os.environ["FAKE_ADB_DATA_FREE_KIB"] = str(64 * 1024 * 1024)  # 64 GiB free
+
+                transport = sync_mod.AdbTransport(adb_bin=str(fake_adb), use_su=True)
+                res = sync_mod.sync_esp_image(
+                    img_path=img_v1,
+                    mode="sync",
+                    storage_backend="pinned-raw",
+                    recreate_unpinned=True,
+                    local_pinalloc_bin=new_pin_bin,
+                    transport=transport,
+                )
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["created"])
+                self.assertTrue(res["pinned"])
+                self.assertTrue(res["spacer_used"])
+                self.assertEqual([a["spacer_gib"] for a in res["spacer_attempts"]], [1, 4])
+                self.assertFalse(res["spacer_attempts"][0]["succeeded"])
+                self.assertTrue(res["spacer_attempts"][1]["succeeded"])
+                self.assertEqual(res["userdata_phys_offset_bytes"], phys0)
+
+                # Temporary spacer MUST be removed in finally (zero space leak)
+                spacer_file = dev_root / "data/hackios/.esp-spacer.tmp"
+                self.assertFalse(spacer_file.exists())
+                pin_state = json.loads((dev_root / ".pinalloc_state.json").read_text(encoding="utf-8"))
+                self.assertNotIn("/data/hackios/.esp-spacer.tmp", pin_state)
+
+                # Audit log confirms --allow-fragmented only targeted .esp-spacer.tmp and never root*.img
+                records = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                shell_cmds = [" ".join(rec["args"][1:]) for rec in records if rec["args"] and rec["args"][0] == "shell"]
+                allow_frag_cmds = [c for c in shell_cmds if "--allow-fragmented" in c]
+                self.assertEqual(len(allow_frag_cmds), 2)
+                for c in allow_frag_cmds:
+                    self.assertIn("/data/hackios/.esp-spacer.tmp", c)
+                    self.assertNotIn("root.img", c)
+                    self.assertNotIn("root-64g.img", c)
+                self.assertTrue(any("rm -f /data/hackios/.esp-spacer.tmp && sync" in c for c in shell_cmds))
+
+                with userdata_file.open("rb") as fh:
+                    self.assertEqual(fh.read(phys0), canary_before)
+                    self.assertEqual(hashlib.sha256(fh.read(total_size)).hexdigest(), res["local_sha256"])
+                    self.assertEqual(fh.read(), canary_after)
+
+                # Also verify finally ALWAYS deletes .esp-spacer.tmp even when all spacer rungs fail
+                esp_stub.unlink(missing_ok=True)
+                (dev_root / ".pinalloc_state.json").write_text("{}", encoding="utf-8")
+                os.environ["FAKE_PINALLOC_ALWAYS_FRAG"] = "1"
+                with self.assertRaisesRegex(ValueError, "PINNED_RAW_FRAGMENTED_AFTER_SPACER"):
+                    sync_mod.sync_esp_image(
+                        img_path=img_v1,
+                        mode="sync",
+                        storage_backend="pinned-raw",
+                        recreate_unpinned=True,
+                        local_pinalloc_bin=new_pin_bin,
+                        spacer_ladder_gib=(1, 4),
+                        transport=transport,
+                    )
+                self.assertFalse(spacer_file.exists())
+                pin_state_after = json.loads((dev_root / ".pinalloc_state.json").read_text(encoding="utf-8"))
+                self.assertNotIn("/data/hackios/.esp-spacer.tmp", pin_state_after)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_pinned_raw_spacer_rejects_insufficient_disk_space_and_forbidden_paths(self):
+        stage_mod = _load_mod("zizhan_esp_stage_pr6", "tools/zizhan/mac/zizhan-esp-stage.py")
+        sync_mod = _load_mod("zizhan_esp_sync_pr6", "tools/zizhan/mac/esp-sync.py")
+
+        # 1. df -Pk parser unit checks
+        sample_df = (
+            "Filesystem     1024-blocks      Used Available Capacity Mounted on\n"
+            "/dev/block/dm-42 484792300 123456789 361335511      26% /data\n"
+        )
+        self.assertEqual(sync_mod.parse_df_pk_available_bytes(sample_df), 361335511 * 1024)
+        with self.assertRaises(RuntimeError):
+            sync_mod.parse_df_pk_available_bytes("Filesystem 1024-blocks Used Available\n")
+
+        # 2. Spacer path hard-lock rejects root/boot/esp/other paths
+        self.assertEqual(
+            sync_mod.validate_esp_spacer_path("/data/hackios/.esp-spacer.tmp"),
+            "/data/hackios/.esp-spacer.tmp",
+        )
+        for bad_spacer in (
+            "/data/hackios/root.img",
+            "/data/hackios/root-64g.img",
+            "/data/hackios/esp.img",
+            "/data/local/tmp/.esp-spacer.tmp",
+            "/dev/block/by-name/boot_a",
+            "/data/hackios/../.esp-spacer.tmp",
+        ):
+            with self.assertRaises(ValueError):
+                sync_mod.validate_esp_spacer_path(bad_spacer)
+
+        # 3. Insufficient /data free space (< spacer + 4 GiB) refuses spacer allocation before creating filler
+        with tempfile.TemporaryDirectory(prefix="zizhan-pinned-nospace-") as td:
+            base = Path(td)
+            fake_adb, dev_root, log_file = self._make_fake_adb(base)
+            self._init_fake_userdata(dev_root, total_mib=44)
+            _, img_v1 = self._build_esp_image(stage_mod, base, "v1", fat_size_mib=36)
+            new_pin_bin = self._make_fake_aarch64_elf(base / "pinalloc-v2")
+
+            env_keys = (
+                "FAKE_ADB_ROOT",
+                "FAKE_ADB_LOG",
+                "FAKE_PINALLOC_FRAG_UNTIL_SPACER_GIB",
+                "FAKE_ADB_DATA_FREE_KIB",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["FAKE_ADB_ROOT"] = str(dev_root)
+                os.environ["FAKE_ADB_LOG"] = str(log_file)
+                os.environ["FAKE_PINALLOC_FRAG_UNTIL_SPACER_GIB"] = "1"
+                # 4 GiB free < 1 GiB spacer + 4 GiB headroom (5 GiB required)
+                os.environ["FAKE_ADB_DATA_FREE_KIB"] = str(4 * 1024 * 1024)
+
+                transport = sync_mod.AdbTransport(adb_bin=str(fake_adb), use_su=True)
+                with self.assertRaisesRegex(ValueError, "PINNED_RAW_SPACER_INSUFFICIENT_SPACE"):
+                    sync_mod.sync_esp_image(
+                        img_path=img_v1,
+                        mode="sync",
+                        storage_backend="pinned-raw",
+                        recreate_unpinned=True,
+                        local_pinalloc_bin=new_pin_bin,
+                        transport=transport,
+                    )
+
+                self.assertFalse((dev_root / "data/hackios/.esp-spacer.tmp").exists())
+                records = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                shell_cmds = [" ".join(rec["args"][1:]) for rec in records if rec["args"] and rec["args"][0] == "shell"]
+                self.assertFalse(any("--allow-fragmented" in c for c in shell_cmds))
             finally:
                 for k, v in old_env.items():
                     if v is None:

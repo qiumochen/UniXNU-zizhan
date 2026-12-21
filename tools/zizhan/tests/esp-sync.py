@@ -30,6 +30,7 @@ def _load_mod(name: str, rel_path: str):
 
 FAKE_ADB_SCRIPT = r'''#!/usr/bin/env python3
 """Offline fake adb binary mapping /data/... into FAKE_ADB_ROOT with command audit logging."""
+import gzip
 import hashlib
 import json
 import os
@@ -42,7 +43,10 @@ import sys
 root = Path(os.environ["FAKE_ADB_ROOT"])
 log_path = Path(os.environ["FAKE_ADB_LOG"])
 corrupt_once_flag = os.environ.get("FAKE_ADB_CORRUPT_SHA_ONCE", "")
+corrupt_chunk_once_flag = os.environ.get("FAKE_ADB_CORRUPT_CHUNK_ONCE", "")
 corrupt_marker = root / ".corrupted_once"
+corrupt_chunk_marker = root / ".corrupted_chunk_once"
+pin_state_path = root / ".pinalloc_state.json"
 
 args = sys.argv[1:]
 serial = None
@@ -56,6 +60,19 @@ with log_path.open("a", encoding="utf-8") as lf:
 def map_remote(p: str) -> Path:
     rel = p.lstrip("/")
     return root / rel
+
+def load_pin_state() -> dict:
+    if pin_state_path.is_file():
+        return json.loads(pin_state_path.read_text(encoding="utf-8"))
+    return {}
+
+def save_pin_state(st: dict) -> None:
+    pin_state_path.write_text(json.dumps(st), encoding="utf-8")
+
+def print_pin_entry(entry: dict) -> None:
+    print(f"pin={entry['pin']} size={entry['size']}")
+    for ext in entry["extents"]:
+        print(f"EXT {ext['logical']} {ext['physical']} {ext['length']} {ext['flags']}")
 
 if not args:
     sys.exit(1)
@@ -74,9 +91,121 @@ if cmd == "pull":
     sys.exit(0)
 
 if cmd == "shell":
-    script = " ".join(args[1:])
+    sh_args = args[1:]
+    if sh_args and sh_args[0] == "-T":
+        sh_args = sh_args[1:]
+    script = " ".join(sh_args)
     if script.startswith("su -c "):
         script = shlex.split(script[len("su -c "):])[0]
+
+    # pinalloc map: if [ -e TARGET ]; then PIN map TARGET; else echo MISSING; fi
+    m = re.search(r"if \[ -e (\S+) \]; then (\S+) map (\S+); else echo MISSING; fi", script)
+    if m:
+        target = shlex.split(m.group(3))[0]
+        p = map_remote(target)
+        st = load_pin_state()
+        if not p.exists() and target not in st:
+            print("MISSING")
+            sys.exit(0)
+        if target in st:
+            print_pin_entry(st[target])
+            sys.exit(0)
+        sz = p.stat().st_size
+        print(f"pin=0 size={sz}")
+        print(f"EXT 0 4194304 {sz} 1")
+        sys.exit(0)
+
+    # pinalloc create (with optional rm -f for --recreate-unpinned)
+    m = re.search(r"(\S+) create (\S+) (\d+)$", script)
+    if m:
+        target = shlex.split(m.group(2))[0]
+        size = int(m.group(3))
+        p = map_remote(target)
+        if "rm -f " in script and p.exists():
+            p.unlink()
+        elif p.exists():
+            print("ERR open errno=17")
+            sys.exit(1)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+        phys_alloc = int(os.environ.get("FAKE_PINALLOC_PHYS", str(4 * 1024 * 1024)))
+        st = load_pin_state()
+        entry = {
+            "pin": 1,
+            "size": size,
+            "extents": [{"logical": 0, "physical": phys_alloc, "length": size, "flags": 1}],
+        }
+        st[target] = entry
+        save_pin_state(st)
+        print_pin_entry(entry)
+        sys.exit(0)
+
+    # raw userdata chunk hash loop
+    m = re.search(
+        r"while \[ \$i -lt (\d+) \]; do skip=\$\(\( (\d+) \+ i \* (\d+) \)\); "
+        r"h=\$\(dd if=(\S+) bs=(\d+) skip=\$skip count=(\d+)",
+        script,
+    )
+    if m:
+        n = int(m.group(1))
+        base_mib = int(m.group(2))
+        chunk_mib = int(m.group(3))
+        dev = map_remote(shlex.split(m.group(4))[0])
+        bs = int(m.group(5))
+        cnt = int(m.group(6))
+        with dev.open("rb") as fh:
+            for i in range(n):
+                fh.seek((base_mib + i * chunk_mib) * bs)
+                data = fh.read(cnt * bs)
+                print(f"{i} {hashlib.sha256(data).hexdigest()}")
+        sys.exit(0)
+
+    # raw chunk readback to gzip stdout: dd if=DEV bs=... skip=... count=... 2>/dev/null | gzip -1
+    m = re.search(r"^dd if=(\S+) bs=(\d+) skip=(\d+) count=(\d+) 2>/dev/null \| gzip -1$", script)
+    if m:
+        dev = map_remote(shlex.split(m.group(1))[0])
+        bs, skip, cnt = int(m.group(2)), int(m.group(3)), int(m.group(4))
+        with dev.open("rb") as fh:
+            fh.seek(bs * skip)
+            data = fh.read(bs * cnt)
+        sys.stdout.buffer.write(gzip.compress(data, compresslevel=1))
+        sys.stdout.buffer.flush()
+        sys.exit(0)
+
+    # raw gzip-streamed chunk write: gzip -dc | dd of=DEV bs=... seek=... count=... conv=fsync
+    m = re.search(r"^gzip -dc \| dd of=(\S+) bs=(\d+) seek=(\d+) count=(\d+) conv=fsync", script)
+    if m:
+        dev = map_remote(shlex.split(m.group(1))[0])
+        bs, seek, cnt = int(m.group(2)), int(m.group(3)), int(m.group(4))
+        raw = gzip.decompress(sys.stdin.buffer.read())
+        if len(raw) != bs * cnt:
+            print(f"RAW_LEN_MISMATCH: {len(raw)} != {bs * cnt}", file=sys.stderr)
+            sys.exit(1)
+        with dev.open("r+b") as fh:
+            fh.seek(bs * seek)
+            fh.write(raw)
+            fh.flush()
+        sys.exit(0)
+
+    # raw single-chunk or whole-region sha256sum
+    m = re.search(r"^(?:sync; )?dd if=(\S+) bs=(\d+) skip=(\d+) count=(\d+) 2>/dev/null \| sha256sum$", script)
+    if m:
+        dev = map_remote(shlex.split(m.group(1))[0])
+        bs, skip, cnt = int(m.group(2)), int(m.group(3)), int(m.group(4))
+        is_whole = script.startswith("sync; ")
+        if is_whole and corrupt_once_flag == "1" and not corrupt_marker.exists():
+            corrupt_marker.write_text("1", encoding="utf-8")
+            print(f"{'0' * 64}  -")
+            sys.exit(0)
+        if not is_whole and corrupt_chunk_once_flag == "1" and not corrupt_chunk_marker.exists():
+            corrupt_chunk_marker.write_text("1", encoding="utf-8")
+            print(f"{'f' * 64}  -")
+            sys.exit(0)
+        with dev.open("rb") as fh:
+            fh.seek(bs * skip)
+            data = fh.read(bs * cnt)
+        print(f"{hashlib.sha256(data).hexdigest()}  -")
+        sys.exit(0)
 
     # stat -c '%i %s'
     m = re.search(r"stat -c '%i %s' (\S+);", script)
@@ -472,6 +601,346 @@ class EspSyncTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def _init_fake_userdata(self, dev_root: Path, total_mib: int = 44) -> Path:
+        dev = dev_root / "dev/block/by-name/userdata"
+        dev.parent.mkdir(parents=True, exist_ok=True)
+        # Fill with recognizable non-zero canary pattern so stale flash & out-of-bounds guards are tested!
+        pattern = (b"\xDE\xAD\xBE\xEF" * (256 * 1024))  # 1 MiB
+        with dev.open("wb") as fh:
+            for _ in range(total_mib):
+                fh.write(pattern)
+        return dev
+
+    def test_pinned_raw_create_incremental_dd_and_bounds_canaries(self):
+        stage_mod = _load_mod("zizhan_esp_stage_pr1", "tools/zizhan/mac/zizhan-esp-stage.py")
+        sync_mod = _load_mod("zizhan_esp_sync_pr1", "tools/zizhan/mac/esp-sync.py")
+        with tempfile.TemporaryDirectory(prefix="zizhan-pinned-raw-") as td:
+            base = Path(td)
+            fake_adb, dev_root, log_file = self._make_fake_adb(base)
+            userdata_file = self._init_fake_userdata(dev_root, total_mib=44)
+            _, img_v1 = self._build_esp_image(stage_mod, base, "v1", cand_fill=b"\x11", fat_size_mib=36)
+            _, img_v2 = self._build_esp_image(stage_mod, base, "v2", cand_fill=b"\x88", fat_size_mib=36)
+            phys0 = 4 * 1024 * 1024  # 4 MiB
+            total_size = 36 * 1024 * 1024
+
+            with userdata_file.open("rb") as fh:
+                canary_before = fh.read(phys0)
+                fh.seek(phys0 + total_size)
+                canary_after = fh.read()
+
+            env_keys = (
+                "FAKE_ADB_ROOT",
+                "FAKE_ADB_LOG",
+                "FAKE_PINALLOC_PHYS",
+                "FAKE_ADB_CORRUPT_SHA_ONCE",
+                "FAKE_ADB_CORRUPT_CHUNK_ONCE",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["FAKE_ADB_ROOT"] = str(dev_root)
+                os.environ["FAKE_ADB_LOG"] = str(log_file)
+                os.environ["FAKE_PINALLOC_PHYS"] = str(phys0)
+                os.environ.pop("FAKE_ADB_CORRUPT_SHA_ONCE", None)
+                os.environ.pop("FAKE_ADB_CORRUPT_CHUNK_ONCE", None)
+
+                transport = sync_mod.AdbTransport(adb_bin=str(fake_adb), use_su=True)
+
+                # 1. Dry-run probe when esp.img missing -> zero writes
+                dry = sync_mod.sync_esp_image(
+                    img_path=img_v1,
+                    mode="dry-run",
+                    storage_backend="pinned-raw",
+                    transport=transport,
+                    probe_remote_in_dry_run=True,
+                )
+                self.assertTrue(dry["ok"])
+                self.assertEqual(dry["storage_backend"], "pinned-raw")
+                self.assertFalse(dry["writes_performed"])
+                self.assertFalse(dry["pinned"])
+
+                # 2. First sync -> calls pinalloc create, writes all differing chunks into raw userdata
+                r1 = sync_mod.sync_esp_image(
+                    img_path=img_v1,
+                    mode="sync",
+                    storage_backend="pinned-raw",
+                    transport=transport,
+                )
+                self.assertTrue(r1["ok"])
+                self.assertTrue(r1["created"])
+                self.assertTrue(r1["pinned"])
+                self.assertEqual(r1["storage_backend"], "pinned-raw")
+                self.assertEqual(r1["userdata_phys_offset_bytes"], phys0)
+                self.assertEqual(r1["userdata_length_bytes"], total_size)
+                self.assertEqual(r1["local_sha256"], r1["remote_sha256"])
+
+                # Verify raw userdata bytes at [phys0, phys0+total_size) match v1 AND canaries untouched!
+                with userdata_file.open("rb") as fh:
+                    self.assertEqual(fh.read(phys0), canary_before)
+                    slice_bytes = fh.read(total_size)
+                    self.assertEqual(hashlib.sha256(slice_bytes).hexdigest(), r1["local_sha256"])
+                    self.assertEqual(fh.read(), canary_after)
+
+                # 3. Incremental update v1 -> v2: ONLY changed 1 MiB chunks written via gzip -dc | dd seek=...
+                log_file.write_text("", encoding="utf-8")
+                r2 = sync_mod.sync_esp_image(
+                    img_path=img_v2,
+                    mode="sync",
+                    storage_backend="pinned-raw",
+                    transport=transport,
+                )
+                self.assertTrue(r2["ok"])
+                self.assertFalse(r2["created"])
+                self.assertTrue(r2["pinned"])
+                self.assertEqual(r2["userdata_phys_offset_bytes"], phys0)
+                self.assertEqual(r2["local_sha256"], r2["remote_sha256"])
+                self.assertGreaterEqual(r2["changed_chunk_count"], 1)
+                self.assertLessEqual(r2["changed_chunk_count"], 4)
+
+                # Confirm dd commands only sought inside [phys0/1M, (phys0+total_size)/1M)
+                records = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                write_cmds = [
+                    " ".join(rec["args"])
+                    for rec in records
+                    if rec["args"] and rec["args"][0] == "shell" and "gzip -dc | dd of=/dev/block/by-name/userdata" in " ".join(rec["args"])
+                ]
+                self.assertEqual(len(write_cmds), r2["changed_chunk_count"])
+                for idx, cmd_s in zip(r2["changed_chunks"], write_cmds):
+                    self.assertIn(f"seek={phys0 // (1 << 20) + idx}", cmd_s)
+                    self.assertIn("count=1 conv=fsync", cmd_s)
+
+                with userdata_file.open("rb") as fh:
+                    self.assertEqual(fh.read(phys0), canary_before)
+                    self.assertEqual(hashlib.sha256(fh.read(total_size)).hexdigest(), r2["local_sha256"])
+                    self.assertEqual(fh.read(), canary_after)
+
+                # 4. Idempotent no-op sync
+                r3 = sync_mod.sync_esp_image(
+                    img_path=img_v2,
+                    mode="sync",
+                    storage_backend="pinned-raw",
+                    transport=transport,
+                )
+                self.assertEqual(r3["changed_chunk_count"], 0)
+                self.assertEqual(r3["transferred_bytes"], 0)
+
+                # 5. CLI dry-run with --storage-backend pinned-raw --probe-remote
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = sync_mod.main([
+                        "--img", str(img_v2),
+                        "--mode", "dry-run",
+                        "--storage-backend", "pinned-raw",
+                        "--adb-bin", str(fake_adb),
+                        "--probe-remote",
+                    ])
+                self.assertEqual(rc, 0)
+                cli_out = json.loads(buf.getvalue())
+                self.assertTrue(cli_out["pinned"])
+                self.assertEqual(cli_out["userdata_phys_offset_bytes"], phys0)
+                self.assertEqual(cli_out["planned_changed_count"], 0)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_pinned_raw_blocks_bounds_fragmented_unpinned_and_forbidden_targets(self):
+        stage_mod = _load_mod("zizhan_esp_stage_pr2", "tools/zizhan/mac/zizhan-esp-stage.py")
+        sync_mod = _load_mod("zizhan_esp_sync_pr2", "tools/zizhan/mac/esp-sync.py")
+        with tempfile.TemporaryDirectory(prefix="zizhan-pinned-raw-guards-") as td:
+            base = Path(td)
+            fake_adb, dev_root, log_file = self._make_fake_adb(base)
+            userdata_file = self._init_fake_userdata(dev_root, total_mib=44)
+            _, img_v1 = self._build_esp_image(stage_mod, base, "v1", fat_size_mib=36)
+            phys0 = 4 * 1024 * 1024
+            total_size = 36 * 1024 * 1024
+            mib = 1 << 20
+
+            env_keys = ("FAKE_ADB_ROOT", "FAKE_ADB_LOG", "FAKE_PINALLOC_PHYS")
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["FAKE_ADB_ROOT"] = str(dev_root)
+                os.environ["FAKE_ADB_LOG"] = str(log_file)
+                os.environ["FAKE_PINALLOC_PHYS"] = str(phys0)
+                transport = sync_mod.AdbTransport(adb_bin=str(fake_adb), use_su=True)
+
+                # 1. Hard BOUNDS enforcement on raw_write_chunk / raw_read_chunk / raw_region_sha256
+                bounds = (phys0, phys0 + total_size)
+                one_mib = b"\x55" * mib
+                for bad_phys in (0, mib, phys0 - mib, phys0 + total_size, phys0 + 4096):
+                    with self.assertRaisesRegex(ValueError, "PINNED_RAW_BOUNDS_VIOLATION"):
+                        transport.raw_write_chunk(
+                            "/dev/block/by-name/userdata",
+                            bad_phys,
+                            one_mib,
+                            bounds=bounds,
+                        )
+                with self.assertRaisesRegex(ValueError, "PINNED_RAW_BOUNDS_VIOLATION"):
+                    transport.raw_write_chunk(
+                        "/dev/block/by-name/userdata",
+                        phys0 + total_size - mib,
+                        b"\x55" * (2 * mib),
+                        bounds=bounds,
+                    )
+                with self.assertRaisesRegex(ValueError, "refusing forbidden raw block target"):
+                    transport.raw_write_chunk(
+                        "/dev/block/by-name/boot_b",
+                        phys0,
+                        one_mib,
+                        bounds=bounds,
+                    )
+
+                # 2. Forbidden non-esp targets blocked before touching device
+                for bad_remote in (
+                    "/data/hackios/root.img",
+                    "/data/hackios/root-64g.img",
+                    "/data/hackios/other.img",
+                    "/dev/block/by-name/recovery_b",
+                ):
+                    with self.assertRaises(ValueError):
+                        sync_mod.sync_esp_image(
+                            img_path=img_v1,
+                            mode="sync",
+                            storage_backend="pinned-raw",
+                            remote_path=bad_remote,
+                            transport=transport,
+                        )
+
+                # 3. Fragmented multi-extent file hard-blocked
+                pin_state = dev_root / ".pinalloc_state.json"
+                pin_state.write_text(
+                    json.dumps({
+                        "/data/hackios/esp.img": {
+                            "pin": 1,
+                            "size": total_size,
+                            "extents": [
+                                {"logical": 0, "physical": phys0, "length": 18 * mib, "flags": 0},
+                                {"logical": 18 * mib, "physical": phys0 + 20 * mib, "length": 18 * mib, "flags": 1},
+                            ],
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "PINNED_RAW_FRAGMENTED"):
+                    sync_mod.sync_esp_image(
+                        img_path=img_v1,
+                        mode="sync",
+                        storage_backend="pinned-raw",
+                        transport=transport,
+                    )
+
+                # 4. Unpinned (pin=0) file hard-blocked by default, recreated cleanly with recreate_unpinned=True
+                esp_stub = dev_root / "data/hackios/esp.img"
+                esp_stub.parent.mkdir(parents=True, exist_ok=True)
+                esp_stub.write_bytes(b"")
+                pin_state.write_text(
+                    json.dumps({
+                        "/data/hackios/esp.img": {
+                            "pin": 0,
+                            "size": total_size,
+                            "extents": [{"logical": 0, "physical": phys0, "length": total_size, "flags": 1}],
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "PINNED_RAW_UNPINNED"):
+                    sync_mod.sync_esp_image(
+                        img_path=img_v1,
+                        mode="sync",
+                        storage_backend="pinned-raw",
+                        transport=transport,
+                    )
+
+                rec = sync_mod.sync_esp_image(
+                    img_path=img_v1,
+                    mode="sync",
+                    storage_backend="pinned-raw",
+                    recreate_unpinned=True,
+                    transport=transport,
+                )
+                self.assertTrue(rec["ok"])
+                self.assertTrue(rec["created"])
+                self.assertTrue(rec["pinned"])
+                with userdata_file.open("rb") as fh:
+                    fh.seek(phys0)
+                    self.assertEqual(hashlib.sha256(fh.read(total_size)).hexdigest(), rec["local_sha256"])
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_pinned_raw_readback_mismatch_triggers_in_place_rollback(self):
+        stage_mod = _load_mod("zizhan_esp_stage_pr3", "tools/zizhan/mac/zizhan-esp-stage.py")
+        sync_mod = _load_mod("zizhan_esp_sync_pr3", "tools/zizhan/mac/esp-sync.py")
+        with tempfile.TemporaryDirectory(prefix="zizhan-pinned-raw-rb-") as td:
+            base = Path(td)
+            fake_adb, dev_root, log_file = self._make_fake_adb(base)
+            userdata_file = self._init_fake_userdata(dev_root, total_mib=44)
+            _, img_v1 = self._build_esp_image(stage_mod, base, "v1", cand_fill=b"\x11", fat_size_mib=36)
+            _, img_v2 = self._build_esp_image(stage_mod, base, "v2", cand_fill=b"\x77", fat_size_mib=36)
+            v1_sha = stage_mod.sha256_file(img_v1)
+            phys0 = 4 * 1024 * 1024
+            total_size = 36 * 1024 * 1024
+
+            env_keys = (
+                "FAKE_ADB_ROOT",
+                "FAKE_ADB_LOG",
+                "FAKE_PINALLOC_PHYS",
+                "FAKE_ADB_CORRUPT_SHA_ONCE",
+                "FAKE_ADB_CORRUPT_CHUNK_ONCE",
+            )
+            old_env = {k: os.environ.get(k) for k in env_keys}
+            try:
+                os.environ["FAKE_ADB_ROOT"] = str(dev_root)
+                os.environ["FAKE_ADB_LOG"] = str(log_file)
+                os.environ["FAKE_PINALLOC_PHYS"] = str(phys0)
+                os.environ.pop("FAKE_ADB_CORRUPT_SHA_ONCE", None)
+                os.environ.pop("FAKE_ADB_CORRUPT_CHUNK_ONCE", None)
+
+                transport = sync_mod.AdbTransport(adb_bin=str(fake_adb), use_su=True)
+                sync_mod.sync_esp_image(
+                    img_path=img_v1,
+                    mode="sync",
+                    storage_backend="pinned-raw",
+                    transport=transport,
+                )
+
+                # 1. Whole-region SHA-256 mismatch -> automatic rollback using pre-write raw snapshots
+                os.environ["FAKE_ADB_CORRUPT_SHA_ONCE"] = "1"
+                with self.assertRaisesRegex(ValueError, r"REMOTE_SHA256_MISMATCH.*rolled_back=True"):
+                    sync_mod.sync_esp_image(
+                        img_path=img_v2,
+                        mode="sync",
+                        storage_backend="pinned-raw",
+                        transport=transport,
+                    )
+                with userdata_file.open("rb") as fh:
+                    fh.seek(phys0)
+                    self.assertEqual(hashlib.sha256(fh.read(total_size)).hexdigest(), v1_sha)
+
+                # 2. Single-chunk readback mismatch -> automatic rollback to v1
+                os.environ.pop("FAKE_ADB_CORRUPT_SHA_ONCE", None)
+                os.environ["FAKE_ADB_CORRUPT_CHUNK_ONCE"] = "1"
+                with self.assertRaisesRegex(ValueError, r"RAW_CHUNK_READBACK_MISMATCH.*rolled_back=True"):
+                    sync_mod.sync_esp_image(
+                        img_path=img_v2,
+                        mode="sync",
+                        storage_backend="pinned-raw",
+                        transport=transport,
+                    )
+                with userdata_file.open("rb") as fh:
+                    fh.seek(phys0)
+                    self.assertEqual(hashlib.sha256(fh.read(total_size)).hexdigest(), v1_sha)
+            finally:
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

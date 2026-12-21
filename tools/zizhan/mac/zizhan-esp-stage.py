@@ -53,6 +53,13 @@ CANDIDATE_SLOT_ID = "candidate"
 KNOWN_GOOD_SLOT_ID = "known-good"
 CANDIDATE_KERNEL_REL = "kernel.macho"
 KNOWN_GOOD_KERNEL_REL = "kernel-good.macho"
+STAGE2_BOOT_EFI_REL = "EFI/BOOT/BOOTAA64.EFI"
+PE_MACHINE_ARM64 = 0xAA64
+PE32PLUS_MAGIC = 0x20B
+PE_SUBSYS_EFI_APP = 10
+PE_SUBSYS_EFI_BOOT_DRIVER = 11
+PE_SUBSYS_EFI_RUNTIME_DRIVER = 12
+STAGE2_EFI_MAX_BYTES = 16 * 1024 * 1024
 MACHO64_MAGICS = (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf")
 REQUIRED_ESP_FILES = (
     "EFI/UniXNU/kernel.macho",
@@ -293,6 +300,7 @@ def render_unixnu_toml(
     entry_id: str = CANDIDATE_SLOT_ID,
     default_entry: str | int | None = None,
     extra_entries: Sequence[dict] = (),
+    driver_efis: Sequence[str] = (),
 ) -> str:
     _validate_toml_basic_string(title, "title")
     _validate_toml_basic_string(boot_args, "boot_args")
@@ -300,6 +308,17 @@ def render_unixnu_toml(
     _validate_toml_basic_string(entry_id, "entry_id")
     if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or timeout_s < 0 or timeout_s > 60:
         raise ValueError(f"timeout_s out of range [0, 60]: {timeout_s}")
+
+    validated_drivers: list[str] = []
+    seen_drivers: set[str] = set()
+    for drv in driver_efis:
+        drv_s = _validate_toml_basic_string(drv, "driver_efi")
+        if "/" in drv_s or "\\" in drv_s or ".." in drv_s or not drv_s.lower().endswith(".efi"):
+            raise ValueError(f"invalid driver EFI filename: {drv_s!r}")
+        if drv_s.lower() in seen_drivers:
+            raise ValueError(f"duplicate driver EFI filename: {drv_s!r}")
+        seen_drivers.add(drv_s.lower())
+        validated_drivers.append(drv_s)
 
     all_entries: list[dict] = [
         {
@@ -355,6 +374,17 @@ def render_unixnu_toml(
     ]
     if default_line is not None:
         lines.append(default_line)
+
+    for drv_s in validated_drivers:
+        lines.extend(
+            [
+                "",
+                "[[driver]]",
+                f'file = "{drv_s}"',
+                f'path = "{drv_s}"',
+                "connect = false",
+            ]
+        )
 
     for ent in all_entries:
         lines.extend(
@@ -419,6 +449,79 @@ def validate_macho64_bytes(data: bytes, label: str) -> None:
         raise ValueError(f"invalid 64-bit Mach-O magic {data[:4]!r} on {label}")
 
 
+def validate_pe32plus_arm64_bytes(
+    data: bytes,
+    label: str,
+    *,
+    allowed_subsystems: tuple[int, ...] = (
+        PE_SUBSYS_EFI_APP,
+        PE_SUBSYS_EFI_BOOT_DRIVER,
+        PE_SUBSYS_EFI_RUNTIME_DRIVER,
+    ),
+) -> dict:
+    """Validate PE32+ AArch64 (MZ + PE\\0\\0 + machine 0xAA64 + 0x20B + UEFI subsystem) header."""
+    if len(data) < 0x100 or data[:2] != b"MZ":
+        raise ValueError(f"not a PE/COFF EFI binary (missing MZ): {label}")
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off < 0x40 or pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+        raise ValueError(f"invalid PE signature at 0x{pe_off:x} on {label}")
+    machine = struct.unpack_from("<H", data, pe_off + 4)[0]
+    if machine != PE_MACHINE_ARM64:
+        raise ValueError(
+            f"expected ARM64 PE machine 0x{PE_MACHINE_ARM64:04x}, got 0x{machine:04x} on {label}"
+        )
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    if opt_sz < 70 or pe_off + 24 + opt_sz > len(data):
+        raise ValueError(f"truncated or invalid PE32+ optional header (opt_sz={opt_sz}) on {label}")
+    opt_magic = struct.unpack_from("<H", data, pe_off + 24)[0]
+    if opt_magic != PE32PLUS_MAGIC:
+        raise ValueError(
+            f"expected PE32+ optional header 0x{PE32PLUS_MAGIC:04x}, got 0x{opt_magic:04x} on {label}"
+        )
+    subsystem = struct.unpack_from("<H", data, pe_off + 24 + 68)[0]
+    if subsystem not in allowed_subsystems:
+        raise ValueError(
+            f"unexpected UEFI PE subsystem {subsystem} on {label} (allowed {allowed_subsystems})"
+        )
+    return {
+        "machine": f"0x{machine:04x}",
+        "opt_magic": f"0x{opt_magic:04x}",
+        "subsystem": subsystem,
+    }
+
+
+def inspect_pe32plus_arm64(
+    path: Path,
+    *,
+    label: str = "EFI binary",
+    max_bytes: int = STAGE2_EFI_MAX_BYTES,
+    allowed_subsystems: tuple[int, ...] = (
+        PE_SUBSYS_EFI_APP,
+        PE_SUBSYS_EFI_BOOT_DRIVER,
+        PE_SUBSYS_EFI_RUNTIME_DRIVER,
+    ),
+) -> dict:
+    """Validate an AArch64 PE32+ EFI file on disk and return metadata + SHA-256."""
+    size = _require_regular_file(path, label)
+    if size < 0x100:
+        raise ValueError(f"not a PE/COFF EFI binary (too small: {size} bytes): {path.name}")
+    if size > max_bytes:
+        raise ValueError(f"EFI binary {path.name} size {size} exceeds limit {max_bytes}")
+    with path.open("rb") as fh:
+        head = fh.read(min(size, 4096))
+    pe_info = validate_pe32plus_arm64_bytes(
+        head,
+        path.name,
+        allowed_subsystems=allowed_subsystems,
+    )
+    return {
+        "path": path.name,
+        "size_bytes": size,
+        "sha256": sha256_file(path),
+        **pe_info,
+    }
+
+
 def stage_esp_tree(
     *,
     output_dir: Path,
@@ -430,6 +533,8 @@ def stage_esp_tree(
     allow_small_adt: bool = False,
     block_slices: Sequence[dict] = (),
     menu_efi: Path | None = None,
+    stage2_boot_efi: Path | None = None,
+    stage2_driver_efi: Path | None = None,
     max_esp_bytes: int = DEFAULT_MAX_ESP_BYTES,
     strict_macho: bool = False,
     backup_dir: Path | None = None,
@@ -524,6 +629,43 @@ def stage_esp_tree(
         menu_info = _load_m4_helpers().inspect_pe_arm64(menu_efi)
         menu_size = menu_info["size_bytes"]
 
+    stage2_boot_info = None
+    stage2_boot_size = 0
+    if stage2_boot_efi is not None:
+        stage2_boot_info = inspect_pe32plus_arm64(
+            stage2_boot_efi,
+            label="stage2-boot-efi",
+            allowed_subsystems=(PE_SUBSYS_EFI_APP,),
+        )
+        stage2_boot_size = stage2_boot_info["size_bytes"]
+
+    stage2_driver_info = None
+    stage2_driver_size = 0
+    stage2_driver_name: str | None = None
+    driver_efis: list[str] = []
+    if stage2_driver_efi is not None:
+        stage2_driver_name = _validate_toml_basic_string(stage2_driver_efi.name, "stage2_driver_efi")
+        if (
+            "/" in stage2_driver_name
+            or "\\" in stage2_driver_name
+            or ".." in stage2_driver_name
+            or not stage2_driver_name.lower().endswith(".efi")
+        ):
+            raise ValueError(f"invalid --stage2-driver-efi filename: {stage2_driver_name!r}")
+        if stage2_driver_name.lower() in ("zizhanmenu.efi", "bootaa64.efi"):
+            raise ValueError(f"--stage2-driver-efi collides with reserved EFI name: {stage2_driver_name!r}")
+        stage2_driver_info = inspect_pe32plus_arm64(
+            stage2_driver_efi,
+            label="stage2-driver-efi",
+            allowed_subsystems=(
+                PE_SUBSYS_EFI_APP,
+                PE_SUBSYS_EFI_BOOT_DRIVER,
+                PE_SUBSYS_EFI_RUNTIME_DRIVER,
+            ),
+        )
+        stage2_driver_size = stage2_driver_info["size_bytes"]
+        driver_efis.append(stage2_driver_name)
+
     _validate_slot_boot_args(
         boot_args,
         slot_label=CANDIDATE_SLOT_ID,
@@ -541,13 +683,36 @@ def stage_esp_tree(
         entry_id=CANDIDATE_SLOT_ID,
         default_entry=eff_default,
         extra_entries=extra_entries,
+        driver_efis=driver_efis,
     )
     toml_size = len(toml_text.encode("utf-8"))
-    total_staged_bytes = kernel_size + adt_size + kg_kernel_size + kg_adt_size + toml_size + menu_size
+    total_staged_bytes = (
+        kernel_size
+        + adt_size
+        + kg_kernel_size
+        + kg_adt_size
+        + toml_size
+        + menu_size
+        + stage2_boot_size
+        + stage2_driver_size
+    )
     if total_staged_bytes > max_esp_bytes:
         raise ValueError(
             f"staged ESP payload {total_staged_bytes} bytes exceeds partition limit {max_esp_bytes}"
         )
+
+    # Read any prior manifest before overwriting so re-staging removes stale driver EFI files cleanly.
+    prev_driver_rel: str | None = None
+    prev_manifest_path = output_dir / "esp-manifest.json"
+    if prev_manifest_path.is_file() and not prev_manifest_path.is_symlink():
+        try:
+            prev_manifest = json.loads(prev_manifest_path.read_text(encoding="utf-8"))
+            if isinstance(prev_manifest, dict):
+                prev_drv = prev_manifest.get("stage2_driver_efi")
+                if isinstance(prev_drv, dict) and isinstance(prev_drv.get("rel_path"), str):
+                    prev_driver_rel = prev_drv["rel_path"]
+        except (OSError, json.JSONDecodeError):
+            prev_driver_rel = None
 
     efi_dir = output_dir / "EFI" / "UniXNU"
     efi_dir.mkdir(parents=True, exist_ok=True)
@@ -557,6 +722,7 @@ def stage_esp_tree(
     dst_kg_adt = efi_dir / f"{KNOWN_GOOD_KERNEL_REL}.adt"
     dst_toml = efi_dir / "unixnu.toml"
     dst_menu = efi_dir / "ZizhanMenu.efi"
+    dst_stage2_boot = output_dir / STAGE2_BOOT_EFI_REL
 
     _atomic_copy_file(kernel_path, dst_kernel)
     _atomic_copy_file(adt_path, dst_adt)
@@ -621,6 +787,32 @@ def stage_esp_tree(
         # Ensure idempotent re-stage without --menu-efi does not leave stale untracked EFI binary
         dst_menu.unlink()
 
+    if stage2_boot_efi is not None:
+        _atomic_copy_file(stage2_boot_efi, dst_stage2_boot)
+        files_map[STAGE2_BOOT_EFI_REL] = {
+            "bytes": dst_stage2_boot.stat().st_size,
+            "sha256": sha256_file(dst_stage2_boot),
+        }
+    elif dst_stage2_boot.exists() or dst_stage2_boot.is_symlink():
+        dst_stage2_boot.unlink()
+
+    cur_driver_rel = f"EFI/UniXNU/{stage2_driver_name}" if stage2_driver_name is not None else None
+    if prev_driver_rel and prev_driver_rel != cur_driver_rel:
+        prev_drv_p = output_dir / prev_driver_rel
+        if prev_drv_p.exists() or prev_drv_p.is_symlink():
+            prev_drv_p.unlink()
+
+    if stage2_driver_efi is not None and stage2_driver_name is not None and cur_driver_rel is not None:
+        dst_driver = efi_dir / stage2_driver_name
+        _atomic_copy_file(stage2_driver_efi, dst_driver)
+        files_map[cur_driver_rel] = {
+            "bytes": dst_driver.stat().st_size,
+            "sha256": sha256_file(dst_driver),
+        }
+        assert stage2_driver_info is not None
+        stage2_driver_info["file"] = stage2_driver_name
+        stage2_driver_info["rel_path"] = cur_driver_rel
+
     manifest: dict = {
         "schema_version": 2 if dual_slot else 1,
         "attended": attended,
@@ -636,6 +828,10 @@ def stage_esp_tree(
     }
     if menu_info is not None:
         manifest["menu_efi"] = menu_info
+    if stage2_boot_info is not None:
+        manifest["stage2_boot_efi"] = stage2_boot_info
+    if stage2_driver_info is not None:
+        manifest["stage2_driver_efi"] = stage2_driver_info
     if backup_info is not None:
         manifest["rollback_backups"] = backup_info
     if gate_info is not None:
@@ -721,6 +917,18 @@ def verify_esp_tree(
             raise ValueError(f"SHA-256 mismatch on {rel}: got {got_sha} != {want_sha}")
         if rel == "EFI/UniXNU/ZizhanMenu.efi":
             _load_m4_helpers().inspect_pe_arm64(fp)
+        elif rel == STAGE2_BOOT_EFI_REL:
+            inspect_pe32plus_arm64(fp, label=rel, allowed_subsystems=(PE_SUBSYS_EFI_APP,))
+        elif rel.lower().endswith(".efi"):
+            inspect_pe32plus_arm64(
+                fp,
+                label=rel,
+                allowed_subsystems=(
+                    PE_SUBSYS_EFI_APP,
+                    PE_SUBSYS_EFI_BOOT_DRIVER,
+                    PE_SUBSYS_EFI_RUNTIME_DRIVER,
+                ),
+            )
         if strict_macho and rel in ("EFI/UniXNU/kernel.macho", "EFI/UniXNU/kernel-good.macho"):
             validate_macho64_kernel(fp)
         total_bytes += actual_bytes
@@ -737,9 +945,9 @@ def verify_esp_tree(
             require_explicit_dry_flags=require_explicit_dry_flags or dual_slot,
         )
     if strict_no_extra:
-        efi_dir = esp_dir / "EFI" / "UniXNU"
-        if efi_dir.is_dir():
-            for child in efi_dir.rglob("*"):
+        efi_root = esp_dir / "EFI"
+        if efi_root.is_dir():
+            for child in efi_root.rglob("*"):
                 if child.is_dir():
                     continue
                 rel_posix = child.relative_to(esp_dir).as_posix()
@@ -1423,6 +1631,22 @@ def verify_fat32_esp_image(
             raise ValueError(f"FAT32 SHA-256 mismatch on {rel}: got {got['sha256']} != {want_sha}")
         if strict_macho and rel in ("EFI/UniXNU/kernel.macho", "EFI/UniXNU/kernel-good.macho"):
             validate_macho64_bytes(got["head4k"], rel)
+        if rel in (STAGE2_BOOT_EFI_REL, "EFI/UniXNU/ZizhanMenu.efi"):
+            validate_pe32plus_arm64_bytes(
+                got["head4k"],
+                rel,
+                allowed_subsystems=(PE_SUBSYS_EFI_APP,),
+            )
+        elif rel.lower().endswith(".efi"):
+            validate_pe32plus_arm64_bytes(
+                got["head4k"],
+                rel,
+                allowed_subsystems=(
+                    PE_SUBSYS_EFI_APP,
+                    PE_SUBSYS_EFI_BOOT_DRIVER,
+                    PE_SUBSYS_EFI_RUNTIME_DRIVER,
+                ),
+            )
 
     toml_bytes = small_blobs.get("EFI/UniXNU/unixnu.toml")
     if toml_bytes is None:
@@ -1480,6 +1704,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_stage.add_argument("--allow-small-adt", action="store_true")
     p_stage.add_argument("--block-slice", action="append", default=[])
     p_stage.add_argument("--menu-efi", type=Path, default=None)
+    p_stage.add_argument("--stage2-boot-efi", type=Path, default=None)
+    p_stage.add_argument("--stage2-driver-efi", type=Path, default=None)
     p_stage.add_argument("--max-esp-bytes", type=int, default=DEFAULT_MAX_ESP_BYTES)
     p_stage.add_argument("--strict-macho", action="store_true")
     p_stage.add_argument("--backup-dir", type=Path, default=None)
@@ -1526,6 +1752,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 allow_small_adt=args.allow_small_adt,
                 block_slices=slices,
                 menu_efi=args.menu_efi,
+                stage2_boot_efi=args.stage2_boot_efi,
+                stage2_driver_efi=args.stage2_driver_efi,
                 max_esp_bytes=args.max_esp_bytes,
                 strict_macho=args.strict_macho,
                 backup_dir=args.backup_dir,

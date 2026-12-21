@@ -590,6 +590,82 @@ class BootPackagingGuardsTests(unittest.TestCase):
         self.assertIn("ZIZHAN_BUILD_JOBS", ci_kernel_txt)
         self.assertIn("${JOBS:-${ZIZHAN_BUILD_JOBS:-6}}", ci_kernel_txt)
 
+    def test_uat51_controlled_extended_unattended_autoreset_cap(self):
+        # Default max_autoreset=3600 stays unchanged and rejects 7800s
+        self.assertEqual(guards.HARD_CAP_UNATTENDED_AUTORESET, 8100)
+        saved_env = os.environ.pop("ZIZHAN_MAX_UNATTENDED_AUTORESET", None)
+        try:
+            self.assertEqual(guards.resolve_max_unattended_autoreset(), 3600)
+            silent_7800 = ["pong_autoreset=7800", "zizhan_pulse_dry=1", "zizhan_haptics_dry=1"]
+            with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+                guards.validate_unattended_args(silent_7800, attended=False)
+            with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+                guards.validate_unattended_args(
+                    silent_7800,
+                    attended=False,
+                    max_autoreset=guards.resolve_max_unattended_autoreset(),
+                )
+
+            # Explicit ZIZHAN_MAX_UNATTENDED_AUTORESET=8100 allows silent pong_autoreset=7800
+            os.environ["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = "8100"
+            self.assertEqual(guards.resolve_max_unattended_autoreset(), 8100)
+            self.assertEqual(
+                guards.validate_unattended_args(
+                    silent_7800,
+                    attended=False,
+                    max_autoreset=guards.resolve_max_unattended_autoreset(),
+                ),
+                7800,
+            )
+
+            # Extended autoreset (>3600s) MUST still enforce explicit dry-silence flags, forbid attended/0
+            with self.assertRaisesRegex(ValueError, "zizhan_pulse_dry=1"):
+                guards.validate_unattended_args(["pong_autoreset=7800", "zizhan_haptics_dry=1"], attended=False, max_autoreset=8100)
+            with self.assertRaisesRegex(ValueError, "zizhan_haptics_dry=1"):
+                guards.validate_unattended_args(["pong_autoreset=7800", "zizhan_pulse_dry=1"], attended=False, max_autoreset=8100)
+            for bad_extra in ("zizhan_audio_attended=1", "zizhan_user_present=1", "zizhan_pulse_dry=0", "zizhan_haptics_dry=0"):
+                with self.subTest(bad_extra=bad_extra), self.assertRaisesRegex(ValueError, "audible speaker or live haptics"):
+                    guards.validate_unattended_args(
+                        ["pong_autoreset=7800", "zizhan_pulse_dry=1", "zizhan_haptics_dry=1", bad_extra],
+                        attended=False,
+                        max_autoreset=8100,
+                    )
+            with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+                guards.validate_unattended_args(
+                    ["pong_autoreset=0", "zizhan_pulse_dry=1", "zizhan_haptics_dry=1"],
+                    attended=False,
+                    max_autoreset=8100,
+                )
+
+            # Out-of-range or malformed ZIZHAN_MAX_UNATTENDED_AUTORESET (>8100, <60, hex, alpha) rejected
+            for bad_env in ("9000", "8101", "59", "0", "-1", "0x1fa4", "abc", "07800"):
+                with self.subTest(bad_env=bad_env):
+                    os.environ["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = bad_env
+                    with self.assertRaises(ValueError):
+                        guards.resolve_max_unattended_autoreset()
+            with self.assertRaisesRegex(ValueError, "hard cap"):
+                guards.validate_unattended_args(silent_7800, attended=False, max_autoreset=9000)
+
+            # verify_boot_image_autoreset keeps default max_sec=3600 and accepts explicit max_sec=8100
+            with tempfile.TemporaryDirectory(prefix="zizhan-uat51-ar-") as td:
+                img7800 = Path(td) / "standby120.img"
+                img7800.write_bytes(
+                    b"ANDROID!" + b"\x00" * 4096 +
+                    b'version = 1\n[[entry]]\nargs = "-v keepsyms=1 cpus=8 pong_autoreset=7800"\n'
+                )
+                with self.assertRaisesRegex(ValueError, "pong_autoreset"):
+                    guards.verify_boot_image_autoreset(img7800)
+                self.assertEqual(guards.verify_boot_image_autoreset(img7800, max_sec=8100), 7800)
+
+            # ci_boot_ufs.sh uses resolve_max_unattended_autoreset()
+            ci_boot_txt = (ROOT / "tools/zizhan/mac/ci_boot_ufs.sh").read_text(encoding="utf-8")
+            self.assertIn("resolve_max_unattended_autoreset", ci_boot_txt)
+        finally:
+            if saved_env is None:
+                os.environ.pop("ZIZHAN_MAX_UNATTENDED_AUTORESET", None)
+            else:
+                os.environ["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = saved_env
+
 
 if __name__ == "__main__":
     unittest.main()

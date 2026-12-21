@@ -71,6 +71,34 @@ MAX_CHOSEN_BOOT_ARGS_BYTES = 1020
 MAX_COMBINED_BOOT_ARGS_BYTES = 2047
 DEFAULT_MAX_BATTERY_TEMP_TENTHS_C = 430
 REQUIRED_ADT_CPUS = 8
+MIN_UNATTENDED_AUTORESET = 60
+DEFAULT_MAX_UNATTENDED_AUTORESET = 3600
+HARD_CAP_UNATTENDED_AUTORESET = 8100
+
+
+def resolve_max_unattended_autoreset(default: int = DEFAULT_MAX_UNATTENDED_AUTORESET) -> int:
+    """Resolve optional ZIZHAN_MAX_UNATTENDED_AUTORESET override within [60, 8100].
+
+    Defaults to 3600 s when unset/empty so all existing unattended packaging and
+    unit tests keep identical behavior. Raises ValueError for non-decimal values
+    or values outside [60, HARD_CAP_UNATTENDED_AUTORESET].
+    """
+    raw = os.environ.get("ZIZHAN_MAX_UNATTENDED_AUTORESET")
+    if raw is None or raw == "":
+        return int(default)
+    stripped = raw.strip()
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)", stripped):
+        raise ValueError(
+            f"invalid ZIZHAN_MAX_UNATTENDED_AUTORESET={raw!r}: expected base-10 integer in "
+            f"[{MIN_UNATTENDED_AUTORESET}, {HARD_CAP_UNATTENDED_AUTORESET}]"
+        )
+    val = int(stripped, 10)
+    if not (MIN_UNATTENDED_AUTORESET <= val <= HARD_CAP_UNATTENDED_AUTORESET):
+        raise ValueError(
+            f"ZIZHAN_MAX_UNATTENDED_AUTORESET={val} out of allowed range "
+            f"[{MIN_UNATTENDED_AUTORESET}, {HARD_CAP_UNATTENDED_AUTORESET}]"
+        )
+    return val
 
 
 def validate_adt_cpu_count(cpus: int | str, allow_non8: bool = False) -> int:
@@ -317,11 +345,23 @@ def validate_unattended_args(
         raise ValueError(
             "refusing audible speaker or live haptics flags without ZIZHAN_USER_PRESENT=yes or ATTENDED=1"
         )
+    if max_autoreset > HARD_CAP_UNATTENDED_AUTORESET:
+        raise ValueError(
+            f"max_autoreset={max_autoreset} exceeds hard cap {HARD_CAP_UNATTENDED_AUTORESET}s"
+        )
     autoreset = parse_strict_darwinboot_autoreset(tokens)
     if autoreset is None or not (min_autoreset <= autoreset <= max_autoreset):
         raise ValueError(
             f"unattended boot arguments require pong_autoreset in [{min_autoreset}, {max_autoreset}] (got {autoreset!r})"
         )
+    if autoreset > DEFAULT_MAX_UNATTENDED_AUTORESET:
+        for req_key in ("zizhan_pulse_dry", "zizhan_haptics_dry"):
+            req_vals = lookup_all_uint_bootargs(tokens, req_key)
+            if not req_vals or any(val != 1 for _tok, val in req_vals):
+                raise ValueError(
+                    f"extended unattended pong_autoreset={autoreset} (> {DEFAULT_MAX_UNATTENDED_AUTORESET}s) "
+                    f"requires explicit {req_key}=1"
+                )
     return autoreset
 
 
@@ -483,7 +523,7 @@ def _cli() -> int:
         elif ns.cmd == "preflight-cycle":
             validate_output_name(ns.run)
             if not ns.allow_attended_no_autoreset:
-                verify_boot_image_autoreset(ns.image)
+                verify_boot_image_autoreset(ns.image, max_sec=resolve_max_unattended_autoreset())
             if not ns.allow_hot_start:
                 verify_battery_temp_tenths(ns.battery_tenths, max_tenths=ns.max_battery_tenths)
             if ns.android_return_img:

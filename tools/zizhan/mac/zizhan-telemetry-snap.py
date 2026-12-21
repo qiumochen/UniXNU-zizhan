@@ -421,6 +421,7 @@ def _derive_gpu_summary(klog_text: str, doctor_mod: Any = None) -> dict[str, Any
     slots_seen: set[int] = set()
     v63_tier_window_seen = False
     maps_384m_observed = False
+    maps_512m_observed = False
     near_oom_closes: list[dict[str, Any]] = []
     client_peaks: dict[str, dict[str, Any]] = {}
 
@@ -432,8 +433,10 @@ def _derive_gpu_summary(klog_text: str, doctor_mod: Any = None) -> dict[str, Any
         slots_seen.add(slot)
         if win_mib in (32, 48):
             v63_tier_window_seen = True
-        if client == "Maps" and win_mib == 384:
+        if client == "Maps" and win_mib >= 384:
             maps_384m_observed = True
+        if client == "Maps" and win_mib >= 512:
+            maps_512m_observed = True
 
     for m in close_re.finditer(klog_text):
         client = m.group(1)
@@ -444,8 +447,10 @@ def _derive_gpu_summary(klog_text: str, doctor_mod: Any = None) -> dict[str, Any
         slots_seen.add(slot)
         if cap in (32, 48):
             v63_tier_window_seen = True
-        if client == "Maps" and cap == 384:
+        if client == "Maps" and cap >= 384:
             maps_384m_observed = True
+        if client == "Maps" and cap >= 512:
+            maps_512m_observed = True
         if cap > 0 and peak >= cap - max(8, cap // 16):
             near_oom_closes.append(
                 {
@@ -483,6 +488,7 @@ def _derive_gpu_summary(klog_text: str, doctor_mod: Any = None) -> dict[str, Any
         "unique_slots_seen": sorted_slots,
         "uses_36_slot_layout": uses_36_slot_layout,
         "maps_384m_observed": maps_384m_observed,
+        "maps_512m_observed": maps_512m_observed,
         "no_space_refusals": no_space_refusals,
         "deny_refusals": deny_refusals,
         "metal_oom_count": metal_oom_count,

@@ -762,15 +762,190 @@ class TestTask24Du176Guards(unittest.TestCase):
         parser = mod.build_parser(Path("/nonexistent-src"))
         args = parser.parse_args([])
         self.assertFalse(args.require_maps_384)
+        self.assertFalse(args.require_maps_512)
         self.assertTrue(args.strict_compositor_stall)
-        args = parser.parse_args(["--require-maps-384", "--no-strict-compositor-stall"])
+        args = parser.parse_args(["--require-maps-384", "--require-maps-512", "--no-strict-compositor-stall"])
         self.assertTrue(args.require_maps_384)
+        self.assertTrue(args.require_maps_512)
         self.assertFalse(args.strict_compositor_stall)
         args = parser.parse_args(["--strict-compositor-stall"])
         self.assertTrue(args.strict_compositor_stall)
         src = MOD_PATH.read_text(encoding="utf-8")
         self.assertIn("--require-maps-384", src)
+        self.assertIn("--require-maps-512", src)
         self.assertIn("require_maps_384=args.require_maps_384", src)
+        self.assertIn("require_maps_512=args.require_maps_512", src)
+
+    def test_v71_require_maps_512_gate_and_384_compat(self) -> None:
+        mod = _load_mod()
+        # 512 MiB on slot 3 passes BOTH --require-maps-384 and --require-maps-512.
+        klog_512 = _maps_klog(3, 512)
+        kw_512 = _verdict_kwargs(mod, klog_512)
+        v384 = mod.evaluate_tier2_verdict(**kw_512, require_maps_384=True)
+        v512 = mod.evaluate_tier2_verdict(**kw_512, require_maps_512=True)
+        self.assertTrue(v384["ok"], v384)
+        self.assertTrue(v512["ok"], v512)
+        self.assertTrue(v512["checks"]["maps_slot3_512m_ok"])
+        self.assertEqual(v512["maps_window_mib"], 512)
+        self.assertEqual(v512["maps_window_status"], "OK_384")
+
+        # 384 MiB fails --require-maps-512 while still passing --require-maps-384.
+        kw_384 = _verdict_kwargs(mod, _maps_klog(3, 384))
+        self.assertTrue(mod.evaluate_tier2_verdict(**kw_384, require_maps_384=True)["ok"])
+        v384_strict512 = mod.evaluate_tier2_verdict(**kw_384, require_maps_512=True)
+        self.assertFalse(v384_strict512["ok"])
+        self.assertFalse(v384_strict512["checks"]["maps_slot3_512m_ok"])
+        self.assertIn("maps_window_not_512m:OK_384@slot3/384MiB", v384_strict512["failure_reasons"])
+
+        # 512 MiB with Maps Metal OOM must fail --require-maps-512.
+        klog_512_oom = (
+            _maps_klog(3, 512)
+            + "2026-12-21 08:10:00.123 Maps[387:5100] native-metal: texture refused: OutOfMemory(Device)\n"
+        )
+        v_oom = mod.evaluate_tier2_verdict(**_verdict_kwargs(mod, klog_512_oom), require_maps_512=True)
+        self.assertFalse(v_oom["ok"])
+        self.assertFalse(v_oom["checks"]["maps_slot3_512m_ok"])
+        self.assertIn("maps_crashed_after_512m:sigabrt=0,oom=1", v_oom["failure_reasons"])
+
+        # Session with require_maps_512=True captures Maps shots and records flag.
+        rep_512 = _run_session(mod, _maps_klog(3, 512) + _clean_zc_klog_lines(), require_maps_512=True)
+        self.assertTrue(rep_512["tier2_verdict"]["ok"], rep_512["tier2_verdict"])
+        self.assertTrue(rep_512["require_maps_512"])
+        shot_names = [s["name"] for s in rep_512["shots"]]
+        self.assertIn("01-apps15-06-maps.png", shot_names)
+        self.assertIn("02-revisit-04-maps.png", shot_names)
+
+    def test_system_alert_detect_dismiss_and_zero_false_tap_on_normal_ui(self) -> None:
+        mod = _load_mod()
+
+        def _write_rgb_png(path: Path, width: int, height: int, pixels: bytearray) -> None:
+            def _chunk(ctype: bytes, payload: bytes) -> bytes:
+                crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+                return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+            ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+            rows = bytearray()
+            stride = width * 3
+            for y in range(height):
+                rows.append(0)
+                rows.extend(pixels[y * stride : (y + 1) * stride])
+            png = (
+                b"\x89PNG\r\n\x1a\n"
+                + _chunk(b"IHDR", ihdr)
+                + _chunk(b"IDAT", zlib.compress(bytes(rows)))
+                + _chunk(b"IEND", b"")
+            )
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(png)
+
+        def _make_alert_png(path: Path, w: int = 216, h: int = 192) -> None:
+            px = bytearray([235, 235, 235] * (w * h))
+            sep_y = int(round(0.52 * h))
+            x_l = int(round(0.37 * w))
+            x_r = int(round(0.63 * w))
+            # Horizontal card separator above two-button bar
+            for x in range(x_l, x_r):
+                o = (sep_y * w + x) * 3
+                px[o : o + 3] = bytes((170, 170, 170))
+            # Centered vertical divider between left/right buttons
+            mid_x = w // 2
+            for y in range(sep_y + 1, min(h, sep_y + int(round(0.055 * h)))):
+                o = (y * w + mid_x) * 3
+                px[o : o + 3] = bytes((170, 170, 170))
+            # iOS system-blue button labels in both left and right halves
+            by0 = sep_y + 3
+            by1 = min(h, sep_y + int(round(0.042 * h)))
+            for y in range(by0, by1):
+                for x in range(int(round(0.42 * w)), int(round(0.47 * w))):
+                    o = (y * w + x) * 3
+                    px[o : o + 3] = bytes((10, 122, 255))
+                for x in range(int(round(0.53 * w)), int(round(0.58 * w))):
+                    o = (y * w + x) * 3
+                    px[o : o + 3] = bytes((10, 122, 255))
+            _write_rgb_png(path, w, h, px)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # 1) Landscape (wori=1) and portrait (wori=4) centered two-button alerts are both detected
+            for fname, dims in (("alert-land.png", (216, 192)), ("alert-port.png", (192, 216))):
+                p_al = td_p / fname
+                _make_alert_png(p_al, dims[0], dims[1])
+                det = mod.detect_system_alert(p_al)
+                self.assertTrue(det["detected"], (fname, det))
+                self.assertIsNotNone(det["tap_xy"])
+                tx, ty = det["tap_xy"]
+                self.assertGreater(tx, dims[0] // 2)
+                self.assertGreater(ty, det["sep_y"])
+
+            # 2) Normal map/app screen (no centered alert) and narrow outer cover frame must NOT trigger
+            p_norm = td_p / "normal-map.png"
+            _make_png(p_norm, 216, 192, (215, 228, 200))
+            self.assertFalse(mod.detect_system_alert(p_norm)["detected"])
+
+            p_outer = td_p / "outer-narrow.png"
+            _make_alert_png(p_outer, 108, 252)
+            self.assertFalse(mod.detect_system_alert(p_outer)["detected"])
+
+            # 3) Session with residual XHS location prompt on 02-revisit-04-maps.png dismisses it & reopens Maps;
+            #    normal non-alert screens receive ZERO `tap` commands.
+            taps: list[tuple[str, ...]] = []
+            reopens: list[str] = []
+            dismissed_flag = {"done": False}
+
+            def _zctl(host: str, *args: str, timeout: float = 30.0):
+                cmd = args[0]
+                if cmd == "tap":
+                    taps.append(args)
+                    dismissed_flag["done"] = True
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "open":
+                    reopens.append(args[1])
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "shot":
+                    out_p = Path(args[args.index("-o") + 1])
+                    if out_p.name == "02-revisit-04-maps.png" and not dismissed_flag["done"]:
+                        _make_alert_png(out_p, 216, 192)
+                    else:
+                        _make_png(out_p, 216, 192, (60, 120, 180))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "status":
+                    return SimpleNamespace(returncode=0, stdout='{"batt_mv":4300}', stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\n", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=_maps_klog(3, 512) + _clean_zc_klog_lines(), stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep = mod.run_tier2_apps15_session(
+                host="127.0.0.1",
+                out_dir=td_p / "sess",
+                zctl_fn=_zctl,
+                dwell_s=0.0,
+                revisit_dwell_s=0.0,
+                sleep_fn=lambda _s: None,
+                require_maps_512=True,
+            )
+            self.assertTrue(rep["tier2_verdict"]["ok"], rep["tier2_verdict"])
+            self.assertEqual(len(taps), 1)
+            self.assertIn("--from-shot-scale", taps[0])
+            self.assertEqual(len(rep["alert_dismissals"]), 1)
+            self.assertEqual(rep["alert_dismissals"][0]["shot"], "02-revisit-04-maps.png")
+            self.assertTrue(rep["alert_dismissals"][0]["dismissed"])
+            # Clean session without any alert triggers ZERO taps
+            taps.clear()
+            dismissed_flag["done"] = True
+            _, rep_clean = mod.run_tier2_apps15_session(
+                host="127.0.0.1",
+                out_dir=td_p / "sess-clean",
+                zctl_fn=_zctl,
+                dwell_s=0.0,
+                revisit_dwell_s=0.0,
+                sleep_fn=lambda _s: None,
+                require_maps_512=True,
+            )
+            self.assertTrue(rep_clean["tier2_verdict"]["ok"])
+            self.assertEqual(len(taps), 0)
+            self.assertEqual(rep_clean["alert_dismissals"], [])
 
 
 if __name__ == "__main__":

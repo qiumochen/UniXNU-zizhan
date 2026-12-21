@@ -481,8 +481,17 @@ class TelemetrySnapHostTests(unittest.TestCase):
         )["gpu_window_slots"]
         self.assertEqual(w_ok["maps_status"], "OK_384")
         self.assertEqual(w_ok["maps_window_mib"], 384)
+        self.assertFalse(w_ok["maps_512m_ok"])
         self.assertEqual(sorted(w_ok["slots"]), ["Maps", "Photos"])
         self.assertEqual(w_ok["slots"]["Maps"]["slot"], 3)
+        g_512 = snap._derive_gpu_summary(
+            "PONG ADRENO: client Maps slot 3 window 512 MiB\nPONG ADRENO: client Maps closed slot 3 peak 408 of 512 MiB\n"
+        )
+        self.assertTrue(g_512["maps_384m_observed"])
+        self.assertTrue(g_512["maps_512m_observed"])
+        self.assertEqual(g_512["gpu_window_slots"]["maps_status"], "OK_384")
+        self.assertEqual(g_512["gpu_window_slots"]["maps_window_mib"], 512)
+        self.assertTrue(g_512["gpu_window_slots"]["maps_512m_ok"])
         w_legacy = snap._derive_gpu_summary("PONG ADRENO: client Maps slot 3 window 256 MiB\n")["gpu_window_slots"]
         self.assertEqual((w_legacy["maps_status"], w_legacy["maps_window_mib"]), ("LEGACY_256", 256))
         w_absent = snap._derive_gpu_summary("PONG ADRENO: client Photos slot 4 window 256 MiB\n")["gpu_window_slots"]

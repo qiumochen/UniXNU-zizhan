@@ -45,9 +45,10 @@ DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 MIN_TIER2_MANAGED_MIB = 10200
-# DU-176 (v64): Maps must own GPU window slot 3 with >= 384 MiB.
+# DU-176 (v64/v71): Maps must own GPU window slot 3 with >= 384 MiB (or >= 512 MiB under --require-maps-512).
 MAPS_REQUIRED_SLOT = 3
 MAPS_REQUIRED_WINDOW_MIB = 384
+MAPS_REQUIRED_WINDOW_512_MIB = 512
 
 DEFAULT_APPS_15: tuple[str, ...] = (
     "bundle:com.apple.mobilesafari",
@@ -347,6 +348,216 @@ def analyze_png(path: Path) -> dict[str, Any]:
 analyze_image = analyze_png
 
 
+def _decode_image_rgb(path: Path) -> tuple[int, int, bytes]:
+    """Decode PNG (or JPEG via macOS sips when available) into (width, height, rgb_bytes)."""
+    head = path.read_bytes()
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return decode_png_rgb(path)
+    if head[:2] == b"\xff\xd8":
+        sips_bin = "/usr/bin/sips"
+        if Path(sips_bin).is_file():
+            with tempfile.TemporaryDirectory(prefix="zizhan-alert-jpg-") as td:
+                tmp_png = Path(td) / "shot.png"
+                conv = subprocess.run(
+                    [sips_bin, "-s", "format", "png", str(path), "--out", str(tmp_png)],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                if conv.returncode == 0 and tmp_png.is_file():
+                    return decode_png_rgb(tmp_png)
+        raise ValueError("jpeg_sips_unavailable")
+    raise ValueError("unsupported_image_header")
+
+
+def detect_system_alert(path: Path) -> dict[str, Any]:
+    """Detect a centered iOS SpringBoard two-button system alert in an inner-panel scale=2 capture.
+
+    Mirrors `run-wave-delivery-gate.py`'s three independent structural checks so normal UI screens
+    yield zero false positives (and therefore zero blind taps):
+      1. Full-card horizontal separator above the button bar (`x in [0.384..0.616]`, `y in [0.45..0.60]`)
+      2. Centered vertical button divider (`x ~= 0.50`) below the horizontal separator
+      3. iOS system-blue accent button text in both left and right halves
+    Supports both landscape (`wori=1`, 1080x958) and portrait (`wori=4`, 958x1080) inner-panel frames
+    while rejecting narrow outer-panel frames.
+    """
+    path = Path(path)
+    try:
+        w, h, rgb = _decode_image_rgb(path)
+    except Exception as exc:
+        return {"detected": False, "error": f"decode_error:{exc}"}
+
+    if w < 100 or h < 80:
+        return {"detected": False, "width": w, "height": h, "reason": "too_small"}
+    aspect = w / float(h)
+    if aspect < 0.75 or aspect > 1.35:
+        return {"detected": False, "width": w, "height": h, "reason": "non_inner_geometry"}
+
+    x_left = max(2, int(round(0.384 * w)))
+    x_right = min(w - 3, int(round(0.616 * w)))
+    y_min = max(2, int(round(0.45 * h)))
+    y_max = min(h - 10, int(round(0.60 * h)))
+    step_x = max(1, (x_right - x_left) // 84)
+
+    best_sep_y = 0
+    best_sep_hits = 0
+    best_sep_total = 1
+    for y in range(y_min, y_max):
+        row = y * w * 3
+        pr = (y - 1) * w * 3
+        nr = (y + 1) * w * 3
+        hits = 0
+        total = 0
+        for x in range(x_left, x_right, step_x):
+            off = x * 3
+            r = rgb[row + off]
+            rp = rgb[pr + off]
+            rn = rgb[nr + off]
+            if (r - rp >= 6 and r - rn >= 6) or (rp - r >= 6 and rn - r >= 6):
+                hits += 1
+            total += 1
+        if hits > best_sep_hits:
+            best_sep_y = y
+            best_sep_hits = hits
+            best_sep_total = max(1, total)
+
+    sep_ratio = best_sep_hits / float(best_sep_total)
+    if sep_ratio < 0.65:
+        return {
+            "detected": False,
+            "width": w,
+            "height": h,
+            "sep_y": best_sep_y,
+            "sep_ratio": round(sep_ratio, 3),
+            "tap_xy": None,
+        }
+
+    btn_h = max(8, int(round(0.045 * h)))
+    vy0 = min(h - 2, best_sep_y + max(2, int(round(0.003 * h))))
+    vy1 = min(h - 1, best_sep_y + max(6, int(round(0.040 * h))))
+    mid_x = w // 2
+    dx_nb = max(1, int(round(0.002 * w)))
+    vdiv_hits = 0
+    vdiv_total = max(1, vy1 - vy0)
+    for y in range(vy0, vy1):
+        row = y * w * 3
+        matched = False
+        for x in (mid_x - 1, mid_x, mid_x + 1):
+            if x - dx_nb < 0 or x + dx_nb >= w:
+                continue
+            r = rgb[row + x * 3]
+            rl = rgb[row + (x - dx_nb) * 3]
+            rr = rgb[row + (x + dx_nb) * 3]
+            if (r - rl >= 6 and r - rr >= 6) or (rl - r >= 6 and rr - r >= 6):
+                matched = True
+                break
+        if matched:
+            vdiv_hits += 1
+    vdiv_ratio = vdiv_hits / float(vdiv_total)
+
+    by0 = min(h - 1, best_sep_y + 2)
+    by1 = min(h, best_sep_y + btn_h)
+    lx0 = max(0, int(round(0.385 * w)))
+    lx1 = max(lx0 + 1, int(round(0.495 * w)))
+    rx0 = max(lx1 + 1, int(round(0.505 * w)))
+    rx1 = min(w, int(round(0.615 * w)))
+    bl = 0
+    br = 0
+    for y in range(by0, by1):
+        row = y * w * 3
+        for x in range(lx0, lx1):
+            off = row + x * 3
+            r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+            if b >= 140 and (b - r) >= 50 and g >= 60:
+                bl += 1
+        for x in range(rx0, rx1):
+            off = row + x * 3
+            r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+            if b >= 140 and (b - r) >= 50 and g >= 60:
+                br += 1
+
+    half_area = max(1, (by1 - by0) * max(1, lx1 - lx0))
+    min_blue = max(2, int(round(0.010 * half_area)))
+    detected = sep_ratio >= 0.65 and vdiv_ratio >= 0.50 and bl >= min_blue and br >= min_blue
+
+    tap_x = int(round(0.562 * w))
+    tap_y = min(h - 1, best_sep_y + max(3, int(round(0.023 * h))))
+    return {
+        "detected": detected,
+        "width": w,
+        "height": h,
+        "sep_y": best_sep_y,
+        "sep_ratio": round(sep_ratio, 3),
+        "vdiv_ratio": round(vdiv_ratio, 3),
+        "blue_left": bl,
+        "blue_right": br,
+        "tap_xy": (tap_x, tap_y) if detected else None,
+    }
+
+
+def dismiss_system_alert_if_present(
+    *,
+    shot_path: Path,
+    host: str,
+    zctl_fn: Callable[..., Any],
+    sleep_fn: Callable[[float], None] = time.sleep,
+    reopen_target: str | None = None,
+    dwell_s: float = 1.0,
+    max_attempts: int = 2,
+) -> dict[str, Any]:
+    """Dismiss a centered two-button iOS system alert ONLY when `detect_system_alert` matches."""
+    det = detect_system_alert(shot_path)
+    if not det.get("detected"):
+        return {
+            "detected": False,
+            "dismissed": False,
+            "attempts": 0,
+            "remaining_alert": False,
+            "events": [],
+        }
+
+    events: list[dict[str, Any]] = []
+    attempts = 0
+    dismissed = False
+    while det.get("detected") and attempts < max_attempts:
+        attempts += 1
+        tap_xy = det.get("tap_xy")
+        if not tap_xy:
+            break
+        tx, ty = int(tap_xy[0]), int(tap_xy[1])
+        zctl_fn(host, "tap", str(tx), str(ty), "--from-shot-scale", "2", timeout=15)
+        if dwell_s > 0:
+            sleep_fn(min(1.0, dwell_s))
+        if reopen_target:
+            zctl_fn(host, "open", reopen_target, timeout=25)
+            if dwell_s > 0:
+                sleep_fn(min(1.5, dwell_s))
+        zctl_fn(host, "shot", "--scale", "2", "-o", str(shot_path), timeout=25)
+        post_det = detect_system_alert(shot_path)
+        cleared = not bool(post_det.get("detected"))
+        if cleared:
+            dismissed = True
+        events.append(
+            {
+                "attempt": attempts,
+                "pre_sep_y": det.get("sep_y"),
+                "tap_xy": [tx, ty],
+                "reopen_target": reopen_target,
+                "post_detected": bool(post_det.get("detected")),
+            }
+        )
+        det = post_det
+
+    return {
+        "detected": True,
+        "dismissed": dismissed,
+        "attempts": attempts,
+        "remaining_alert": bool(det.get("detected")),
+        "events": events,
+    }
+
+
 def verify_tier2_silent_image(image_path: Path) -> tuple[bool, str]:
     """Check Tier 2 memory profile, `zizhan_mem_tier=2`, and silent/default-off invariants."""
     out_dir = image_path.parent if image_path.is_file() else image_path
@@ -544,7 +755,8 @@ def _observe_maps_window(klog_stats: dict[str, Any], gpu_window_slots: dict[str,
     """DU-176 Maps window observation from `klog_stats.heavy_client_windows` and doctor `gpu_window_slots`.
 
     `slot3_384m_ok` requires at least one source and every available source to report slot 3 with >= 384 MiB
-    (and `gpu_window_slots.maps_status == OK_384` when present).
+    (and `gpu_window_slots.maps_status in ("OK_384", "OK_512")` when present). `slot3_512m_ok` additionally
+    requires every available source to report slot 3 with >= 512 MiB.
     """
     sources: list[tuple[int | None, int]] = []
     hw = (klog_stats.get("heavy_client_windows") or {}).get("Maps")
@@ -565,12 +777,25 @@ def _observe_maps_window(klog_stats: dict[str, Any], gpu_window_slots: dict[str,
         actual = "ABSENT"
     else:
         actual = f"{status}@slot{slot}/{mib}MiB"
+    ok_status = gws_status is None or gws_status in ("OK_384", "OK_512")
     ok = (
         bool(sources)
         and all(sl == MAPS_REQUIRED_SLOT and mi >= MAPS_REQUIRED_WINDOW_MIB for sl, mi in sources)
-        and (gws_status is None or gws_status == "OK_384")
+        and ok_status
     )
-    return {"status": status, "slot": slot, "window_mib": mib, "actual": actual, "slot3_384m_ok": ok}
+    ok_512 = (
+        bool(sources)
+        and all(sl == MAPS_REQUIRED_SLOT and mi >= MAPS_REQUIRED_WINDOW_512_MIB for sl, mi in sources)
+        and ok_status
+    )
+    return {
+        "status": status,
+        "slot": slot,
+        "window_mib": mib,
+        "actual": actual,
+        "slot3_384m_ok": ok,
+        "slot3_512m_ok": ok_512,
+    }
 
 
 def evaluate_tier2_verdict(
@@ -584,6 +809,7 @@ def evaluate_tier2_verdict(
     doctor_report: dict[str, Any],
     min_apps: int = 15,
     require_maps_384: bool = False,
+    require_maps_512: bool = False,
     strict_compositor_stall: bool = True,
     gpu_window_slots: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -680,6 +906,14 @@ def evaluate_tier2_verdict(
         if maps_sigabrt > 0 or maps_oom > 0:
             # A 384 MiB window that Maps then OOMs/aborts on is not a pass (Phase 100C: OK_384 then SIGABRT 3.9 s later).
             failure_reasons.append(f"maps_crashed_after_384m:sigabrt={maps_sigabrt},oom={maps_oom}")
+    if require_maps_512:
+        window_512_ok = bool(maps_obs["slot3_512m_ok"])
+        maps_512_ok = window_512_ok and maps_sigabrt == 0 and maps_oom == 0
+        checks["maps_slot3_512m_ok"] = maps_512_ok
+        if not window_512_ok:
+            failure_reasons.append(f"maps_window_not_512m:{maps_obs['actual']}")
+        if maps_sigabrt > 0 or maps_oom > 0:
+            failure_reasons.append(f"maps_crashed_after_512m:sigabrt={maps_sigabrt},oom={maps_oom}")
     return {
         "ok": all(checks.values()),
         "checks": checks,
@@ -689,6 +923,7 @@ def evaluate_tier2_verdict(
         "compositor_stall_detected": stall_detected,
         "strict_compositor_stall": bool(strict_compositor_stall),
         "require_maps_384": bool(require_maps_384),
+        "require_maps_512": bool(require_maps_512),
         "maps_window_status": maps_obs["status"],
         "maps_window_mib": maps_obs["window_mib"],
         "maps_slot": maps_obs["slot"],
@@ -818,6 +1053,7 @@ def run_tier2_apps15_session(
     revisit_dwell_s: float = 2.0,
     sleep_fn: Callable[[float], None] = time.sleep,
     require_maps_384: bool = False,
+    require_maps_512: bool = False,
     strict_compositor_stall: bool = True,
 ) -> tuple[str, dict[str, Any]]:
     """Run the 15-app resident launch + 5-app revisit pass on an already-booted iOS host."""
@@ -826,6 +1062,8 @@ def run_tier2_apps15_session(
     shots: list[dict[str, Any]] = []
     apps_launched: list[dict[str, Any]] = []
     revisit_results: list[dict[str, Any]] = []
+    alert_dismissals: list[dict[str, Any]] = []
+    capture_maps_shots = bool(require_maps_384 or require_maps_512)
 
     def _cap(
         name: str,
@@ -833,6 +1071,7 @@ def run_tier2_apps15_session(
         retry_black_s: float = 2.5,
         target: str | None = None,
         status_doc: dict[str, Any] | None = None,
+        clear_alert: bool = False,
     ) -> dict[str, Any]:
         dest = shots_dir / name
         r = zctl_fn(host, "shot", "--scale", "2", "-o", str(dest), timeout=25)
@@ -843,6 +1082,20 @@ def run_tier2_apps15_session(
             info2 = analyze_png(dest) if getattr(r2, "returncode", 1) == 0 else {"ok": False, "error": f"shot_rc={getattr(r2, 'returncode', 1)}"}
             info2["retried_after_black"] = True
             info = info2
+        if clear_alert and info.get("ok") and dest.is_file():
+            al = dismiss_system_alert_if_present(
+                shot_path=dest,
+                host=host,
+                zctl_fn=zctl_fn,
+                sleep_fn=sleep_fn,
+                reopen_target=target,
+                dwell_s=revisit_dwell_s if revisit_dwell_s > 0 else dwell_s,
+            )
+            if al.get("detected"):
+                alert_dismissals.append({"shot": name, "target": target, **al})
+                info = analyze_png(dest)
+                info["alert_dismissed"] = bool(al.get("dismissed"))
+                info["alert_attempts"] = int(al.get("attempts", 0))
         info["name"] = name
         # Host Task #32: read-only foreground bundle bookkeeping (never changes `ok`, so `shots_valid_nonblack_ok` is intact).
         expected_bundle = extract_expected_bundle(target)
@@ -897,9 +1150,9 @@ def run_tier2_apps15_session(
             "uptime_ms": snap.get("uptime_ms"),
         })
         if idx in (5, 10, 15) or idx == len(apps):
-            _cap(f"01-apps15-{idx:02d}.png", target=target, status_doc=snap)
-        elif require_maps_384 and target == "bundle:com.apple.Maps":
-            _cap(f"01-apps15-{idx:02d}-maps.png", target=target, status_doc=snap)
+            _cap(f"01-apps15-{idx:02d}.png", target=target, status_doc=snap, clear_alert=(target == "bundle:com.apple.Maps"))
+        elif capture_maps_shots and target == "bundle:com.apple.Maps":
+            _cap(f"01-apps15-{idx:02d}-maps.png", target=target, status_doc=snap, clear_alert=True)
 
     # Pass 2: Round-trip foreground re-activation across heavy apps
     for idx, target in enumerate(revisit_apps, 1):
@@ -915,9 +1168,9 @@ def run_tier2_apps15_session(
             "cpu_thermal_lvl": snap.get("cpu_thermal_lvl"),
         })
         if idx in (1, len(revisit_apps)):
-            _cap(f"02-revisit-{idx:02d}.png", target=target, status_doc=snap)
-        elif require_maps_384 and target == "bundle:com.apple.Maps":
-            _cap(f"02-revisit-{idx:02d}-maps.png", target=target, status_doc=snap)
+            _cap(f"02-revisit-{idx:02d}.png", target=target, status_doc=snap, clear_alert=True)
+        elif capture_maps_shots and target == "bundle:com.apple.Maps":
+            _cap(f"02-revisit-{idx:02d}-maps.png", target=target, status_doc=snap, clear_alert=True)
 
     zctl_fn(host, "key", "home", timeout=15)
     if dwell_s > 0:
@@ -956,6 +1209,7 @@ def run_tier2_apps15_session(
         doctor_report=doctor_rep,
         min_apps=min(15, len(apps)),
         require_maps_384=require_maps_384,
+        require_maps_512=require_maps_512,
         strict_compositor_stall=strict_compositor_stall,
         gpu_window_slots=telemetry["gpu_window_slots"],
     )
@@ -964,6 +1218,7 @@ def run_tier2_apps15_session(
         "apps_launched": apps_launched,
         "revisit_results": revisit_results,
         "shots": shots,
+        "alert_dismissals": alert_dismissals,
         "foreground_bundle_guard": summarize_foreground_guard(shots),
         "health": health_text,
         "health_rc": health_rc,
@@ -975,6 +1230,7 @@ def run_tier2_apps15_session(
         "tier2_klog": klog_stats,
         "tier2_verdict": verdict,
         "require_maps_384": bool(require_maps_384),
+        "require_maps_512": bool(require_maps_512),
         "strict_compositor_stall": bool(strict_compositor_stall),
         "maps_window_status": verdict["maps_window_status"],
         "maps_live_diagnosis": verdict["maps_live_diagnosis"],
@@ -1013,6 +1269,12 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="DU-176 (v64) hard gate: require Maps GPU window slot 3 with >= 384 MiB (default: observe maps_window_status only)",
+    )
+    ap.add_argument(
+        "--require-maps-512",
+        action="store_true",
+        default=False,
+        help="DU-176 (v71) hard gate: require Maps GPU window slot 3 with >= 512 MiB and zero Maps Metal OOM / SIGABRT",
     )
     return ap
 
@@ -1053,6 +1315,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"DRY_RUN OK: phase74-tier2-apps15 (DU-176 zizhan_mem_tier=2 + 15 apps, dwell={args.dwell_s:.1f}s) "
             f"image={img.name} out={out_dir} require_maps_384={bool(args.require_maps_384)} "
+            f"require_maps_512={bool(args.require_maps_512)} "
             f"strict_compositor_stall={bool(args.strict_compositor_stall)}"
         )
         return 0
@@ -1063,6 +1326,7 @@ def main(argv: list[str] | None = None) -> int:
         "img": str(img),
         "out": str(out_dir),
         "require_maps_384": bool(args.require_maps_384),
+        "require_maps_512": bool(args.require_maps_512),
         "strict_compositor_stall": bool(args.strict_compositor_stall),
     }
     zctl_mod = _load_sibling_module("zctl.py")
@@ -1170,6 +1434,7 @@ def main(argv: list[str] | None = None) -> int:
             heavy_dwell_s=args.heavy_dwell_s,
             revisit_dwell_s=args.revisit_dwell_s,
             require_maps_384=args.require_maps_384,
+            require_maps_512=args.require_maps_512,
             strict_compositor_stall=args.strict_compositor_stall,
         )
         summary.update(session_rep)

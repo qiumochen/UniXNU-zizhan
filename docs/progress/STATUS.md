@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | Phase 102 日用基线 | `DEVICE_VERIFIED` | `OBS-15` 拿起防误旋与四向自愈、`OBS-16` 控制中心全模块、`OBS-14` B 站立体声、`OBS-17` 多应用不断流、`OBS-01` 外屏深睡、`Camera -> Photos` 全项签收。 |
 | Wi-Fi 与远程控制 | `DEVICE_VERIFIED` | 由 `unique-chip-id` 派生固定本地管理 MAC（`02:03:7f` 前缀），开机 250 ms 内亮标，支持 `zctl.py wait-boot` 与局域网远程重启。 |
-| 双启动与 M4 ESP | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `boot_b` 已落盘 8 核双启动菜单（默认进原厂 Android）；`UAT-10` `/data/hackios/esp.img` VFS 增量同步实机通过（`125/256` 块、`ab645028725b…`）；裸 UEFI `pinned-raw` 挂载待验。 |
+| 双启动与 M4 ESP | `DEVICE_VERIFIED` | `boot_b` 已落盘 8 核双启动菜单；`UAT-10` / `UAT-11` 实机通过（`5.82 MiB` 无内核 RAM 壳 `0.437 s` 挂载裸 UFS `pinned-raw` `esp.img` 进 8 核 `v71`，`0/13` 红线）。 |
 | GPU 与 `DU-176` | `DEVICE_VERIFIED`（驻留） | `v70` + `v103-64g` 10/10 门禁全绿（`0/12` 红线、BO 峰值 `998/1536 MiB`）；`LiveWindow`、`backboardd 640 MiB`（`594/607 MiB` 零拒）与 `Maps` `108.4 s` 零 `SIGABRT` 实机验真；中央瓦片待测 `512 MiB`。 |
 | 相机、相册与生态 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `OV13B10` 秒开已签收，三方应用装通 100 款、首屏渲染 90 款；`IMX766` SoftISP v3、`LC_RPATH` 注入、`kobi` 回退及相册编辑波次已主机验真。 |
 
@@ -26,9 +26,9 @@
 | 项目 | 状态 | 验收要点 | 下一步动作 |
 | --- | --- | --- | --- |
 | M0–M3 日用与双启动 | `DONE` | Phase 102 人工全项终验通过，`boot_b` 8 核双启动菜单落盘可用。 | 维持稳定回退链，按阶段推进 M4。 |
-| `UAT-15` / `UAT-19` / `UAT-23` | `DEVICE_VERIFIED`（底图待续） | `LiveWindow`（`TRUE_LIVE_DEMAND`）、`backboardd 640 MiB` 零拒、`Maps` `108.4 s` 零 `SIGABRT` 实机通过；`v71` `Maps 512 MiB` 已主机验真。 | 重插前口后实机启动 `v71` 验证瓦片底图出图。 |
-| `UAT-67` Carbon 门禁 #11 | `BLOCKED` | `v70` + `v103-64g` 三波次独立回归因前口 USB-C 触发 `NO_FASTBOOT` 零重试停机。 | 物理重插前口线缆并过冷却后继续三波次门禁。 |
-| `UAT-10` / `UAT-11` M4 ESP | `DEVICE_VERIFIED`（同步） | `/data/hackios/esp.img` VFS 增量同步实机通过；`pinned-raw`、无内核 RAM 壳与预演执行器已主机验真。 | 重插前口后用 `run-wave-m4-slice-rehearsal.py` 实测切槽。 |
+| `UAT-10` / `UAT-11` M4 ESP | `DEVICE_VERIFIED` | `pinned-raw` 单段连续 `esp.img`（`11fbb7e361a3…`）与 `5.82 MiB` 无内核 RAM 壳动态加载 8 核 `v71` 进桌面，`0/13` 红线、`0` 崩溃。 | 作为零重编壳体的高速切核基线保持就绪。 |
+| `UAT-15` / `UAT-19` / `UAT-23` | `DEVICE_VERIFIED`（底图待续） | `LiveWindow`（`TRUE_LIVE_DEMAND`）、`backboardd 640 MiB` 零拒、`Maps` `108.4 s` 零 `SIGABRT` 实机通过；`v71` `Maps 512 MiB` 已主机验真。 | 门禁 #11 后实机启动 `v71-tier2` 验证瓦片底图出图。 |
+| `UAT-67` Carbon 门禁 #11 | `IN_PROGRESS` | 前口 USB-C 重插复验已通过并清除遗留屏幕方向锁（`locked: 1 -> 0`），正在按 42m 冷静窗推进 `v71` + `v103-64g` 三波次独立回归。 | 完成三波次回归与 Carbon 逐帧 PNG 目视终审。 |
 | `UAT-26..59` 扩展静音波次 | `HOST_VERIFIED` | 相册编辑、控制中心 30 轮、音频/Safari、相机四向/录像、多任务/PiP/键盘/25 轮合盖、VPU/蓝牙/温控及批量侧载全套脚本过单测。 | 门禁 #11 后按序纳入静音实机波次核验。 |
 
 ## 明确停放与不做边界

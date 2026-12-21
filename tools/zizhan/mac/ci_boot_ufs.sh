@@ -39,7 +39,7 @@ python3 - "$SRC" "$A" "$OUT" "$BLK" "$PROF" "$KLOGARG" "$@" > "$OUT.log" 2>&1 <<
 import os, subprocess, sys
 from pathlib import Path
 sys.path.insert(0, str(Path("scripts").resolve()))
-from zizhan_boot_guards import validate_unattended_args
+from zizhan_boot_guards import resolve_max_unattended_autoreset, validate_unattended_args
 from zizhan_memory_profile import normalize_memory_profile
 
 src, art, out, blk, prof, klog = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
@@ -191,7 +191,7 @@ if not attended and os.environ.get("ZIZHAN_ATTENDED_PACKAGE") != "1":
     if xnu_uint_arg(args, "pong_autoreset", None) is None:
         set_kv(args, "pong_autoreset=300")
     try:
-        validate_unattended_args(args, attended=False)
+        validate_unattended_args(args, attended=False, max_autoreset=resolve_max_unattended_autoreset())
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 else:

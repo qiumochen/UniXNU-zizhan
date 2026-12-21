@@ -1973,7 +1973,9 @@ def _extract_gpu_window_slots(console_text: str) -> dict[str, Any]:
             ent["max_window_mib"] = win
             ent["slot"] = slot
     live_probe = _extract_live_window_probe(console_text)
-    maps_mib = (clients.get("Maps") or {}).get("max_window_mib")
+    maps_ent = clients.get("Maps") or {}
+    maps_mib = maps_ent.get("max_window_mib")
+    maps_slot = maps_ent.get("slot")
     if maps_mib is None:
         maps_status = "ABSENT"
     elif maps_mib >= 384:
@@ -1986,6 +1988,7 @@ def _extract_gpu_window_slots(console_text: str) -> dict[str, Any]:
         "clients": {k: clients[k] for k in _DU176_CLIENT_KEYS if k in clients},
         "maps_window_mib": maps_mib,
         "maps_status": maps_status,
+        "maps_512m_ok": bool(maps_mib is not None and maps_mib >= 512 and maps_slot == 3),
         "live_window_probe": live_probe,
     }
 

@@ -1513,6 +1513,19 @@ class KlogDoctorHostTests(unittest.TestCase):
         _, absent = self._doctor_json([])
         self.assertEqual(absent["gpu_window_slots"]["maps_status"], "ABSENT")
         self.assertIsNone(absent["gpu_window_slots"]["maps_window_mib"])
+        self.assertFalse(absent["gpu_window_slots"]["maps_512m_ok"])
+        # v71 512 MiB Maps slot 3 stays compatible with OK_384 and marks maps_512m_ok=True.
+        rc512, doc512 = self._doctor_json(
+            [
+                "PONG ADRENO: client Maps slot 3 window 512 MiB",
+                "PONG ADRENO: client Maps closed slot 3 peak 408 of 512 MiB",
+            ]
+        )
+        self.assertEqual(rc512, 0)
+        self.assertEqual(doc512["gpu_window_slots"]["maps_status"], "OK_384")
+        self.assertEqual(doc512["gpu_window_slots"]["maps_window_mib"], 512)
+        self.assertTrue(doc512["gpu_window_slots"]["maps_512m_ok"])
+        self.assertFalse(any("DU-176" in w for w in doc512["warnings"]))
 
 
     @staticmethod

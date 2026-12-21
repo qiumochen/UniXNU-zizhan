@@ -552,16 +552,17 @@ def run_m4_ios_verification(
     except Exception:
         pass
 
-    # 1) Lock screen capture
-    _cap("00-m4-lock.png")
-
-    # 2) Unlock & Home screen capture
-    zctl_fn(host, "open", "unlock", timeout=15)
+    # 1) Wake & Lock screen capture
+    zctl_fn(host, "open", "wake", timeout=15)
     if dwell_s > 0:
         sleep_fn(min(1.5, dwell_s))
-    zctl_fn(host, "swipe", "1080", "1850", "1080", "400", "--ms", "220", timeout=15)
+    _cap("00-m4-lock.png")
+
+    # 2) Unlock & Home screen capture (in wori=4 `open unlock` lands directly on Home;
+    #    avoid extra swipe which pulls Today View in raw 2160x1916 coordinates)
+    zctl_fn(host, "open", "unlock", timeout=15)
     if dwell_s > 0:
-        sleep_fn(min(2.0, dwell_s))
+        sleep_fn(min(2.5, dwell_s))
     _cap("01-m4-home.png")
 
     orient_lock_clear: dict[str, Any] | None = None
@@ -789,6 +790,7 @@ def run_rehearsal(
     reboot_after_sync: bool = True,
     allow_immediate_boot_after_sync: bool = False,
     clear_user_orient_lock: bool = False,
+    skip_post_reboot: bool = False,
     src: Path | None = None,
     env: dict[str, str] | None = None,
     run_cmd_fn: Callable[..., Any] = _default_run_cmd,
@@ -1074,6 +1076,20 @@ def run_rehearsal(
             except Exception as exc:
                 summary["return_android_ok"] = False
                 summary["return_error"] = repr(exc)
+            if summary.get("return_android_ok") is True and not skip_post_reboot:
+                try:
+                    rb = run_cmd_fn(
+                        [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"],
+                        env=eff_env,
+                        timeout=30,
+                    )
+                    summary["post_clean_reboot_rc"] = int(getattr(rb, "returncode", 1))
+                    summary["post_clean_reboot_out"] = (
+                        (getattr(rb, "stdout", "") or "") + "\n" + (getattr(rb, "stderr", "") or "")
+                    ).strip()[:240]
+                except Exception as exc:
+                    summary["post_clean_reboot_rc"] = 1
+                    summary["post_clean_reboot_error"] = repr(exc)
         summary["finished_at"] = now_cst()
         _write_json_atomic(out_dir / "summary.json", summary)
 
@@ -1123,6 +1139,11 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
             "dismiss CC, and wait 4.0s for cfprefsd persistence"
         ),
     )
+    ap.add_argument(
+        "--skip-post-reboot",
+        action="store_true",
+        help="Skip automatic 1x clean `lan-rescue.py reboot` after returning cleanly to Stock Android",
+    )
     return ap
 
 
@@ -1147,6 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
             reboot_after_sync=not args.no_reboot_after_sync,
             allow_immediate_boot_after_sync=args.allow_immediate_boot_after_sync,
             clear_user_orient_lock=args.clear_user_orient_lock,
+            skip_post_reboot=args.skip_post_reboot,
             src=src,
         )
         return rc

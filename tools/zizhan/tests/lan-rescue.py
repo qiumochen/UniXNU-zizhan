@@ -862,6 +862,188 @@ def main() -> None:
             assert cd_recovered["consecutive_no_fastboot_count"] == 0, cd_recovered
             assert cd_recovered["safe_for_fastboot_without_replug"] is True, cd_recovered
             assert cd_recovered["recommended_action"] == "ready", cd_recovered
+
+            # PR83 Regression Suite: 3 real-world assess_usb_cooldown() leak fixes (2026-12-21 08:15 CST incident)
+            p83_root = root / "pr83-usb-cooldown-leaks"
+            (p83_root / "logs").mkdir(parents=True, exist_ok=True)
+            (p83_root / "work").mkdir(parents=True, exist_ok=True)
+            t1 = 1800100000.0
+
+            def _make_dual_ioacc(c5: int, c6: int, active_ports: list[str]) -> dict:
+                return {
+                    "available": True,
+                    "front_usbc_connected": bool(active_ports),
+                    "front_usbc_active_ports": list(active_ports),
+                    "front_usbc_ports": [
+                        {
+                            "port": "Port-USB-C@5",
+                            "connection_active": "Port-USB-C@5" in active_ports,
+                            "connection_count": c5,
+                        },
+                        {
+                            "port": "Port-USB-C@6",
+                            "connection_active": "Port-USB-C@6" in active_ports,
+                            "connection_count": c6,
+                        },
+                    ],
+                }
+
+            # Regression 1 + 3: 5x NO_FASTBOOT -> 1x FAIL/NO_RECORDED_RECOVERY_PORT -> 1x NO_FASTBOOT (dual front ports)
+            # Port-USB-C@5=808 stays occupied by another device while phone on Port-USB-C@6 drops offline in ABL
+            # (post_front_usbc_connected=True, post_front_usbc_active_ports=["Port-USB-C@5"], @6=1224).
+            # After 15m ABL auto-return to Android, @6 soft-enumerates +2 (1224->1226) and re-enters cur_active.
+            for idx in range(5):
+                p_nf = p83_root / f"logs/usb-attach-0{idx + 1}-nf.json"
+                p_nf.write_text(
+                    json.dumps({"status": "FAIL", "reason": "NO_FASTBOOT", "entered": True}),
+                    encoding="utf-8",
+                )
+                ts_nf = t1 - (36000 - idx * 3600)
+                os.utime(p_nf, (ts_nf, ts_nf))
+
+            p_mid_fail = p83_root / "logs/usb-attach-06-norec.json"
+            p_mid_fail.write_text(
+                json.dumps({"status": "FAIL", "reason": "NO_RECORDED_RECOVERY_PORT", "entered": True}),
+                encoding="utf-8",
+            )
+            os.utime(p_mid_fail, (t1 - 14000, t1 - 14000))
+
+            p_9a5 = p83_root / "logs/usb-attach-07-9a5f985e.json"
+            doc_9a5 = {
+                "status": "FAIL",
+                "reason": "NO_FASTBOOT",
+                "entered": True,
+                "recovery_summary": {
+                    "kicks": 2,
+                    "seen_fastboot_objects": False,
+                    "needs_physical_replug": True,
+                    "recommended_cooldown_s": 1080,
+                },
+                "post_front_usbc_connected": True,
+                "post_front_usbc_active_ports": ["Port-USB-C@5"],
+                "post_front_usbc_connection_counts": {"Port-USB-C@5": 808, "Port-USB-C@6": 1224},
+                "cooldown_advisory": {
+                    "android_uptime_s": 4487.0,
+                    "front_usbc_connected": True,
+                    "front_usbc_active_ports": ["Port-USB-C@5", "Port-USB-C@6"],
+                    "front_usbc_connection_counts": {"Port-USB-C@5": 808, "Port-USB-C@6": 1224},
+                },
+            }
+            p_9a5.write_text(json.dumps(doc_9a5), encoding="utf-8")
+            os.utime(p_9a5, (t1 - 8000, t1 - 8000))
+
+            # 1a. Non-PASS NO_RECORDED_RECOVERY_PORT does NOT reset count (must be 6);
+            #     @6 1224->1226 (+2 ABL auto-return) MUST NOT trigger port_swap or clear replug gate.
+            cd_9a5_abl = lr_mod.assess_usb_cooldown(
+                p83_root,
+                now_ts=t1,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_9a5_abl["consecutive_no_fastboot_count"] == 6, cd_9a5_abl
+            assert cd_9a5_abl["physical_replug_required"] is True, cd_9a5_abl
+            assert cd_9a5_abl["physical_replug_evidenced"] is False, cd_9a5_abl
+            assert cd_9a5_abl["safe_for_fastboot_without_replug"] is False, cd_9a5_abl
+            assert cd_9a5_abl["recommended_action"] == "physical_replug_required", cd_9a5_abl
+            assert cd_9a5_abl["front_usbc_baseline_source"] == "post_run", cd_9a5_abl
+            assert cd_9a5_abl["front_usbc_connection_delta"] == 2, cd_9a5_abl
+            assert cd_9a5_abl["required_replug_delta"] == 4, cd_9a5_abl
+
+            # 1b. @6 +3 (1224->1227) still stays blocked (< +4)
+            cd_9a5_d3 = lr_mod.assess_usb_cooldown(
+                p83_root,
+                now_ts=t1,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1227, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_9a5_d3["safe_for_fastboot_without_replug"] is False, cd_9a5_d3
+            assert cd_9a5_d3["physical_replug_required"] is True, cd_9a5_d3
+
+            # 1c. Real physical replug on @6 (+4: 1224->1228) clears cleanly
+            cd_9a5_d4 = lr_mod.assess_usb_cooldown(
+                p83_root,
+                now_ts=t1,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1228, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_9a5_d4["safe_for_fastboot_without_replug"] is True, cd_9a5_d4
+            assert cd_9a5_d4["physical_replug_required"] is False, cd_9a5_d4
+            assert cd_9a5_d4["physical_replug_evidenced"] is True, cd_9a5_d4
+            assert "+4>=+4" in cd_9a5_d4["physical_replug_evidence_source"], cd_9a5_d4
+
+            # Regression 2a: Single high-uptime NO_FASTBOOT (uptime_s=4487 >= 2400 & needs_physical_replug=True)
+            # even with consecutive_no_fastboot_count == 1 MUST enforce physical replug verification!
+            p83_single = root / "pr83-single-high-uptime"
+            (p83_single / "logs").mkdir(parents=True, exist_ok=True)
+            (p83_single / "work").mkdir(parents=True, exist_ok=True)
+            p_old_pass = p83_single / "logs/usb-attach-01-pass.json"
+            p_old_pass.write_text(json.dumps({"status": "PASS", "reason": "READY", "entered": True}), encoding="utf-8")
+            os.utime(p_old_pass, (t1 - 20000, t1 - 20000))
+            p_s9a5 = p83_single / "logs/usb-attach-02-9a5f985e.json"
+            p_s9a5.write_text(json.dumps(doc_9a5), encoding="utf-8")
+            os.utime(p_s9a5, (t1 - 8000, t1 - 8000))
+
+            cd_s_blocked = lr_mod.assess_usb_cooldown(
+                p83_single,
+                now_ts=t1,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_s_blocked["consecutive_no_fastboot_count"] == 1, cd_s_blocked
+            assert cd_s_blocked["physical_replug_trigger"] == "high_uptime_no_fastboot", cd_s_blocked
+            assert cd_s_blocked["physical_replug_required"] is True, cd_s_blocked
+            assert cd_s_blocked["safe_for_fastboot_without_replug"] is False, cd_s_blocked
+            assert cd_s_blocked["recommended_action"] == "physical_replug_required", cd_s_blocked
+
+            cd_s_replugged = lr_mod.assess_usb_cooldown(
+                p83_single,
+                now_ts=t1,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1228, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_s_replugged["safe_for_fastboot_without_replug"] is True, cd_s_replugged
+            assert cd_s_replugged["physical_replug_evidenced"] is True, cd_s_replugged
+
+            # Regression 2b: .device-wave.lock marked NEEDS_PHYSICAL_REPLUG forces replug check even without streak
+            p83_lock = root / "pr83-device-wave-lock"
+            (p83_lock / "logs").mkdir(parents=True, exist_ok=True)
+            (p83_lock / "work").mkdir(parents=True, exist_ok=True)
+            lock_f = p83_lock / "work/.device-wave.lock"
+            lock_f.write_text(
+                "status=PARKED_STOCK_ANDROID_NEEDS_PHYSICAL_REPLUG_FOR_ABL note=parked\n",
+                encoding="utf-8",
+            )
+            os.utime(lock_f, (t1 - 7000, t1 - 7000))
+            cd_lock_blocked = lr_mod.assess_usb_cooldown(
+                p83_lock,
+                now_ts=t1,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_lock_blocked["physical_replug_trigger"] == "device_wave_lock", cd_lock_blocked
+            assert cd_lock_blocked["physical_replug_required"] is True, cd_lock_blocked
+            assert cd_lock_blocked["safe_for_fastboot_without_replug"] is False, cd_lock_blocked
+            assert cd_lock_blocked["recommended_action"] == "physical_replug_required", cd_lock_blocked
+
+            # Explicit replug marker newer than lock clears it cleanly
+            mk_lock = p83_lock / "work/.zizhan-physical-replug"
+            mk_lock.write_text(json.dumps({"replugged_at_epoch": t1 - 2000}), encoding="utf-8")
+            os.utime(mk_lock, (t1 - 2000, t1 - 2000))
+            cd_lock_cleared = lr_mod.assess_usb_cooldown(
+                p83_lock,
+                now_ts=t1,
+                android_uptime_s=6200.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_lock_cleared["safe_for_fastboot_without_replug"] is True, cd_lock_cleared
+            assert cd_lock_cleared["physical_replug_evidence_source"] == "explicit_replug_marker", cd_lock_cleared
     finally:
         srv.shutdown()
         srv.server_close()

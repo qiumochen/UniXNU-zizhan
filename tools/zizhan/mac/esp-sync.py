@@ -31,6 +31,8 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -43,11 +45,18 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import zizhan_boot_guards as guards  # noqa: E402
 
 MIB = 1 << 20  # 1 MiB (1048576 bytes)
+GIB = 1 << 30  # 1 GiB (1073741824 bytes)
 DEFAULT_REMOTE_ESP_PATH = "/data/hackios/esp.img"
+DEFAULT_ESP_SPACER_PATH = "/data/hackios/.esp-spacer.tmp"
 DEFAULT_REMOTE_STAGE_PATH = "/data/local/tmp/zizhan-esp-chunk.bin"
 DEFAULT_PINALLOC_BIN = "/data/local/tmp/pinalloc"
+DEFAULT_PINALLOC_STAGE_PATH = "/data/local/tmp/zizhan-pinalloc.stage"
 DEFAULT_USERDATA_DEV = "/dev/block/by-name/userdata"
 DEFAULT_CHUNK_BYTES = MIB  # 1 MiB
+DEFAULT_SPACER_LADDER_GIB: tuple[int, ...] = (1, 4, 16)
+DEFAULT_SPACER_MIN_HEADROOM_BYTES = 4 * GIB
+PINALLOC_REQUIRED_CAPS: tuple[str, ...] = ("f2fs-nocow-pin", "allow-fragmented")
+PINALLOC_SOURCE_PATH = ROOT / "tools/zizhan/phone/pinalloc.c"
 ALIGNMENT_BYTES = 4096
 DEFAULT_LAN_RESCUE_PORT = 8090
 DEFAULT_IPADOS_DEBUG_PORT = 8089
@@ -164,6 +173,183 @@ def validate_pinned_raw_target(remote_path: str, *, allow_non_hackios_dir: bool 
             f"PINNED_RAW_FORBIDDEN_TARGET: pinned-raw requires {DEFAULT_REMOTE_ESP_PATH}, got {remote_path!r}"
         )
     return remote_path
+
+
+def validate_esp_spacer_path(spacer_path: str, *, allow_non_hackios_dir: bool = False) -> str:
+    """Hard-lock temporary F2FS spacer path strictly to /data/hackios/.esp-spacer.tmp."""
+    _validate_safe_android_path(spacer_path, "spacer_path")
+    for pref in FORBIDDEN_REMOTE_PREFIXES:
+        if spacer_path.startswith(pref):
+            raise ValueError(f"PINNED_RAW_FORBIDDEN_SPACER: refusing system/block path {spacer_path!r}")
+    base = Path(spacer_path).name
+    if base.lower() in FORBIDDEN_REMOTE_BASENAMES or base != ".esp-spacer.tmp":
+        raise ValueError(
+            f"PINNED_RAW_FORBIDDEN_SPACER: temporary spacer must be named '.esp-spacer.tmp', refusing {spacer_path!r}"
+        )
+    if not allow_non_hackios_dir and spacer_path != DEFAULT_ESP_SPACER_PATH:
+        raise ValueError(
+            f"PINNED_RAW_FORBIDDEN_SPACER: temporary spacer must be {DEFAULT_ESP_SPACER_PATH}, got {spacer_path!r}"
+        )
+    return spacer_path
+
+
+def validate_pinalloc_binary_path(pinalloc_bin: str) -> str:
+    """Validate remote pinalloc executable path and block system/partition/image targets."""
+    _validate_safe_android_path(pinalloc_bin, "pinalloc_bin")
+    for pref in FORBIDDEN_REMOTE_PREFIXES:
+        if pinalloc_bin.startswith(pref):
+            raise ValueError(f"refusing forbidden pinalloc binary path {pinalloc_bin!r}")
+    base = Path(pinalloc_bin).name.lower()
+    if base in FORBIDDEN_REMOTE_BASENAMES or base == "esp.img":
+        raise ValueError(f"refusing protected image/partition path as pinalloc_bin: {pinalloc_bin!r}")
+    return pinalloc_bin
+
+
+def validate_local_pinalloc_elf(path: Path) -> str:
+    """Verify a local pinalloc binary is an ELF64 little-endian AArch64 executable and return SHA-256."""
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"local pinalloc binary not found or symlink: {path}")
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise ValueError(f"local pinalloc binary is not a valid 64-bit little-endian ELF: {path}")
+    e_machine = struct.unpack_from("<H", data, 18)[0]
+    if e_machine != 183:  # EM_AARCH64
+        raise ValueError(f"local pinalloc binary is not AArch64 ELF (e_machine={e_machine}): {path}")
+    return hashlib.sha256(data).hexdigest()
+
+
+def find_aarch64_clang(explicit_clang: str | None = None, *, env: dict[str, str] | None = None) -> str | None:
+    """Locate a clang binary with lld available for freestanding aarch64-linux-gnu compilation."""
+    environ = env if env is not None else os.environ
+    candidates: list[str] = []
+    if explicit_clang:
+        candidates.append(explicit_clang)
+    env_cc = environ.get("ZIZHAN_PINALLOC_CLANG")
+    if env_cc:
+        candidates.append(env_cc)
+    candidates.extend([
+        "/opt/homebrew/opt/llvm/bin/clang",
+        "/usr/local/opt/llvm/bin/clang",
+    ])
+    which_cc = shutil.which("clang")
+    if which_cc:
+        candidates.append(which_cc)
+    if Path("/usr/bin/clang").is_file():
+        candidates.append("/usr/bin/clang")
+
+    seen: set[str] = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        cc_path = Path(cand)
+        if not cc_path.is_file():
+            continue
+        has_lld = (
+            (cc_path.parent / "ld.lld").is_file()
+            or (cc_path.parent / "lld").is_file()
+            or shutil.which("ld.lld") is not None
+            or shutil.which("lld") is not None
+        )
+        if has_lld:
+            return str(cc_path)
+    return None
+
+
+def build_local_pinalloc(
+    out_path: Path,
+    *,
+    pinalloc_src: Path = PINALLOC_SOURCE_PATH,
+    clang_bin: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[Path, str] | None:
+    """Cross-compile freestanding aarch64-linux-gnu static pinalloc from source when clang+lld exist."""
+    if not pinalloc_src.is_file():
+        return None
+    cc = find_aarch64_clang(clang_bin, env=env)
+    if cc is None:
+        if clang_bin:
+            raise RuntimeError(f"requested clang {clang_bin!r} lacks lld for aarch64-linux-gnu build")
+        return None
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        cc,
+        "--target=aarch64-linux-gnu",
+        "-static",
+        "-nostdlib",
+        "-ffreestanding",
+        "-fno-stack-protector",
+        "-O2",
+        "-fuse-ld=lld",
+        "-o",
+        str(out_path),
+        str(pinalloc_src),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+    if res.returncode != 0:
+        if clang_bin:
+            detail = (res.stderr or res.stdout or "").strip()
+            raise RuntimeError(f"failed to compile pinalloc with {cc}: {detail}")
+        return None
+    sha256 = validate_local_pinalloc_elf(out_path)
+    return out_path, sha256
+
+
+def resolve_or_build_local_pinalloc(
+    tmp_dir: Path,
+    *,
+    local_pinalloc_bin: Path | None = None,
+    pinalloc_src: Path = PINALLOC_SOURCE_PATH,
+    clang_bin: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[Path, str, str] | None:
+    """Resolve an explicit/prebuilt pinalloc binary or compile the latest one from pinalloc.c."""
+    environ = env if env is not None else os.environ
+    explicit = local_pinalloc_bin
+    if explicit is None:
+        env_bin = environ.get("ZIZHAN_PINALLOC_BIN", "").strip()
+        if env_bin:
+            explicit = Path(env_bin)
+    if explicit is not None:
+        sha256 = validate_local_pinalloc_elf(explicit)
+        return explicit, sha256, "explicit"
+
+    built = build_local_pinalloc(
+        tmp_dir / "pinalloc",
+        pinalloc_src=pinalloc_src,
+        clang_bin=clang_bin,
+        env=environ,
+    )
+    if built is not None:
+        return built[0], built[1], "compiled"
+
+    zizhan_src = environ.get("ZIZHAN_SRC", "").strip()
+    if zizhan_src:
+        fallback = Path(zizhan_src) / "work" / "uat11-m4-slice-rehearsal" / "pinalloc"
+        if fallback.is_file() and not fallback.is_symlink():
+            try:
+                sha256 = validate_local_pinalloc_elf(fallback)
+                return fallback, sha256, "prebuilt-work"
+            except ValueError:
+                pass
+    return None
+
+
+def parse_df_pk_available_bytes(raw: str) -> int:
+    """Parse `df -Pk /data` output and return Available space in bytes."""
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("Filesystem"):
+            continue
+        parts = s.split()
+        if len(parts) >= 6 and parts[1].isdigit() and parts[2].isdigit() and parts[3].isdigit():
+            return int(parts[3]) * 1024
+    raise RuntimeError(f"failed to parse df -Pk output: {raw!r}")
+
+
+def _is_fragmented_alloc_error(exc: BaseException) -> bool:
+    msg = str(exc)
+    return "ERR fragmented" in msg or "PINNED_RAW_FRAGMENTED" in msg
 
 
 def parse_pinalloc_output(raw: str) -> dict[str, Any]:
@@ -454,7 +640,8 @@ class AdbTransport:
             check=False,
         )
         if check and res.returncode != 0:
-            detail = (res.stderr or res.stdout or "").strip()
+            err_parts = [p for p in ((res.stderr or "").strip(), (res.stdout or "").strip()) if p]
+            detail = " | ".join(err_parts)
             raise RuntimeError(f"adb command failed (rc={res.returncode}): {detail}")
         return res
 
@@ -635,6 +822,168 @@ class AdbTransport:
     def cleanup_stage_file(self) -> None:
         q_stage = shlex.quote(self.remote_stage_path)
         self._shell(f"rm -f {q_stage}", privileged=True, check=False)
+
+    def query_data_free_bytes(self, df_path: str = "/data") -> int:
+        _validate_safe_android_path(df_path, "df_path")
+        q_df = shlex.quote(df_path)
+        res = self._shell(f"df -Pk {q_df}", privileged=True, check=True)
+        return parse_df_pk_available_bytes(res.stdout)
+
+    def probe_remote_pinalloc(
+        self,
+        pinalloc_bin: str = DEFAULT_PINALLOC_BIN,
+    ) -> dict[str, Any]:
+        validate_pinalloc_binary_path(pinalloc_bin)
+        q_pin = shlex.quote(pinalloc_bin)
+        script = (
+            f"if [ -x {q_pin} ]; then "
+            f"h=$(sha256sum {q_pin} 2>/dev/null | cut -d' ' -f1); "
+            f"v=$({q_pin} --version 2>&1 || true); "
+            f"printf 'EXISTS %s %s\\n' \"$h\" \"$v\"; "
+            f"else echo MISSING; fi"
+        )
+        res = self._shell(script, privileged=True, check=True)
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        line = lines[-1] if lines else ""
+        if line == "MISSING" or not line:
+            return {
+                "exists": False,
+                "sha256": None,
+                "version_output": "",
+                "up_to_date_caps": False,
+            }
+        if not line.startswith("EXISTS "):
+            raise RuntimeError(f"unexpected pinalloc probe output for {pinalloc_bin}: {res.stdout!r}")
+        rest = line[len("EXISTS "):].strip()
+        parts = rest.split(None, 1)
+        sha = parts[0].lower() if parts and SHA256_HEX_RE.fullmatch(parts[0].lower()) else None
+        ver_out = parts[1].strip() if len(parts) > 1 else ("" if sha else rest)
+        up_to_date_caps = all(cap in ver_out for cap in PINALLOC_REQUIRED_CAPS)
+        return {
+            "exists": True,
+            "sha256": sha,
+            "version_output": ver_out,
+            "up_to_date_caps": up_to_date_caps,
+        }
+
+    def ensure_remote_pinalloc(
+        self,
+        pinalloc_bin: str = DEFAULT_PINALLOC_BIN,
+        *,
+        local_bin: Path | None = None,
+        local_sha256: str | None = None,
+        local_source: str | None = None,
+    ) -> dict[str, Any]:
+        validate_pinalloc_binary_path(pinalloc_bin)
+        before = self.probe_remote_pinalloc(pinalloc_bin)
+        need_deploy = False
+        reason = "already_current"
+        if not before["exists"]:
+            need_deploy = True
+            reason = "missing"
+        elif not before["up_to_date_caps"]:
+            need_deploy = True
+            reason = "outdated_caps"
+        elif local_sha256 and before["sha256"] != local_sha256:
+            need_deploy = True
+            reason = "sha256_mismatch"
+
+        if not need_deploy:
+            return {
+                "upgraded": False,
+                "reason": reason,
+                "source": local_source,
+                "sha256": before["sha256"],
+                "version_output": before["version_output"],
+            }
+
+        if local_bin is None:
+            if not before["exists"]:
+                raise RuntimeError(
+                    f"PINALLOC_MISSING: {pinalloc_bin} missing on device and no local pinalloc binary available"
+                )
+            if not before["up_to_date_caps"]:
+                raise RuntimeError(
+                    f"PINALLOC_OUTDATED: {pinalloc_bin} lacks {'/'.join(PINALLOC_REQUIRED_CAPS)} "
+                    f"(got {before['version_output']!r}); pass --local-pinalloc or install clang+lld"
+                )
+            return {
+                "upgraded": False,
+                "reason": "kept_remote_capable",
+                "source": None,
+                "sha256": before["sha256"],
+                "version_output": before["version_output"],
+            }
+
+        want_sha = local_sha256 or validate_local_pinalloc_elf(local_bin)
+        stage_path = DEFAULT_PINALLOC_STAGE_PATH
+        tmp_install = f"{pinalloc_bin}.tmp"
+        q_stage = shlex.quote(stage_path)
+        q_tmp = shlex.quote(tmp_install)
+        q_pin = shlex.quote(pinalloc_bin)
+        q_parent = shlex.quote(str(Path(pinalloc_bin).parent))
+        self._shell(f"rm -f {q_stage}", privileged=True, check=False)
+        self._run(["push", str(local_bin), stage_path], check=True)
+        install_script = (
+            f"mkdir -p {q_parent} && "
+            f"cp {q_stage} {q_tmp} && "
+            f"chmod 755 {q_tmp} && "
+            f"mv -f {q_tmp} {q_pin} && "
+            f"rm -f {q_stage}"
+        )
+        try:
+            self._shell(install_script, privileged=True, check=True)
+        finally:
+            self._shell(f"rm -f {q_stage} {q_tmp}", privileged=True, check=False)
+
+        after = self.probe_remote_pinalloc(pinalloc_bin)
+        if not after["exists"] or after["sha256"] != want_sha or not after["up_to_date_caps"]:
+            raise RuntimeError(
+                f"PINALLOC_DEPLOY_VERIFY_FAILED: after pushing {local_bin} to {pinalloc_bin}, "
+                f"got sha={after['sha256']!r} (want {want_sha!r}) ver={after['version_output']!r}"
+            )
+        return {
+            "upgraded": True,
+            "reason": reason,
+            "source": local_source,
+            "sha256_before": before["sha256"],
+            "sha256": after["sha256"],
+            "version_output": after["version_output"],
+        }
+
+    def pinalloc_create_spacer(
+        self,
+        spacer_path: str,
+        spacer_bytes: int,
+        *,
+        pinalloc_bin: str = DEFAULT_PINALLOC_BIN,
+        allow_non_hackios_dir: bool = False,
+    ) -> dict[str, Any]:
+        validate_esp_spacer_path(spacer_path, allow_non_hackios_dir=allow_non_hackios_dir)
+        validate_pinalloc_binary_path(pinalloc_bin)
+        if isinstance(spacer_bytes, bool) or not isinstance(spacer_bytes, int) or spacer_bytes <= 0 or (spacer_bytes % MIB) != 0:
+            raise ValueError(f"spacer size {spacer_bytes} must be positive and 1 MiB aligned")
+        parent = str(Path(spacer_path).parent)
+        q_parent = shlex.quote(parent)
+        q_spacer = shlex.quote(spacer_path)
+        q_pin = shlex.quote(pinalloc_bin)
+        script = (
+            f"mkdir -p {q_parent} && chmod 700 {q_parent} && "
+            f"rm -f {q_spacer} && {q_pin} create --allow-fragmented {q_spacer} {spacer_bytes}"
+        )
+        res = self._shell(script, privileged=True, check=True)
+        parsed = parse_pinalloc_output(res.stdout)
+        return {"exists": True, **parsed}
+
+    def remove_esp_spacer(
+        self,
+        spacer_path: str,
+        *,
+        allow_non_hackios_dir: bool = False,
+    ) -> None:
+        validate_esp_spacer_path(spacer_path, allow_non_hackios_dir=allow_non_hackios_dir)
+        q_spacer = shlex.quote(spacer_path)
+        self._shell(f"rm -f {q_spacer} && sync", privileged=True, check=False)
 
     def pinalloc_map(
         self,
@@ -835,6 +1184,97 @@ def _read_chunk_bytes(img_path: Path, offset: int, length: int) -> bytes:
         return data
 
 
+def _allocate_contiguous_esp_with_spacer(
+    *,
+    transport: AdbTransport,
+    remote_path: str,
+    total_size: int,
+    recreate_existing: bool,
+    allow_spacer_retry: bool,
+    pinalloc_bin: str,
+    allow_non_hackios_dir: bool,
+    spacer_ladder_gib: Sequence[int] = DEFAULT_SPACER_LADDER_GIB,
+    spacer_min_headroom_bytes: int = DEFAULT_SPACER_MIN_HEADROOM_BYTES,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Allocate a contiguous pinned esp.img, escalating through temporary .esp-spacer.tmp on fragmentation."""
+    validate_pinned_raw_target(remote_path, allow_non_hackios_dir=allow_non_hackios_dir)
+    spacer_attempts: list[dict[str, Any]] = []
+    try:
+        cand = transport.pinalloc_create(
+            remote_path,
+            total_size,
+            recreate_unpinned=recreate_existing,
+            pinalloc_bin=pinalloc_bin,
+            allow_non_hackios_dir=allow_non_hackios_dir,
+        )
+        validate_pinned_contiguous_extents(cand, total_size)
+        return cand, spacer_attempts
+    except (RuntimeError, ValueError) as exc:
+        if not (allow_spacer_retry and _is_fragmented_alloc_error(exc) and Path(remote_path).name == "esp.img"):
+            raise
+
+    ladder = [int(g) for g in spacer_ladder_gib]
+    if not ladder or any(g <= 0 for g in ladder):
+        raise ValueError(f"invalid spacer_ladder_gib: {spacer_ladder_gib!r}")
+    spacer_path = (
+        DEFAULT_ESP_SPACER_PATH
+        if not allow_non_hackios_dir
+        else str(Path(remote_path).parent / ".esp-spacer.tmp")
+    )
+    validate_esp_spacer_path(spacer_path, allow_non_hackios_dir=allow_non_hackios_dir)
+
+    try:
+        for spacer_gib in ladder:
+            spacer_bytes = spacer_gib * GIB
+            # Reclaim any spacer from an earlier rung before measuring /data free headroom.
+            transport.remove_esp_spacer(spacer_path, allow_non_hackios_dir=allow_non_hackios_dir)
+            avail_bytes = transport.query_data_free_bytes("/data")
+            required_free = spacer_bytes + spacer_min_headroom_bytes
+            if avail_bytes < required_free:
+                raise ValueError(
+                    f"PINNED_RAW_SPACER_INSUFFICIENT_SPACE: /data free {avail_bytes} bytes "
+                    f"< required {required_free} bytes (spacer={spacer_gib} GiB + "
+                    f"{spacer_min_headroom_bytes // GIB} GiB headroom)"
+                )
+            sp_info = transport.pinalloc_create_spacer(
+                spacer_path,
+                spacer_bytes,
+                pinalloc_bin=pinalloc_bin,
+                allow_non_hackios_dir=allow_non_hackios_dir,
+            )
+            attempt: dict[str, Any] = {
+                "spacer_path": spacer_path,
+                "spacer_gib": spacer_gib,
+                "spacer_bytes": spacer_bytes,
+                "data_free_bytes_before": avail_bytes,
+                "spacer_extents": len(sp_info.get("extents") or []),
+                "succeeded": False,
+            }
+            spacer_attempts.append(attempt)
+            try:
+                cand = transport.pinalloc_create(
+                    remote_path,
+                    total_size,
+                    recreate_unpinned=True,
+                    pinalloc_bin=pinalloc_bin,
+                    allow_non_hackios_dir=allow_non_hackios_dir,
+                )
+                validate_pinned_contiguous_extents(cand, total_size)
+            except (RuntimeError, ValueError) as exc:
+                if _is_fragmented_alloc_error(exc):
+                    attempt["error"] = str(exc)
+                    continue
+                raise
+            attempt["succeeded"] = True
+            return cand, spacer_attempts
+        raise ValueError(
+            f"PINNED_RAW_FRAGMENTED_AFTER_SPACER: could not allocate contiguous {remote_path} "
+            f"after spacer ladder {ladder} GiB"
+        )
+    finally:
+        transport.remove_esp_spacer(spacer_path, allow_non_hackios_dir=allow_non_hackios_dir)
+
+
 def _sync_esp_pinned_raw(
     *,
     effective_img: Path,
@@ -856,12 +1296,18 @@ def _sync_esp_pinned_raw(
     snapshot_changed_chunks: bool,
     pinalloc_bin: str,
     userdata_dev: str,
+    local_pinalloc_bin: Path | None = None,
+    auto_deploy_pinalloc: bool = True,
+    pinalloc_clang: str | None = None,
+    spacer_ladder_gib: Sequence[int] = DEFAULT_SPACER_LADDER_GIB,
+    spacer_min_headroom_bytes: int = DEFAULT_SPACER_MIN_HEADROOM_BYTES,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Raw userdata backend bypassing Android dm-default-key using F2FS pinned contiguous extents."""
     global BOUNDS
     validate_pinned_raw_target(remote_path, allow_non_hackios_dir=allow_non_hackios_dir)
     validate_userdata_block_device(userdata_dev)
-    _validate_safe_android_path(pinalloc_bin, "pinalloc_bin")
+    validate_pinalloc_binary_path(pinalloc_bin)
     if total_size <= 0 or (total_size % MIB) != 0:
         raise ValueError(f"PINNED_RAW_ALIGNMENT: total_size {total_size} must be positive and 1 MiB aligned")
     if chunk_size < MIB or (chunk_size % MIB) != 0 or (total_size % chunk_size) != 0:
@@ -933,19 +1379,43 @@ def _sync_esp_pinned_raw(
                 f"backup image size {backup_img.stat().st_size} != local image size {total_size}"
             )
 
+    pinalloc_deploy: dict[str, Any] | None = None
+    if auto_deploy_pinalloc:
+        local_resolved = resolve_or_build_local_pinalloc(
+            tmp_dir,
+            local_pinalloc_bin=local_pinalloc_bin,
+            clang_bin=pinalloc_clang,
+            env=env,
+        )
+        if local_resolved is not None:
+            loc_path, loc_sha, loc_src = local_resolved
+            pinalloc_deploy = transport.ensure_remote_pinalloc(
+                pinalloc_bin,
+                local_bin=loc_path,
+                local_sha256=loc_sha,
+                local_source=loc_src,
+            )
+        else:
+            pinalloc_deploy = transport.ensure_remote_pinalloc(pinalloc_bin)
+
     pin_before = transport.pinalloc_map(remote_path, pinalloc_bin=pinalloc_bin)
     created = False
+    spacer_attempts: list[dict[str, Any]] = []
     if not pin_before["exists"]:
         if not init_if_missing:
             raise ValueError(
                 f"remote {remote_path} does not exist and --no-init-if-missing was specified"
             )
-        pin_before = transport.pinalloc_create(
-            remote_path,
-            total_size,
-            recreate_unpinned=False,
+        pin_before, spacer_attempts = _allocate_contiguous_esp_with_spacer(
+            transport=transport,
+            remote_path=remote_path,
+            total_size=total_size,
+            recreate_existing=False,
+            allow_spacer_retry=recreate_unpinned,
             pinalloc_bin=pinalloc_bin,
             allow_non_hackios_dir=allow_non_hackios_dir,
+            spacer_ladder_gib=spacer_ladder_gib,
+            spacer_min_headroom_bytes=spacer_min_headroom_bytes,
         )
         created = True
     else:
@@ -954,12 +1424,16 @@ def _sync_esp_pinned_raw(
         except ValueError:
             if not recreate_unpinned:
                 raise
-            pin_before = transport.pinalloc_create(
-                remote_path,
-                total_size,
-                recreate_unpinned=True,
+            pin_before, spacer_attempts = _allocate_contiguous_esp_with_spacer(
+                transport=transport,
+                remote_path=remote_path,
+                total_size=total_size,
+                recreate_existing=True,
+                allow_spacer_retry=True,
                 pinalloc_bin=pinalloc_bin,
                 allow_non_hackios_dir=allow_non_hackios_dir,
+                spacer_ladder_gib=spacer_ladder_gib,
+                spacer_min_headroom_bytes=spacer_min_headroom_bytes,
             )
             created = True
 
@@ -1076,6 +1550,9 @@ def _sync_esp_pinned_raw(
         "transferred_bytes": transferred_bytes,
         "pinalloc_before": pin_before,
         "pinalloc_after": pin_after,
+        "pinalloc_deploy": pinalloc_deploy,
+        "spacer_used": bool(spacer_attempts),
+        "spacer_attempts": spacer_attempts,
         "preflight": preflight,
     }
     if lan_status is not None:
@@ -1099,6 +1576,11 @@ def sync_esp_image(
     init_if_missing: bool = True,
     recreate_unpinned: bool = False,
     pinalloc_bin: str = DEFAULT_PINALLOC_BIN,
+    local_pinalloc_bin: Path | None = None,
+    auto_deploy_pinalloc: bool = True,
+    pinalloc_clang: str | None = None,
+    spacer_ladder_gib: Sequence[int] = DEFAULT_SPACER_LADDER_GIB,
+    spacer_min_headroom_bytes: int = DEFAULT_SPACER_MIN_HEADROOM_BYTES,
     userdata_dev: str = DEFAULT_USERDATA_DEV,
     probe_remote_in_dry_run: bool = False,
     probe_host: str | None = None,
@@ -1177,6 +1659,12 @@ def sync_esp_image(
                 snapshot_changed_chunks=snapshot_changed_chunks,
                 pinalloc_bin=pinalloc_bin,
                 userdata_dev=userdata_dev,
+                local_pinalloc_bin=local_pinalloc_bin,
+                auto_deploy_pinalloc=auto_deploy_pinalloc,
+                pinalloc_clang=pinalloc_clang,
+                spacer_ladder_gib=spacer_ladder_gib,
+                spacer_min_headroom_bytes=spacer_min_headroom_bytes,
+                env=env,
             )
 
         if mode == "dry-run":
@@ -1349,6 +1837,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--recreate-unpinned", action="store_true",
                     help="Under pinned-raw, recreate /data/hackios/esp.img if existing file is unpinned or fragmented")
     ap.add_argument("--pinalloc-bin", default=DEFAULT_PINALLOC_BIN)
+    ap.add_argument("--local-pinalloc", type=Path, default=None,
+                    help="Optional local prebuilt aarch64 pinalloc binary to push to --pinalloc-bin")
+    ap.add_argument("--no-auto-deploy-pinalloc", action="store_true",
+                    help="Do not auto-build/push updated pinalloc binary before pinned-raw sync")
+    ap.add_argument("--pinalloc-clang", default=None,
+                    help="Optional clang path for auto-building freestanding aarch64 pinalloc")
+    ap.add_argument("--spacer-ladder-gib", default="1,4,16",
+                    help="Comma-separated temporary spacer ladder in GiB (default: 1,4,16)")
     ap.add_argument("--userdata-dev", default=DEFAULT_USERDATA_DEV)
     ap.add_argument("--transport", choices=("adb",), default="adb")
     ap.add_argument("-s", "--serial", default=None, help="ADB device serial or wireless host:5555")
@@ -1369,6 +1865,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     try:
+        ladder_gib = tuple(int(x.strip()) for x in str(args.spacer_ladder_gib).split(",") if x.strip())
         transport = AdbTransport(
             adb_bin=args.adb_bin,
             serial=args.serial,
@@ -1388,6 +1885,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             init_if_missing=not args.no_init_if_missing,
             recreate_unpinned=args.recreate_unpinned,
             pinalloc_bin=args.pinalloc_bin,
+            local_pinalloc_bin=args.local_pinalloc,
+            auto_deploy_pinalloc=not args.no_auto_deploy_pinalloc,
+            pinalloc_clang=args.pinalloc_clang,
+            spacer_ladder_gib=ladder_gib,
             userdata_dev=args.userdata_dev,
             probe_remote_in_dry_run=args.probe_remote,
             probe_host=args.probe_host,

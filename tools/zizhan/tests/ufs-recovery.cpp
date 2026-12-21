@@ -121,6 +121,24 @@ void testPinallocValidation() {
   fiemap_extent enc = {0UL, 0x12000000UL, 0x400000UL, 0UL, 0UL, FIEMAP_EXTENT_ENCODED | 1u, 0u, 0u, 0u};
   assert(pinalloc_scan_extent(&bad, &enc) != 0);
   assert(pinalloc_finish_scan(&sc, 0u, 0x400000UL, 0x400000UL, 1) != 0);
+
+  // Linux F2FS pin state detection (F2FS_IOC_GET_PIN_FILE + FS_IOC_GETFLAGS FS_NOCOW_FL)
+  assert(FS_IOC_GETFLAGS == 0x80086601UL);
+  assert(FS_NOCOW_FL == 0x00800000UL);
+  // Healthy pinned F2FS file: F2FS_IOC_GET_PIN_FILE returns 0 with gc_failures==0, FS_NOCOW_FL set -> pin=1
+  assert(pinalloc_resolve_pin_state(0, 0u, 0, FS_NOCOW_FL) == 1u);
+  assert(pinalloc_resolve_pin_state(0, 0u, 0, FS_NOCOW_FL | 0x800UL) == 1u);
+  // Pinned F2FS file with GC failure count > 0 -> pin=1
+  assert(pinalloc_resolve_pin_state(0, 3u, 0, FS_NOCOW_FL) == 1u);
+  assert(pinalloc_resolve_pin_state(0, 2u, -25, 0UL) == 1u);
+  // Unpinned F2FS file: gc_failures==0 and FS_NOCOW_FL clear -> pin=0
+  assert(pinalloc_resolve_pin_state(0, 0u, 0, 0UL) == 0u);
+  assert(pinalloc_resolve_pin_state(0, 0u, 0, 0x800UL) == 0u);
+  // Non-F2FS filesystem (F2FS_IOC_GET_PIN_FILE returns -ENOTTY / -EOPNOTSUPP) -> always pin=0
+  assert(pinalloc_resolve_pin_state(-25, 0u, 0, FS_NOCOW_FL) == 0u);
+  assert(pinalloc_resolve_pin_state(-95, 5u, 0, FS_NOCOW_FL) == 0u);
+  // GETFLAGS failure with zero gc_failures cannot prove FI_PIN_FILE -> pin=0
+  assert(pinalloc_resolve_pin_state(0, 0u, -25, FS_NOCOW_FL) == 0u);
 }
 
 } // namespace

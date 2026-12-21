@@ -18,6 +18,11 @@ typedef long i64;
 #define O_EXCL 0200
 #define F2FS_IOC_SET_PIN_FILE 0x4004f50dUL
 #define F2FS_IOC_GET_PIN_FILE 0x8004f50eUL
+/* On 64-bit Linux (aarch64), FS_IOC_GETFLAGS = _IOR('f', 1, long) = 0x80086601.
+ * In Linux F2FS (fs/f2fs/file.c), F2FS_IOC_GET_PIN_FILE writes i_gc_failures[GC_FAILURE_PIN]
+ * (0 for a healthy pinned file), while FS_IOC_GETFLAGS sets FS_NOCOW_FL iff FI_PIN_FILE is set. */
+#define FS_IOC_GETFLAGS 0x80086601UL
+#define FS_NOCOW_FL 0x00800000UL
 #define FS_IOC_FIEMAP 0xc020660bUL
 #define FIEMAP_FLAG_SYNC 1u
 #define FIEMAP_EXTENT_LAST 1u
@@ -107,6 +112,22 @@ static inline int pinalloc_scan_extent(struct pinalloc_extent_scan *sc,
   return 0;
 }
 
+static inline u32 pinalloc_resolve_pin_state(i64 get_pin_rc,
+                                             u32 gc_failures,
+                                             i64 getflags_rc,
+                                             u64 fsflags) {
+  if (get_pin_rc < 0) {
+    return 0u;
+  }
+  if (getflags_rc == 0 && (fsflags & FS_NOCOW_FL) != 0UL) {
+    return 1u;
+  }
+  if (gc_failures > 0u) {
+    return 1u;
+  }
+  return 0u;
+}
+
 static inline int pinalloc_finish_scan(const struct pinalloc_extent_scan *sc,
                                 u32 pin,
                                 u64 st_size,
@@ -171,11 +192,13 @@ static __attribute__((noreturn)) void die_cleanup(const char *what, i64 err, lon
 }
 
 static void map_and_verify(long fd, u64 want_size, int verify_create, int require_contiguous, const char *cleanup_path) {
-  u32 pin = 0;
-  i64 r = sys(SYS_ioctl, fd, F2FS_IOC_GET_PIN_FILE, (long)&pin, 0);
-  const u32 eff_pin = (r < 0) ? 0u : pin;
+  u32 gc_failures = 0;
+  i64 r_pin = sys(SYS_ioctl, fd, F2FS_IOC_GET_PIN_FILE, (long)&gc_failures, 0);
+  u64 fsflags = 0;
+  i64 r_flags = sys(SYS_ioctl, fd, FS_IOC_GETFLAGS, (long)&fsflags, 0);
+  const u32 eff_pin = pinalloc_resolve_pin_state(r_pin, gc_failures, r_flags, fsflags);
   u64 st[16];
-  r = sys(SYS_fstat, fd, (long)st, 0, 0);
+  i64 r = sys(SYS_fstat, fd, (long)st, 0, 0);
   if (r < 0) {
     die_cleanup("fstat", r, fd, cleanup_path);
   }
@@ -237,6 +260,10 @@ done_extents:
 void _start_c(long *sp) {
   long argc = sp[0];
   char **argv = (char **)(sp + 1);
+  if (argc == 2 && (pinalloc_eq(argv[1], "--version") || pinalloc_eq(argv[1], "version"))) {
+    out("pinalloc 2 (f2fs-nocow-pin,allow-fragmented)\n");
+    sys(SYS_exit, 0, 0, 0, 0);
+  }
   if ((argc == 4 || argc == 5) && pinalloc_eq(argv[1], "create")) {
     int require_contiguous = 1;
     const char *path = argv[2];

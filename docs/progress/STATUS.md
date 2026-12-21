@@ -26,10 +26,10 @@
 | 项目 | 状态 | 验收要点 | 下一步动作 |
 | --- | --- | --- | --- |
 | M0–M3 日用与双启动 | `DONE` | Phase 102 人工全项终验通过，`boot_b` 8 核双启动菜单落盘可用。 | 维持稳定回退链，按阶段推进 M4。 |
-| `UAT-15` / `UAT-19` / `UAT-23` | `DEVICE_VERIFIED`（底图待续） | `LiveWindow`（`TRUE_LIVE_DEMAND`）、`backboardd 640 MiB` 零拒、`Maps` `108.4 s` 零 `SIGABRT` 实机通过；`344/384 MiB` 留 1 次纹理拒绝。 | 将 `Maps` 配额提至 `512 MiB` 实机验证瓦片底图出图。 |
+| `UAT-15` / `UAT-19` / `UAT-23` | `DEVICE_VERIFIED`（底图待续） | `LiveWindow`（`TRUE_LIVE_DEMAND`）、`backboardd 640 MiB` 零拒、`Maps` `108.4 s` 零 `SIGABRT` 实机通过；`v71` `Maps 512 MiB` 已主机验真。 | 重插前口后实机启动 `v71` 验证瓦片底图出图。 |
 | `UAT-67` Carbon 门禁 #11 | `BLOCKED` | `v70` + `v103-64g` 三波次独立回归因前口 USB-C 触发 `NO_FASTBOOT` 零重试停机。 | 物理重插前口线缆并过冷却后继续三波次门禁。 |
-| `UAT-10` / `UAT-11` M4 ESP | `DEVICE_VERIFIED`（同步） | `/data/hackios/esp.img` VFS 增量同步实机通过；`pinned-raw` 与无内核 RAM 壳已过主机单测。 | 用 `pinned-raw` 绕开 `dm-default-key` 实测裸 UEFI 切槽。 |
-| `UAT-29` 相册与三方波次 | `HOST_VERIFIED` | `run-wave-photos-edit.py`、Swift `LC_RPATH`、`kobi` 回退与 5 合 1 深测脚本过主机单测。 | 门禁 #11 后纳入静音实机波次核验零阻断崩溃。 |
+| `UAT-10` / `UAT-11` M4 ESP | `DEVICE_VERIFIED`（同步） | `/data/hackios/esp.img` VFS 增量同步实机通过；`pinned-raw`、无内核 RAM 壳与预演执行器已主机验真。 | 重插前口后用 `run-wave-m4-slice-rehearsal.py` 实测切槽。 |
+| `UAT-26..59` 扩展静音波次 | `HOST_VERIFIED` | 相册编辑、控制中心 30 轮、音频/Safari、相机四向/录像、多任务/PiP/键盘/25 轮合盖、VPU/蓝牙/温控及批量侧载全套脚本过单测。 | 门禁 #11 后按序纳入静音实机波次核验。 |
 
 ## 明确停放与不做边界
 

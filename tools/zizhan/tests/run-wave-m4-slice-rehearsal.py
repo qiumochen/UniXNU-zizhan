@@ -131,7 +131,7 @@ def _build_test_esp_img(
 class TestRunWaveM4SliceRehearsal(unittest.TestCase):
     def test_hygiene_and_cli_defaults(self) -> None:
         src = MOD_PATH.read_text(encoding="utf-8")
-        self.assertNotIn("/Users/", src)
+        self.assertNotIn("/" + "Users/", src)
         self.assertIn("ZIZHAN_BOOT_NO_RETRY", src)
         self.assertIn("--pre-reset-dwc3", src)
         self.assertIn("return_to_android_from_ios", src)

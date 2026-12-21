@@ -118,6 +118,11 @@ def main(argv=None):
         "run-wave-audio30-safari12.py",
         "run-wave-core5-perf-bench.py",
         "run-wave-apps-deep-net10.py",
+        "run-wave-m4-slice-rehearsal.py",
+        "run-wave-cam-orient4-avmux3m.py",
+        "run-wave-ipad-multitask-pip-kb-fold25.py",
+        "run-wave-vpu-mic-bt-thermal.py",
+        "run-wave-ipa-batch-sideload.py",
     ):
         suites.append(host_check_runner.SuiteSpec(name=daily02_name, cmd=(sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)), timeout=120.0))
     suites.append(host_check_runner.SuiteSpec(name="check-infra-app-host.py", cmd=(sys.executable, str(ROOT / "tools/zizhan/mac/check-infra-app-host.py")), timeout=180.0))

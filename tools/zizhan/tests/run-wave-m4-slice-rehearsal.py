@@ -144,9 +144,13 @@ class TestRunWaveM4SliceRehearsal(unittest.TestCase):
         self.assertEqual(args.min_cooldown_s, 2460)
         self.assertEqual(args.max_batt_temp_c, 36.0)
         self.assertFalse(args.clear_user_orient_lock)
+        self.assertFalse(args.skip_post_reboot)
 
-        args_clear = ap.parse_args(["--phase", "boot-prebuilt-shell", "--clear-user-orient-lock"])
+        args_clear = ap.parse_args(
+            ["--phase", "boot-prebuilt-shell", "--clear-user-orient-lock", "--skip-post-reboot"]
+        )
         self.assertTrue(args_clear.clear_user_orient_lock)
+        self.assertTrue(args_clear.skip_post_reboot)
 
     def test_dry_run_passes_valid_stage2_esp_and_blocks_invalid_esps(self) -> None:
         mod = _load_mod(MOD_PATH, "m4_rehearsal_dry")
@@ -298,10 +302,12 @@ class TestRunWaveM4SliceRehearsal(unittest.TestCase):
             self.assertTrue((out_dir / "summary.json").is_file())
             self.assertTrue(any("esp-sync.py" in " ".join(c) and "--storage-backend pinned-raw" in " ".join(c) for c in cmds_seen))
 
-            # Phase 2: boot-prebuilt-shell -> zero esp-sync writes, boots shell, captures lock+home, doctor 0/13, triage 0, returns Android
+            # Phase 2: boot-prebuilt-shell -> zero esp-sync writes, boots shell, wakes+captures lock+home, doctor 0/13, triage 0, returns Android + clean reboot
             cmds_seen.clear()
+            zctl_calls_p2: list[tuple[str, ...]] = []
 
             def _zctl(host: str, *zargs: str, timeout: float = 30.0):
+                zctl_calls_p2.append(tuple(zargs))
                 if zargs[0] == "shot":
                     _make_png(Path(zargs[zargs.index("-o") + 1]), 120, 108, (60, 110, 160))
                     return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -340,10 +346,16 @@ class TestRunWaveM4SliceRehearsal(unittest.TestCase):
             self.assertEqual(sum2["m4_verdict"]["redline_hits"], 0)
             self.assertEqual(sum2["m4_verdict"]["blocking_crash_count"], 0)
             self.assertTrue(return_called["ok"])
+            self.assertEqual(sum2["post_clean_reboot_rc"], 0)
+            self.assertTrue(any("lan-rescue.py" in " ".join(c) and c[-1] == "reboot" for c in cmds_seen))
             self.assertFalse(any("esp-sync.py" in " ".join(c) for c in cmds_seen))
             self.assertTrue(any(c[0] == "fastboot" and c[1] == "boot" for c in cmds_seen))
+            self.assertIn(("open", "wake"), zctl_calls_p2)
+            self.assertIn(("open", "unlock"), zctl_calls_p2)
+            self.assertNotIn(("swipe", "1080", "1850", "1080", "400", "--ms", "220"), zctl_calls_p2)
             persisted = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(persisted["status"], "PASS")
+            self.assertEqual(persisted["post_clean_reboot_rc"], 0)
 
     def test_no_fastboot_zero_retry_and_atomic_summary(self) -> None:
         mod = _load_mod(MOD_PATH, "m4_rehearsal_nofb")
@@ -446,8 +458,10 @@ class TestRunWaveM4SliceRehearsal(unittest.TestCase):
         )
         return esp_ok, tpl, stock, out_dir
 
-    def _make_boot_run_cmd(self):
+    def _make_boot_run_cmd(self, cmds_seen: list[list[str]] | None = None):
         def _run_cmd(cmd: list[str], *, env=None, timeout: float = 120.0):
+            if cmds_seen is not None:
+                cmds_seen.append(list(cmd))
             joined = " ".join(cmd)
             if "lan-rescue.py" in joined and cmd[-1] == "status":
                 return SimpleNamespace(
@@ -455,6 +469,8 @@ class TestRunWaveM4SliceRehearsal(unittest.TestCase):
                     stdout=json.dumps({"os": "android", "status": {"uptime_s": 2800, "batt_temp_dc": 305}}),
                     stderr="",
                 )
+            if "lan-rescue.py" in joined and cmd[-1] == "reboot":
+                return SimpleNamespace(returncode=0, stdout='{"ok": true}\n', stderr="")
             if "usbkick.sh" in joined or "usb-attach.py" in joined:
                 return SimpleNamespace(returncode=0, stdout="FASTBOOT_READY\n", stderr="")
             if cmd[0] == "fastboot" and cmd[1] == "boot":
@@ -640,6 +656,106 @@ class TestRunWaveM4SliceRehearsal(unittest.TestCase):
             self.assertFalse(sum_b["orient_lock_clear"]["ok"])
             self.assertFalse(sum_b["m4_verdict"]["ok"])
             self.assertIn("orient_lock_clear_failed", sum_b["m4_verdict"]["failure_reasons"])
+
+    def test_wake_unlock_sequence_and_post_clean_reboot_controls(self) -> None:
+        mod = _load_mod(MOD_PATH, "m4_rehearsal_wake_and_reboot")
+        healthy_base = (
+            "Darwin Kernel Version 24.6.0: arm64\n"
+            "Pong RAM: 11 owned banks, 10207 MiB managed\n"
+            "ArmCpu: start boot CPU\n"
+            "ArmCpu: CPU 7 first boot completed\n"
+            "Pong init: Darwin24 board HAL view result=0 errno=0\n"
+            "ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+        )
+
+        # Case A: dwell_s=3.0 + skip_post_reboot=True -> verifies exact wake->lock->unlock->home order,
+        # sleep clamping (1.5s after wake, 2.5s after unlock), zero legacy swipe, and zero post-reboot.
+        with tempfile.TemporaryDirectory(prefix="zizhan-m4-wake-") as td:
+            td_p = Path(td)
+            esp_ok, tpl, stock, out_dir = self._prepare_prebuilt_boot_env(mod, td_p, "wake")
+            cmds_seen: list[list[str]] = []
+            zctl_calls: list[tuple[str, ...]] = []
+            sleeps: list[float] = []
+
+            def _zctl(host: str, *zargs: str, timeout: float = 30.0):
+                zctl_calls.append(tuple(zargs))
+                if zargs[0] == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 120, 108, (60, 110, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if zargs[0] == "status":
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"uptime_ms": 42000}), stderr="")
+                if zargs[0] == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\n", stderr="")
+                if zargs[0] == "log":
+                    return SimpleNamespace(returncode=0, stdout=healthy_base, stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            rc, summary = mod.run_rehearsal(
+                esp_img=esp_ok,
+                boot_template=tpl,
+                out_dir=out_dir,
+                stock_boot=stock,
+                phase="boot-prebuilt-shell",
+                dwell_s=3.0,
+                skip_post_reboot=True,
+                src=td_p,
+                run_cmd_fn=self._make_boot_run_cmd(cmds_seen),
+                discover_host_fn=lambda _d: "127.0.0.1",
+                zctl_fn=_zctl,
+                return_to_android_fn=lambda **_kw: {"return_android_ok": True},
+                sleep_fn=sleeps.append,
+            )
+            self.assertEqual(rc, 0, summary)
+            self.assertEqual(summary["status"], "PASS")
+            self.assertNotIn("post_clean_reboot_rc", summary)
+            self.assertFalse(any("lan-rescue.py" in " ".join(c) and c[-1] == "reboot" for c in cmds_seen))
+
+            wake_idx = zctl_calls.index(("open", "wake"))
+            lock_idx = next(i for i, c in enumerate(zctl_calls) if c[0] == "shot" and c[-1].endswith("00-m4-lock.png"))
+            unlock_idx = zctl_calls.index(("open", "unlock"))
+            home_idx = next(i for i, c in enumerate(zctl_calls) if c[0] == "shot" and c[-1].endswith("01-m4-home.png"))
+            self.assertLess(wake_idx, lock_idx)
+            self.assertLess(lock_idx, unlock_idx)
+            self.assertLess(unlock_idx, home_idx)
+            self.assertFalse(any(c[0] == "swipe" for c in zctl_calls))
+            self.assertEqual(sleeps, [3.0, 1.5, 2.5])
+
+        # Case B: return_android_ok=False -> does NOT issue post-clean reboot even when skip_post_reboot=False
+        with tempfile.TemporaryDirectory(prefix="zizhan-m4-noret-") as td:
+            td_p = Path(td)
+            esp_ok, tpl, stock, out_dir = self._prepare_prebuilt_boot_env(mod, td_p, "noret")
+            cmds_seen_b: list[list[str]] = []
+
+            def _zctl_b(host: str, *zargs: str, timeout: float = 30.0):
+                if zargs[0] == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 120, 108, (60, 110, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if zargs[0] == "status":
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"uptime_ms": 42000}), stderr="")
+                if zargs[0] == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\n", stderr="")
+                if zargs[0] == "log":
+                    return SimpleNamespace(returncode=0, stdout=healthy_base, stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            rc_b, sum_b = mod.run_rehearsal(
+                esp_img=esp_ok,
+                boot_template=tpl,
+                out_dir=out_dir,
+                stock_boot=stock,
+                phase="boot-prebuilt-shell",
+                dwell_s=0.0,
+                skip_post_reboot=False,
+                src=td_p,
+                run_cmd_fn=self._make_boot_run_cmd(cmds_seen_b),
+                discover_host_fn=lambda _d: "127.0.0.1",
+                zctl_fn=_zctl_b,
+                return_to_android_fn=lambda **_kw: {"return_android_ok": False},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rc_b, 1)
+            self.assertNotIn("post_clean_reboot_rc", sum_b)
+            self.assertFalse(any("lan-rescue.py" in " ".join(c) and c[-1] == "reboot" for c in cmds_seen_b))
 
 
 if __name__ == "__main__":

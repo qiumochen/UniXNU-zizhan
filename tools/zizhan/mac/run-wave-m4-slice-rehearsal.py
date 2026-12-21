@@ -55,6 +55,41 @@ STAGE2_DRIVER_EFI_REL = "EFI/UniXNU/DarwinBoot24.efi"
 STAGE2_DRIVER_NAME = "DarwinBoot24.efi"
 DEFAULT_DRY_RUN_SLICE_OFFSET = 0x10000000
 
+# Verified raw 2160x1916 inner-panel coordinates in wori=4 (matching run-wave-obs15-16.py):
+WORI4_CC_PULL_SWIPE = (40, 180, 640, 180)
+WORI4_ORIENT_LOCK_TAP = (584, 642)
+WORI4_CC_DISMISS_TAP = (1750, 1500)
+
+RE_ORIENT_STATUS = re.compile(
+    r"Zizhan scene18:\s+(?:orient-status|boot orient state)\s+"
+    r"locked=(-?\d+)\s+lock_ori=(-?\d+)\s+active_ori=(-?\d+)"
+    r"(?:\s+cc_state=(-?\d+))?(?:\s+healed=(\d+))?(?:\s+fold_flag=(\d+))?"
+    r"(?:\s+home_ori=(-?\d+))?(?:\s+sb_ori=(-?\d+))?(?:\s+cc_ori=(-?\d+))?"
+)
+
+
+def parse_last_orient_status(klog_text: str) -> dict[str, int] | None:
+    """Return the latest parsed `Zizhan scene18: orient-status|boot orient state` record."""
+    matches = list(RE_ORIENT_STATUS.finditer(klog_text or ""))
+    if not matches:
+        return None
+    m = matches[-1]
+    rec: dict[str, int] = {
+        "locked": int(m.group(1)),
+        "lock_ori": int(m.group(2)),
+        "active_ori": int(m.group(3)),
+        "cc_state": int(m.group(4)) if m.group(4) is not None else -1,
+        "healed": int(m.group(5)) if m.group(5) is not None else 0,
+        "fold_flag": int(m.group(6)) if m.group(6) is not None else -1,
+    }
+    if m.group(7) is not None:
+        rec["home_ori"] = int(m.group(7))
+    if m.group(8) is not None:
+        rec["sb_ori"] = int(m.group(8))
+    if m.group(9) is not None:
+        rec["cc_ori"] = int(m.group(9))
+    return rec
+
 
 def now_cst() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S CST")
@@ -397,6 +432,7 @@ def evaluate_m4_rehearsal_verdict(
     triage_report: dict[str, Any],
     klog_bytes: int,
     health_rc: int = 0,
+    orient_lock_clear: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute strict UAT-11 M4 slice rehearsal verdict."""
     failure_reasons: list[str] = []
@@ -446,6 +482,11 @@ def evaluate_m4_rehearsal_verdict(
         "crash_triage_zero_blocking_ok": blocking_crashes == 0,
         "zctl_health_ok": health_rc == 0,
     }
+    if orient_lock_clear is not None and orient_lock_clear.get("requested") is True:
+        clear_ok = orient_lock_clear.get("ok") is True
+        checks["orient_lock_clear_ok"] = clear_ok
+        if not clear_ok:
+            failure_reasons.append("orient_lock_clear_failed")
     return {
         "ok": all(checks.values()),
         "checks": checks,
@@ -470,6 +511,7 @@ def run_m4_ios_verification(
     sleep_fn: Callable[[float], None] = time.sleep,
     run_cmd_fn: Callable[..., Any] = _default_run_cmd,
     shell_contains_xnu: bool = False,
+    clear_user_orient_lock: bool = False,
 ) -> dict[str, Any]:
     """Capture lock/home screenshots, klog, klog-doctor (0/13), and crash-triage (blocking=0) on booted iPadOS."""
     tier2_mod = _load_sibling_module("run-wave-tier2-apps15.py")
@@ -522,6 +564,96 @@ def run_m4_ios_verification(
         sleep_fn(min(2.0, dwell_s))
     _cap("01-m4-home.png")
 
+    orient_lock_clear: dict[str, Any] | None = None
+    if clear_user_orient_lock:
+        zctl_fn(host, "open", "orient-status", timeout=15)
+        if dwell_s > 0:
+            sleep_fn(min(1.0, max(0.0, dwell_s)))
+        pre_log_p = zctl_fn(host, "log", "--since", "0", timeout=45)
+        before = parse_last_orient_status(getattr(pre_log_p, "stdout", "") or "")
+
+        if before is None:
+            orient_lock_clear = {
+                "requested": True,
+                "before": None,
+                "toggled": False,
+                "after": None,
+                "ok": False,
+                "reason": "orient_status_unavailable",
+            }
+        elif before.get("locked") == 0:
+            orient_lock_clear = {
+                "requested": True,
+                "before": before,
+                "toggled": False,
+                "after": before,
+                "ok": True,
+            }
+        elif before.get("locked") == 1:
+            active_ori = before.get("active_ori")
+            if active_ori in (4, -1, None):
+                x0, y0, x1, y1 = WORI4_CC_PULL_SWIPE
+                r_sw = zctl_fn(
+                    host,
+                    "swipe",
+                    str(x0),
+                    str(y0),
+                    str(x1),
+                    str(y1),
+                    "--ms",
+                    "260",
+                    timeout=15,
+                )
+                if dwell_s > 0:
+                    sleep_fn(1.8)
+                tx, ty = WORI4_ORIENT_LOCK_TAP
+                r_tap = zctl_fn(host, "tap", str(tx), str(ty), timeout=15)
+                if dwell_s > 0:
+                    sleep_fn(1.5)
+                dx, dy = WORI4_CC_DISMISS_TAP
+                r_dis = zctl_fn(host, "tap", str(dx), str(dy), timeout=15)
+                if dwell_s > 0:
+                    sleep_fn(4.0)
+                r_open_after = zctl_fn(host, "open", "orient-status", timeout=15)
+                if dwell_s > 0:
+                    sleep_fn(1.0)
+                post_log_p = zctl_fn(host, "log", "--since", "0", timeout=45)
+                after = parse_last_orient_status(getattr(post_log_p, "stdout", "") or "")
+                _cap("02-m4-after-orient-unlock.png")
+                input_rcs = {
+                    "swipe": int(getattr(r_sw, "returncode", 1)),
+                    "tap_lock": int(getattr(r_tap, "returncode", 1)),
+                    "tap_dismiss": int(getattr(r_dis, "returncode", 1)),
+                    "open_after": int(getattr(r_open_after, "returncode", 1)),
+                }
+                cmds_ok = all(rc == 0 for rc in input_rcs.values())
+                orient_lock_clear = {
+                    "requested": True,
+                    "before": before,
+                    "toggled": True,
+                    "after": after,
+                    "input_rc": input_rcs,
+                    "ok": bool(cmds_ok and after is not None and after.get("locked") == 0),
+                }
+            else:
+                orient_lock_clear = {
+                    "requested": True,
+                    "before": before,
+                    "toggled": False,
+                    "after": before,
+                    "ok": False,
+                    "reason": f"unsupported_active_ori:{active_ori}",
+                }
+        else:
+            orient_lock_clear = {
+                "requested": True,
+                "before": before,
+                "toggled": False,
+                "after": before,
+                "ok": False,
+                "reason": f"unexpected_locked_state:{before.get('locked')}",
+            }
+
     hl = zctl_fn(host, "health", timeout=25)
     health_rc = int(getattr(hl, "returncode", 1))
     health_text = (getattr(hl, "stdout", "") or "").strip()
@@ -572,8 +704,9 @@ def run_m4_ios_verification(
         triage_report=triage_rep,
         klog_bytes=len(klog_text),
         health_rc=health_rc,
+        orient_lock_clear=orient_lock_clear,
     )
-    return {
+    rep: dict[str, Any] = {
         "ios_status": status_doc,
         "shots": shots,
         "health_rc": health_rc,
@@ -592,6 +725,9 @@ def run_m4_ios_verification(
         },
         "m4_verdict": verdict,
     }
+    if orient_lock_clear is not None:
+        rep["orient_lock_clear"] = orient_lock_clear
+    return rep
 
 
 def _load_prebuilt_shell_meta(out_dir: Path, explicit_shell_img: Path | None) -> dict[str, Any]:
@@ -652,6 +788,7 @@ def run_rehearsal(
     prebuilt_shell_img: Path | None = None,
     reboot_after_sync: bool = True,
     allow_immediate_boot_after_sync: bool = False,
+    clear_user_orient_lock: bool = False,
     src: Path | None = None,
     env: dict[str, str] | None = None,
     run_cmd_fn: Callable[..., Any] = _default_run_cmd,
@@ -906,6 +1043,7 @@ def run_rehearsal(
                 sleep_fn=sleep_fn,
                 run_cmd_fn=run_cmd_fn,
                 shell_contains_xnu=bool(prebuilt_meta.get("contains_xnu", False)),
+                clear_user_orient_lock=clear_user_orient_lock,
             )
             summary.update(ios_rep)
             summary["status"] = "PASS" if (ios_rep["m4_verdict"].get("ok") is True) else "FAIL"
@@ -976,6 +1114,15 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
         action="store_true",
         help="In --phase all, allow immediate boot after raw sync without stopping for cooldown",
     )
+    ap.add_argument(
+        "--clear-user-orient-lock",
+        action="store_true",
+        help=(
+            "After unlocking to Home, query orient-status and if leftover user orientation lock "
+            "(locked==1) is active, pull Control Center in wori=4, tap Orientation Lock to unlock, "
+            "dismiss CC, and wait 4.0s for cfprefsd persistence"
+        ),
+    )
     return ap
 
 
@@ -999,6 +1146,7 @@ def main(argv: list[str] | None = None) -> int:
             prebuilt_shell_img=Path(args.prebuilt_shell_img) if args.prebuilt_shell_img else None,
             reboot_after_sync=not args.no_reboot_after_sync,
             allow_immediate_boot_after_sync=args.allow_immediate_boot_after_sync,
+            clear_user_orient_lock=args.clear_user_orient_lock,
             src=src,
         )
         return rc

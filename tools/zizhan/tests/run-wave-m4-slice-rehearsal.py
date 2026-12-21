@@ -143,6 +143,10 @@ class TestRunWaveM4SliceRehearsal(unittest.TestCase):
         self.assertTrue(args.dry_run)
         self.assertEqual(args.min_cooldown_s, 2460)
         self.assertEqual(args.max_batt_temp_c, 36.0)
+        self.assertFalse(args.clear_user_orient_lock)
+
+        args_clear = ap.parse_args(["--phase", "boot-prebuilt-shell", "--clear-user-orient-lock"])
+        self.assertTrue(args_clear.clear_user_orient_lock)
 
     def test_dry_run_passes_valid_stage2_esp_and_blocks_invalid_esps(self) -> None:
         mod = _load_mod(MOD_PATH, "m4_rehearsal_dry")
@@ -411,6 +415,231 @@ class TestRunWaveM4SliceRehearsal(unittest.TestCase):
             saved = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(saved["status"], "NO_FASTBOOT")
             self.assertEqual(saved["usb_attach_rc"], 2)
+
+    def _prepare_prebuilt_boot_env(
+        self,
+        mod,
+        td_p: Path,
+        tag: str,
+    ) -> tuple[Path, Path, Path, Path]:
+        tpl = _make_fake_boot_v4_template(td_p / f"zizhan-uefi-{tag}.img")
+        stock = td_p / f"boot_b-{tag}.stock.img"
+        stock.write_bytes(b"STOCK")
+        out_dir = td_p / f"wave-{tag}"
+        esp_ok, boot_efi, chain_efi = _build_test_esp_img(td_p, name=f"esp-{tag}.img")
+        shell_info = mod.build_and_verify_slice_shell(
+            boot_template=tpl,
+            slice_offset=0x20000000,
+            slice_length=esp_ok.stat().st_size,
+            out_dir=out_dir / "shell",
+            stage1_boot_efi=boot_efi,
+            prebuilt_chainloader_efi=chain_efi,
+        )
+        mod._write_json_atomic(
+            out_dir / "prebuilt-shell.json",
+            {
+                "shell_img": shell_info["shell_img"],
+                "image_bytes": shell_info["image_bytes"],
+                "image_sha256": shell_info["image_sha256"],
+                "contains_xnu": False,
+            },
+        )
+        return esp_ok, tpl, stock, out_dir
+
+    def _make_boot_run_cmd(self):
+        def _run_cmd(cmd: list[str], *, env=None, timeout: float = 120.0):
+            joined = " ".join(cmd)
+            if "lan-rescue.py" in joined and cmd[-1] == "status":
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=json.dumps({"os": "android", "status": {"uptime_s": 2800, "batt_temp_dc": 305}}),
+                    stderr="",
+                )
+            if "usbkick.sh" in joined or "usb-attach.py" in joined:
+                return SimpleNamespace(returncode=0, stdout="FASTBOOT_READY\n", stderr="")
+            if cmd[0] == "fastboot" and cmd[1] == "boot":
+                return SimpleNamespace(returncode=0, stdout="Booting OKAY\n", stderr="")
+            if "zizhan-crash-triage.py" in joined:
+                j_out = Path(cmd[cmd.index("--json") + 1])
+                j_out.write_text(
+                    json.dumps({"crash_count": 0, "blocking_crash_count": 0, "telemetry_bg_crash_count": 0}),
+                    encoding="utf-8",
+                )
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+            return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+        return _run_cmd
+
+    def test_clear_user_orient_lock_toggles_and_passes(self) -> None:
+        mod = _load_mod(MOD_PATH, "m4_rehearsal_clear_lock_ok")
+        with tempfile.TemporaryDirectory(prefix="zizhan-m4-clok-") as td:
+            td_p = Path(td)
+            esp_ok, tpl, stock, out_dir = self._prepare_prebuilt_boot_env(mod, td_p, "clok")
+
+            healthy_base = (
+                "Darwin Kernel Version 24.6.0: arm64\n"
+                "Pong RAM: 11 owned banks, 10207 MiB managed\n"
+                "ArmCpu: start boot CPU\n"
+                "ArmCpu: CPU 7 first boot completed\n"
+                "Pong init: Darwin24 board HAL view result=0 errno=0\n"
+                "ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+            )
+            zctl_calls: list[tuple[str, ...]] = []
+            sleeps: list[float] = []
+            state = {"locked": 1}
+
+            def _zctl(host: str, *zargs: str, timeout: float = 30.0):
+                zctl_calls.append(tuple(zargs))
+                if zargs[0] == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 120, 108, (60, 110, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if zargs[0] == "status":
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"uptime_ms": 42000}), stderr="")
+                if zargs[0] == "tap" and zargs[1:3] == ("584", "642"):
+                    state["locked"] = 0
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if zargs[0] == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\n", stderr="")
+                if zargs[0] == "log":
+                    if state["locked"] == 1:
+                        line = "Zizhan scene18: orient-status locked=1 lock_ori=4 active_ori=4 cc_state=0 healed=0\n"
+                    else:
+                        line = (
+                            "Zizhan scene18: orient-status locked=1 lock_ori=4 active_ori=4 cc_state=0 healed=0\n"
+                            "Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori=4 cc_state=0 healed=0\n"
+                        )
+                    return SimpleNamespace(returncode=0, stdout=healthy_base + line, stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            rc, summary = mod.run_rehearsal(
+                esp_img=esp_ok,
+                boot_template=tpl,
+                out_dir=out_dir,
+                stock_boot=stock,
+                phase="boot-prebuilt-shell",
+                dwell_s=2.0,
+                clear_user_orient_lock=True,
+                src=td_p,
+                run_cmd_fn=self._make_boot_run_cmd(),
+                discover_host_fn=lambda _d: "127.0.0.1",
+                zctl_fn=_zctl,
+                return_to_android_fn=lambda **_kw: {"return_android_ok": True},
+                sleep_fn=sleeps.append,
+            )
+            self.assertEqual(rc, 0, summary)
+            self.assertEqual(summary["status"], "PASS")
+            self.assertTrue(summary["m4_verdict"]["ok"])
+            self.assertTrue(summary["m4_verdict"]["checks"]["orient_lock_clear_ok"])
+            self.assertEqual(summary["m4_verdict"]["shots_ok"], 3)
+
+            olc = summary["orient_lock_clear"]
+            self.assertTrue(olc["requested"])
+            self.assertTrue(olc["toggled"])
+            self.assertTrue(olc["ok"])
+            self.assertEqual(olc["before"]["locked"], 1)
+            self.assertEqual(olc["before"]["lock_ori"], 4)
+            self.assertEqual(olc["before"]["active_ori"], 4)
+            self.assertEqual(olc["after"]["locked"], 0)
+            self.assertIn(("swipe", "40", "180", "640", "180", "--ms", "260"), zctl_calls)
+            self.assertIn(("tap", "584", "642"), zctl_calls)
+            self.assertIn(("tap", "1750", "1500"), zctl_calls)
+            self.assertIn(4.0, sleeps)
+            self.assertTrue((out_dir / "shots/02-m4-after-orient-unlock.png").is_file())
+
+    def test_clear_user_orient_lock_idempotent_and_fail_when_still_locked(self) -> None:
+        mod = _load_mod(MOD_PATH, "m4_rehearsal_clear_lock_edge")
+        healthy_base = (
+            "Darwin Kernel Version 24.6.0: arm64\n"
+            "Pong RAM: 11 owned banks, 10207 MiB managed\n"
+            "ArmCpu: start boot CPU\n"
+            "ArmCpu: CPU 7 first boot completed\n"
+            "Pong init: Darwin24 board HAL view result=0 errno=0\n"
+            "ZizhanAudio HAL: AudioServerPlugIn factory accepted\n"
+        )
+
+        # Case A: already locked=0 -> idempotent, zero CC pull / tap, PASS
+        with tempfile.TemporaryDirectory(prefix="zizhan-m4-clidem-") as td:
+            td_p = Path(td)
+            esp_ok, tpl, stock, out_dir = self._prepare_prebuilt_boot_env(mod, td_p, "idem")
+            zctl_calls: list[tuple[str, ...]] = []
+
+            def _zctl_unlocked(host: str, *zargs: str, timeout: float = 30.0):
+                zctl_calls.append(tuple(zargs))
+                if zargs[0] == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 120, 108, (60, 110, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if zargs[0] == "status":
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"uptime_ms": 42000}), stderr="")
+                if zargs[0] == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\n", stderr="")
+                if zargs[0] == "log":
+                    line = "Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori=4 cc_state=0 healed=0\n"
+                    return SimpleNamespace(returncode=0, stdout=healthy_base + line, stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            rc_a, sum_a = mod.run_rehearsal(
+                esp_img=esp_ok,
+                boot_template=tpl,
+                out_dir=out_dir,
+                stock_boot=stock,
+                phase="boot-prebuilt-shell",
+                dwell_s=0.0,
+                clear_user_orient_lock=True,
+                src=td_p,
+                run_cmd_fn=self._make_boot_run_cmd(),
+                discover_host_fn=lambda _d: "127.0.0.1",
+                zctl_fn=_zctl_unlocked,
+                return_to_android_fn=lambda **_kw: {"return_android_ok": True},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rc_a, 0, sum_a)
+            self.assertEqual(sum_a["status"], "PASS")
+            self.assertFalse(sum_a["orient_lock_clear"]["toggled"])
+            self.assertTrue(sum_a["orient_lock_clear"]["ok"])
+            self.assertNotIn(("swipe", "40", "180", "640", "180", "--ms", "260"), zctl_calls)
+            self.assertNotIn(("tap", "584", "642"), zctl_calls)
+            self.assertNotIn(("tap", "1750", "1500"), zctl_calls)
+            self.assertEqual(sum_a["m4_verdict"]["shots_ok"], 2)
+
+        # Case B: still locked=1 after toggle -> FAIL with orient_lock_clear_failed
+        with tempfile.TemporaryDirectory(prefix="zizhan-m4-clfail-") as td:
+            td_p = Path(td)
+            esp_ok, tpl, stock, out_dir = self._prepare_prebuilt_boot_env(mod, td_p, "stuck")
+
+            def _zctl_stuck_locked(host: str, *zargs: str, timeout: float = 30.0):
+                if zargs[0] == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 120, 108, (60, 110, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if zargs[0] == "status":
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"uptime_ms": 42000}), stderr="")
+                if zargs[0] == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\n", stderr="")
+                if zargs[0] == "log":
+                    line = "Zizhan scene18: orient-status locked=1 lock_ori=4 active_ori=4 cc_state=0 healed=0\n"
+                    return SimpleNamespace(returncode=0, stdout=healthy_base + line, stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            rc_b, sum_b = mod.run_rehearsal(
+                esp_img=esp_ok,
+                boot_template=tpl,
+                out_dir=out_dir,
+                stock_boot=stock,
+                phase="boot-prebuilt-shell",
+                dwell_s=0.0,
+                clear_user_orient_lock=True,
+                src=td_p,
+                run_cmd_fn=self._make_boot_run_cmd(),
+                discover_host_fn=lambda _d: "127.0.0.1",
+                zctl_fn=_zctl_stuck_locked,
+                return_to_android_fn=lambda **_kw: {"return_android_ok": True},
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rc_b, 1, sum_b)
+            self.assertEqual(sum_b["status"], "FAIL")
+            self.assertTrue(sum_b["orient_lock_clear"]["toggled"])
+            self.assertFalse(sum_b["orient_lock_clear"]["ok"])
+            self.assertFalse(sum_b["m4_verdict"]["ok"])
+            self.assertIn("orient_lock_clear_failed", sum_b["m4_verdict"]["failure_reasons"])
 
 
 if __name__ == "__main__":

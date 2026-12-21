@@ -617,6 +617,151 @@ class ZizhanEspStageTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             self.assertTrue(json.loads(buf2.getvalue())["ok"])
 
+    def test_stage2_boot_and_driver_efi_staging_verification_and_fat32_roundtrip(self):
+        import io
+        import json
+        import struct
+        from contextlib import redirect_stdout
+
+        def _make_pe_arm64(subsystem: int, *, machine: int = 0xAA64, fill: bytes = b"\x33") -> bytes:
+            buf = bytearray(0x600)
+            buf[0:2] = b"MZ"
+            struct.pack_into("<I", buf, 0x3C, 0x80)
+            buf[0x80:0x84] = b"PE\x00\x00"
+            struct.pack_into("<H", buf, 0x84, machine)
+            struct.pack_into("<H", buf, 0x80 + 20, 240)
+            struct.pack_into("<H", buf, 0x80 + 24, 0x20B)
+            struct.pack_into("<H", buf, 0x80 + 24 + 68, subsystem)
+            buf[0x200:] = fill * (len(buf) - 0x200)
+            return bytes(buf)
+
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="zizhan-esp-stage2-") as td:
+            base = Path(td)
+            cand_k = base / "cand.macho"
+            cand_adt = base / "cand.adt"
+            cand_k.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x11" * 8192)
+            cand_adt.write_bytes(b"\xaa" * 642312)
+            safe_args = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=300"
+
+            boot_efi = base / "UniXNU.efi"
+            driver_efi = base / "DarwinBoot24.efi"
+            bad_x86_efi = base / "BadX86.efi"
+            bad_sub_efi = base / "BadCui.efi"
+            boot_efi.write_bytes(_make_pe_arm64(10, fill=b"\x41"))
+            driver_efi.write_bytes(_make_pe_arm64(11, fill=b"\x42"))
+            bad_x86_efi.write_bytes(_make_pe_arm64(10, machine=0x8664))
+            bad_sub_efi.write_bytes(_make_pe_arm64(3))
+
+            # 1. Invalid PE binaries rejected before touching output dir
+            with self.assertRaisesRegex(ValueError, "0xaa64"):
+                mod.stage_esp_tree(
+                    output_dir=base / "bad-x86",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_args,
+                    stage2_boot_efi=bad_x86_efi,
+                )
+            self.assertFalse((base / "bad-x86").exists())
+
+            with self.assertRaisesRegex(ValueError, "subsystem"):
+                mod.stage_esp_tree(
+                    output_dir=base / "bad-sub",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_args,
+                    stage2_boot_efi=driver_efi,  # sub=11 driver refused for BOOTAA64.EFI app
+                )
+            self.assertFalse((base / "bad-sub").exists())
+
+            with self.assertRaisesRegex(ValueError, "subsystem"):
+                mod.stage_esp_tree(
+                    output_dir=base / "bad-drv-sub",
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=safe_args,
+                    stage2_driver_efi=bad_sub_efi,
+                )
+            self.assertFalse((base / "bad-drv-sub").exists())
+
+            # 2. Valid Stage-2 boot EFI (sub=10) + driver EFI (sub=11) via CLI + FAT32 pack/verify
+            out_dir = base / "staged-s2"
+            fat_img = base / "esp-s2.img"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod.main([
+                    "stage",
+                    "--out", str(out_dir),
+                    "--kernel", str(cand_k),
+                    "--adt", str(cand_adt),
+                    "--boot-args", safe_args,
+                    "--stage2-boot-efi", str(boot_efi),
+                    "--stage2-driver-efi", str(driver_efi),
+                    "--pack-fat-img", str(fat_img),
+                    "--fat-size-mib", "36",
+                    "--strict-macho",
+                ])
+            self.assertEqual(rc, 0)
+            out_json = json.loads(buf.getvalue())
+            self.assertTrue(out_json["ok"])
+            self.assertEqual(out_json["files"], 5)
+
+            # Check staged files, unixnu.toml [[driver]], and manifest
+            self.assertTrue((out_dir / "EFI/BOOT/BOOTAA64.EFI").is_file())
+            self.assertTrue((out_dir / "EFI/UniXNU/DarwinBoot24.efi").is_file())
+            toml_text = (out_dir / "EFI/UniXNU/unixnu.toml").read_text(encoding="utf-8")
+            self.assertIn('[[driver]]\nfile = "DarwinBoot24.efi"', toml_text)
+            self.assertIn('path = "DarwinBoot24.efi"', toml_text)
+            parsed = mod.parse_unixnu_toml_entries(toml_text)
+            self.assertEqual(parsed["driver"][0]["file"], "DarwinBoot24.efi")
+            self.assertEqual(parsed["driver"][0]["path"], "DarwinBoot24.efi")
+
+            # Verify staged tree and packed FAT32 image
+            vm = mod.verify_esp_tree(out_dir, strict_macho=True, strict_no_extra=True, check_unattended=True)
+            self.assertIn("EFI/BOOT/BOOTAA64.EFI", vm["files"])
+            self.assertIn("EFI/UniXNU/DarwinBoot24.efi", vm["files"])
+            vfat = mod.verify_fat32_esp_image(fat_img, strict_macho=True, check_unattended=True)
+            self.assertTrue(vfat["ok"])
+            self.assertEqual(vfat["verified_files"], 5)
+            self.assertEqual(
+                vfat["files"]["EFI/BOOT/BOOTAA64.EFI"]["sha256"],
+                mod.sha256_file(boot_efi),
+            )
+            self.assertEqual(
+                vfat["files"]["EFI/UniXNU/DarwinBoot24.efi"]["sha256"],
+                mod.sha256_file(driver_efi),
+            )
+
+            # Corrupting 1 byte of BOOTAA64.EFI fails verify_esp_tree
+            bp = out_dir / "EFI/BOOT/BOOTAA64.EFI"
+            orig_bp = bp.read_bytes()
+            bp.write_bytes(orig_bp[:-1] + bytes([orig_bp[-1] ^ 0xFF]))
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                mod.verify_esp_tree(out_dir)
+            bp.write_bytes(orig_bp)
+
+            # Corrupting MZ magic inside FAT32 driver binary fails verify_fat32_esp_image
+            hdr, fmeta, _ = mod.inspect_fat32_esp_image(fat_img)
+            d_clus = fmeta["EFI/UniXNU/DarwinBoot24.efi"]["first_cluster"]
+            d_off = hdr["data_start_bytes"] + (d_clus - 2) * hdr["cluster_bytes"]
+            with fat_img.open("r+b") as fh:
+                fh.seek(d_off)
+                fh.write(b"XX")
+            with self.assertRaisesRegex(ValueError, "FAT32 SHA-256 mismatch"):
+                mod.verify_fat32_esp_image(fat_img)
+
+            # Re-staging without Stage-2 EFI args cleans up stale files cleanly
+            mod.stage_esp_tree(
+                output_dir=out_dir,
+                kernel_path=cand_k,
+                adt_path=cand_adt,
+                boot_args=safe_args,
+                strict_macho=True,
+            )
+            self.assertFalse((out_dir / "EFI/BOOT/BOOTAA64.EFI").exists())
+            self.assertFalse((out_dir / "EFI/UniXNU/DarwinBoot24.efi").exists())
+            mod.verify_esp_tree(out_dir, strict_macho=True, strict_no_extra=True)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ Key safety invariants:
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import http.client
 import importlib.util
@@ -41,14 +42,24 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 import zizhan_boot_guards as guards  # noqa: E402
 
+MIB = 1 << 20  # 1 MiB (1048576 bytes)
 DEFAULT_REMOTE_ESP_PATH = "/data/hackios/esp.img"
 DEFAULT_REMOTE_STAGE_PATH = "/data/local/tmp/zizhan-esp-chunk.bin"
-DEFAULT_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+DEFAULT_PINALLOC_BIN = "/data/local/tmp/pinalloc"
+DEFAULT_USERDATA_DEV = "/dev/block/by-name/userdata"
+DEFAULT_CHUNK_BYTES = MIB  # 1 MiB
 ALIGNMENT_BYTES = 4096
 DEFAULT_LAN_RESCUE_PORT = 8090
 DEFAULT_IPADOS_DEBUG_PORT = 8089
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]+$")
+PINALLOC_HEADER_RE = re.compile(r"^pin=(\d+)\s+size=(\d+)\s*$")
+# Matches PINALLOC_BAD_EXTENT_FLAGS in tools/zizhan/phone/pinalloc.c:
+# UNKNOWN(0x2) | DELALLOC(0x4) | ENCODED(0x8) | NOT_ALIGNED(0x100) | DATA_INLINE(0x200) | DATA_TAIL(0x400)
+PINALLOC_BAD_EXTENT_FLAGS = 0x0000070E
+
+# Active raw userdata byte range [phys0, phys0 + total_size); nothing outside BOUNDS is ever read/written.
+BOUNDS: tuple[int, int] | None = None
 
 FORBIDDEN_REMOTE_BASENAMES = frozenset({
     "root.img",
@@ -59,9 +70,18 @@ FORBIDDEN_REMOTE_BASENAMES = frozenset({
     "boot_b.img",
     "recovery_a",
     "recovery_b",
+    "recovery_a.img",
     "recovery_b.img",
     "userdata",
     "gpt",
+})
+FORBIDDEN_RAW_BLOCK_BASENAMES = frozenset({
+    "boot_a",
+    "boot_b",
+    "recovery_a",
+    "recovery_b",
+    "root.img",
+    "root-64g.img",
 })
 FORBIDDEN_REMOTE_PREFIXES = (
     "/dev/",
@@ -111,6 +131,149 @@ def validate_remote_target_path(remote_path: str, *, allow_non_hackios_dir: bool
     if not base.endswith(".img"):
         raise ValueError(f"remote ESP image path must end with .img: {remote_path!r}")
     return remote_path
+
+
+def _validate_safe_android_path(path: str, label: str) -> str:
+    if not isinstance(path, str) or not path or not SAFE_REMOTE_PATH_RE.fullmatch(path):
+        raise ValueError(f"unsafe path for {label}: {path!r}")
+    parts = [p for p in path.split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ValueError(f"path traversal forbidden for {label}: {path!r}")
+    return path
+
+
+def validate_userdata_block_device(userdata_dev: str) -> str:
+    """Validate raw userdata block device path while hard-blocking boot/recovery/root targets."""
+    _validate_safe_android_path(userdata_dev, "userdata_dev")
+    base = Path(userdata_dev).name.lower()
+    if base in FORBIDDEN_RAW_BLOCK_BASENAMES or base.startswith(("boot_", "recovery_")):
+        raise ValueError(f"refusing forbidden raw block target {userdata_dev!r}")
+    return userdata_dev
+
+
+def validate_pinned_raw_target(remote_path: str, *, allow_non_hackios_dir: bool = False) -> str:
+    """Restrict pinned-raw pinalloc create/map strictly to /data/hackios/esp.img (never root*.img/partitions)."""
+    validate_remote_target_path(remote_path, allow_non_hackios_dir=allow_non_hackios_dir)
+    base = Path(remote_path).name
+    if base != "esp.img":
+        raise ValueError(
+            f"PINNED_RAW_FORBIDDEN_TARGET: pinned-raw only permits esp.img, refusing {remote_path!r}"
+        )
+    if not allow_non_hackios_dir and remote_path != DEFAULT_REMOTE_ESP_PATH:
+        raise ValueError(
+            f"PINNED_RAW_FORBIDDEN_TARGET: pinned-raw requires {DEFAULT_REMOTE_ESP_PATH}, got {remote_path!r}"
+        )
+    return remote_path
+
+
+def parse_pinalloc_output(raw: str) -> dict[str, Any]:
+    """Parse `pinalloc map` or `pinalloc create` stdout into structured pin/size/extents."""
+    pin_val: int | None = None
+    size_val: int | None = None
+    extents: list[dict[str, int]] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("ERR "):
+            raise ValueError(f"pinalloc failed: {line}")
+        mh = PINALLOC_HEADER_RE.match(line)
+        if mh:
+            pin_val = int(mh.group(1))
+            size_val = int(mh.group(2))
+            continue
+        if line.startswith("EXT "):
+            parts = line.split()
+            if len(parts) != 5 or not all(p.isdigit() for p in parts[1:]):
+                raise ValueError(f"malformed pinalloc EXT line: {line!r}")
+            extents.append({
+                "logical": int(parts[1]),
+                "physical": int(parts[2]),
+                "length": int(parts[3]),
+                "flags": int(parts[4]),
+            })
+    if pin_val is None or size_val is None:
+        raise ValueError(f"missing pin=N size=S header in pinalloc output: {raw!r}")
+    return {"pin": pin_val, "size": size_val, "extents": extents}
+
+
+def validate_pinned_contiguous_extents(pin_info: dict[str, Any], total_size: int) -> tuple[int, int]:
+    """Verify pin >= 1, exact single contiguous physical span [phys0, phys0 + total_size), 1 MiB alignment."""
+    if isinstance(total_size, bool) or not isinstance(total_size, int) or total_size <= 0 or (total_size % MIB) != 0:
+        raise ValueError(f"PINNED_RAW_ALIGNMENT: total_size {total_size} must be positive and 1 MiB aligned")
+    pin_val = pin_info.get("pin")
+    if not isinstance(pin_val, int) or isinstance(pin_val, bool) or pin_val < 1:
+        raise ValueError(f"PINNED_RAW_UNPINNED: target file is not F2FS-pinned (pin={pin_val!r})")
+    size_val = pin_info.get("size")
+    if not isinstance(size_val, int) or isinstance(size_val, bool) or size_val != total_size:
+        raise ValueError(
+            f"PINNED_RAW_SIZE_MISMATCH: remote pinned file size {size_val!r} != expected {total_size}"
+        )
+    extents = pin_info.get("extents")
+    if not isinstance(extents, list) or not extents:
+        raise ValueError("PINNED_RAW_NO_EXTENTS: pinalloc reported zero extents")
+    if len(extents) != 1:
+        # Check whether this is multi-extent fragmented or split; require one single contiguous extent.
+        raise ValueError(
+            f"PINNED_RAW_FRAGMENTED: expected 1 contiguous extent, got {len(extents)} extents"
+        )
+    ext = extents[0]
+    logical = ext["logical"]
+    phys0 = ext["physical"]
+    length = ext["length"]
+    flags = ext["flags"]
+    if (flags & PINALLOC_BAD_EXTENT_FLAGS) != 0:
+        raise ValueError(f"PINNED_RAW_BAD_EXTENT_FLAGS: flags=0x{flags:x}")
+    if logical != 0 or length != total_size:
+        raise ValueError(
+            f"PINNED_RAW_EXTENT_COVERAGE: extent logical={logical} length={length} != [0, {total_size})"
+        )
+    if phys0 < MIB or (phys0 % MIB) != 0:
+        raise ValueError(
+            f"PINNED_RAW_ALIGNMENT: physical offset {phys0} (0x{phys0:x}) must be >= {MIB} and 1 MiB aligned"
+        )
+    return phys0, phys0 + total_size
+
+
+def assert_raw_bounds(
+    phys: int,
+    length: int,
+    bounds: tuple[int, int] | None,
+    *,
+    label: str = "raw",
+) -> None:
+    """Hard-enforce that every raw userdata read/write stays inside BOUNDS=[phys0, phys0 + total_size)."""
+    if (
+        bounds is None
+        or len(bounds) != 2
+        or bounds[0] < MIB
+        or bounds[1] <= bounds[0]
+        or (bounds[0] % MIB) != 0
+        or (bounds[1] % MIB) != 0
+    ):
+        raise ValueError(f"PINNED_RAW_BOUNDS_VIOLATION ({label}): invalid bounds {bounds!r}")
+    if (
+        isinstance(phys, bool)
+        or not isinstance(phys, int)
+        or isinstance(length, bool)
+        or not isinstance(length, int)
+        or length <= 0
+        or (phys % MIB) != 0
+        or (length % MIB) != 0
+    ):
+        raise ValueError(
+            f"PINNED_RAW_BOUNDS_VIOLATION ({label}): unaligned or invalid range phys={phys!r} len={length!r}"
+        )
+    if phys < bounds[0] or phys + length > bounds[1]:
+        raise ValueError(
+            f"PINNED_RAW_BOUNDS_VIOLATION ({label}): [{phys:#x}, {phys + length:#x}) "
+            f"outside allowed bounds [{bounds[0]:#x}, {bounds[1]:#x})"
+        )
+    if BOUNDS is not None and (phys < BOUNDS[0] or phys + length > BOUNDS[1]):
+        raise ValueError(
+            f"PINNED_RAW_BOUNDS_VIOLATION ({label}): [{phys:#x}, {phys + length:#x}) "
+            f"outside active BOUNDS [{BOUNDS[0]:#x}, {BOUNDS[1]:#x})"
+        )
 
 
 def _is_attended_authorized(allow_attended: bool, env: dict[str, str] | None = None) -> bool:
@@ -302,6 +465,40 @@ class AdbTransport:
             wrapped = script
         return self._run(["shell", wrapped], check=check)
 
+    def _run_bytes(
+        self,
+        args: list[str],
+        *,
+        data: bytes | None = None,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[bytes]:
+        cmd = self._base_cmd() + args
+        res = subprocess.run(
+            cmd,
+            input=data,
+            capture_output=True,
+            timeout=self.timeout_s,
+            check=False,
+        )
+        if check and res.returncode != 0:
+            detail = (res.stderr or res.stdout or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"adb command failed (rc={res.returncode}): {detail}")
+        return res
+
+    def _shell_bytes(
+        self,
+        script: str,
+        *,
+        data: bytes | None = None,
+        privileged: bool = True,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[bytes]:
+        if privileged and self.use_su:
+            wrapped = f"su -c {shlex.quote(script)}"
+        else:
+            wrapped = script
+        return self._run_bytes(["shell", "-T", wrapped], data=data, check=check)
+
     def _assert_no_destructive_target_op(self, script: str, target_path: str) -> None:
         # Defense-in-depth invariant: never rm, mv, or unlink the pinned target file.
         for verb in ("rm ", "mv ", "unlink "):
@@ -439,6 +636,186 @@ class AdbTransport:
         q_stage = shlex.quote(self.remote_stage_path)
         self._shell(f"rm -f {q_stage}", privileged=True, check=False)
 
+    def pinalloc_map(
+        self,
+        remote_path: str,
+        *,
+        pinalloc_bin: str = DEFAULT_PINALLOC_BIN,
+    ) -> dict[str, Any]:
+        _validate_safe_android_path(remote_path, "remote_path")
+        _validate_safe_android_path(pinalloc_bin, "pinalloc_bin")
+        q_target = shlex.quote(remote_path)
+        q_pin = shlex.quote(pinalloc_bin)
+        script = f"if [ -e {q_target} ]; then {q_pin} map {q_target}; else echo MISSING; fi"
+        self._assert_no_destructive_target_op(script, remote_path)
+        res = self._shell(script, privileged=True, check=True)
+        out = res.stdout.strip()
+        if out == "MISSING" or not out:
+            return {"exists": False, "pin": 0, "size": 0, "extents": []}
+        parsed = parse_pinalloc_output(out)
+        return {"exists": True, **parsed}
+
+    def pinalloc_create(
+        self,
+        remote_path: str,
+        total_size: int,
+        *,
+        recreate_unpinned: bool = False,
+        pinalloc_bin: str = DEFAULT_PINALLOC_BIN,
+        allow_non_hackios_dir: bool = False,
+    ) -> dict[str, Any]:
+        validate_pinned_raw_target(remote_path, allow_non_hackios_dir=allow_non_hackios_dir)
+        _validate_safe_android_path(pinalloc_bin, "pinalloc_bin")
+        if isinstance(total_size, bool) or not isinstance(total_size, int) or total_size <= 0 or (total_size % MIB) != 0:
+            raise ValueError(f"pinalloc create size {total_size} must be positive and 1 MiB aligned")
+        parent = str(Path(remote_path).parent)
+        q_parent = shlex.quote(parent)
+        q_target = shlex.quote(remote_path)
+        q_pin = shlex.quote(pinalloc_bin)
+        if recreate_unpinned:
+            # Strictly guarded: only allowed on verified esp.img path when existing file is unpinned/fragmented.
+            if Path(remote_path).name != "esp.img":
+                raise RuntimeError(f"PINNED_RAW_FORBIDDEN_RECREATE: refusing recreate on {remote_path}")
+            script = (
+                f"mkdir -p {q_parent} && chmod 700 {q_parent} && "
+                f"rm -f {q_target} && {q_pin} create {q_target} {total_size}"
+            )
+        else:
+            script = (
+                f"mkdir -p {q_parent} && chmod 700 {q_parent} && "
+                f"{q_pin} create {q_target} {total_size}"
+            )
+            self._assert_no_destructive_target_op(script, remote_path)
+        res = self._shell(script, privileged=True, check=True)
+        parsed = parse_pinalloc_output(res.stdout)
+        return {"exists": True, **parsed}
+
+    def raw_chunk_hashes(
+        self,
+        userdata_dev: str,
+        phys0: int,
+        total_size: int,
+        *,
+        bounds: tuple[int, int],
+        chunk_size: int = DEFAULT_CHUNK_BYTES,
+    ) -> list[str]:
+        validate_userdata_block_device(userdata_dev)
+        assert_raw_bounds(phys0, total_size, bounds, label="raw_chunk_hashes")
+        if chunk_size <= 0 or (chunk_size % MIB) != 0 or (total_size % chunk_size) != 0:
+            raise ValueError(
+                f"PINNED_RAW_ALIGNMENT: chunk_size={chunk_size} must be 1 MiB aligned and divide total_size={total_size}"
+            )
+        num_chunks = total_size // chunk_size
+        base_mib = phys0 // MIB
+        chunk_mib = chunk_size // MIB
+        q_dev = shlex.quote(userdata_dev)
+        script = (
+            f"i=0; while [ $i -lt {num_chunks} ]; do "
+            f"skip=$(( {base_mib} + i * {chunk_mib} )); "
+            f"h=$(dd if={q_dev} bs={MIB} skip=$skip count={chunk_mib} 2>/dev/null | sha256sum | cut -d' ' -f1); "
+            f"echo \"$i $h\"; i=$((i + 1)); done"
+        )
+        res = self._shell(script, privileged=True, check=True)
+        hashes: dict[int, str] = {}
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[0].isdigit() and SHA256_HEX_RE.fullmatch(parts[1].lower()):
+                hashes[int(parts[0])] = parts[1].lower()
+        if len(hashes) != num_chunks:
+            raise RuntimeError(
+                f"raw userdata chunk hash scan incomplete: got {len(hashes)} / {num_chunks} chunks"
+            )
+        return [hashes[i] for i in range(num_chunks)]
+
+    def raw_read_chunk(
+        self,
+        userdata_dev: str,
+        phys: int,
+        chunk_bytes: int,
+        local_dst: Path,
+        *,
+        bounds: tuple[int, int],
+    ) -> None:
+        validate_userdata_block_device(userdata_dev)
+        assert_raw_bounds(phys, chunk_bytes, bounds, label="raw_read_chunk")
+        skip_mib = phys // MIB
+        cnt_mib = chunk_bytes // MIB
+        q_dev = shlex.quote(userdata_dev)
+        script = f"dd if={q_dev} bs={MIB} skip={skip_mib} count={cnt_mib} 2>/dev/null | gzip -1"
+        res = self._shell_bytes(script, data=None, privileged=True, check=True)
+        raw = gzip.decompress(res.stdout)
+        if len(raw) != chunk_bytes:
+            raise RuntimeError(
+                f"raw backup chunk at {phys:#x} size {len(raw)} != expected {chunk_bytes}"
+            )
+        local_dst.write_bytes(raw)
+
+    def raw_write_chunk(
+        self,
+        userdata_dev: str,
+        phys: int,
+        data: bytes,
+        *,
+        bounds: tuple[int, int],
+        label: str = "raw_chunk",
+        verify_readback: bool = True,
+    ) -> str:
+        validate_userdata_block_device(userdata_dev)
+        assert_raw_bounds(phys, len(data), bounds, label=label)
+        seek_mib = phys // MIB
+        cnt_mib = len(data) // MIB
+        q_dev = shlex.quote(userdata_dev)
+        want = hashlib.sha256(data).hexdigest()
+        payload = gzip.compress(data, compresslevel=1)
+        write_script = (
+            f"gzip -dc | dd of={q_dev} bs={MIB} seek={seek_mib} count={cnt_mib} conv=fsync 2>/dev/null"
+        )
+        self._shell_bytes(write_script, data=payload, privileged=True, check=True)
+        if not verify_readback:
+            return want
+        rb_res = self._shell(
+            f"dd if={q_dev} bs={MIB} skip={seek_mib} count={cnt_mib} 2>/dev/null | sha256sum",
+            privileged=True,
+            check=True,
+        )
+        got = ""
+        for line in rb_res.stdout.splitlines():
+            parts = line.strip().split()
+            if parts and SHA256_HEX_RE.fullmatch(parts[0].lower()):
+                got = parts[0].lower()
+                break
+        if not got:
+            raise RuntimeError(f"{label}: malformed raw chunk readback sha256 at {phys:#x}: {rb_res.stdout!r}")
+        if got != want:
+            raise ValueError(
+                f"RAW_CHUNK_READBACK_MISMATCH ({label}): phys={phys:#x} got={got} != want={want}"
+            )
+        return got
+
+    def raw_region_sha256(
+        self,
+        userdata_dev: str,
+        phys0: int,
+        total_size: int,
+        *,
+        bounds: tuple[int, int],
+    ) -> str:
+        validate_userdata_block_device(userdata_dev)
+        assert_raw_bounds(phys0, total_size, bounds, label="raw_region_sha256")
+        skip_mib = phys0 // MIB
+        cnt_mib = total_size // MIB
+        q_dev = shlex.quote(userdata_dev)
+        res = self._shell(
+            f"sync; dd if={q_dev} bs={MIB} skip={skip_mib} count={cnt_mib} 2>/dev/null | sha256sum",
+            privileged=True,
+            check=True,
+        )
+        for line in res.stdout.splitlines():
+            parts = line.strip().split()
+            if parts and SHA256_HEX_RE.fullmatch(parts[0].lower()):
+                return parts[0].lower()
+        raise RuntimeError(f"failed to parse raw userdata sha256sum output: {res.stdout!r}")
+
 
 def _extract_chunk_to_file(img_path: Path, offset: int, length: int, dst: Path) -> None:
     with img_path.open("rb") as src, dst.open("wb") as out:
@@ -449,12 +826,270 @@ def _extract_chunk_to_file(img_path: Path, offset: int, length: int, dst: Path) 
         out.write(data)
 
 
+def _read_chunk_bytes(img_path: Path, offset: int, length: int) -> bytes:
+    with img_path.open("rb") as src:
+        src.seek(offset)
+        data = src.read(length)
+        if len(data) != length:
+            raise ValueError(f"short read on {img_path.name} at offset {offset} (got {len(data)} != {length})")
+        return data
+
+
+def _sync_esp_pinned_raw(
+    *,
+    effective_img: Path,
+    tmp_dir: Path,
+    mode: str,
+    remote_path: str,
+    allow_non_hackios_dir: bool,
+    transport: AdbTransport | None,
+    chunk_size: int,
+    local_sha256: str,
+    local_chunk_hashes: list[str],
+    total_size: int,
+    preflight: dict[str, Any],
+    lan_status: dict[str, Any] | None,
+    init_if_missing: bool,
+    recreate_unpinned: bool,
+    probe_remote_in_dry_run: bool,
+    backup_img: Path | None,
+    snapshot_changed_chunks: bool,
+    pinalloc_bin: str,
+    userdata_dev: str,
+) -> dict[str, Any]:
+    """Raw userdata backend bypassing Android dm-default-key using F2FS pinned contiguous extents."""
+    global BOUNDS
+    validate_pinned_raw_target(remote_path, allow_non_hackios_dir=allow_non_hackios_dir)
+    validate_userdata_block_device(userdata_dev)
+    _validate_safe_android_path(pinalloc_bin, "pinalloc_bin")
+    if total_size <= 0 or (total_size % MIB) != 0:
+        raise ValueError(f"PINNED_RAW_ALIGNMENT: total_size {total_size} must be positive and 1 MiB aligned")
+    if chunk_size < MIB or (chunk_size % MIB) != 0 or (total_size % chunk_size) != 0:
+        raise ValueError(
+            f"PINNED_RAW_ALIGNMENT: chunk_size {chunk_size} must be >= 1 MiB, 1 MiB aligned, "
+            f"and evenly divide total_size {total_size}"
+        )
+
+    num_chunks = len(local_chunk_hashes)
+
+    if mode == "dry-run":
+        result: dict[str, Any] = {
+            "ok": True,
+            "mode": "dry-run",
+            "storage_backend": "pinned-raw",
+            "writes_performed": False,
+            "remote_path": remote_path,
+            "userdata_dev": userdata_dev,
+            "local_size_bytes": total_size,
+            "local_sha256": local_sha256,
+            "total_chunks": num_chunks,
+            "chunk_size_bytes": chunk_size,
+            "preflight": preflight,
+        }
+        if lan_status is not None:
+            result["lan_status"] = lan_status
+        if probe_remote_in_dry_run and transport is not None:
+            pin_info = transport.pinalloc_map(remote_path, pinalloc_bin=pinalloc_bin)
+            result["pinalloc"] = pin_info
+            if pin_info["exists"]:
+                try:
+                    phys0, phys_end = validate_pinned_contiguous_extents(pin_info, total_size)
+                except ValueError as exc:
+                    result["pinned"] = False
+                    result["pinned_warning"] = str(exc)
+                else:
+                    BOUNDS = (phys0, phys_end)
+                    try:
+                        rem_hashes = transport.raw_chunk_hashes(
+                            userdata_dev,
+                            phys0,
+                            total_size,
+                            bounds=(phys0, phys_end),
+                            chunk_size=chunk_size,
+                        )
+                    finally:
+                        BOUNDS = None
+                    changed = [i for i in range(num_chunks) if rem_hashes[i] != local_chunk_hashes[i]]
+                    result["userdata_phys_offset_bytes"] = phys0
+                    result["userdata_length_bytes"] = total_size
+                    result["pinned"] = True
+                    result["planned_changed_chunks"] = changed
+                    result["planned_changed_count"] = len(changed)
+            else:
+                result["pinned"] = False
+                result["planned_changed_chunks"] = list(range(num_chunks))
+                result["planned_changed_count"] = num_chunks
+        return result
+
+    # mode == "sync"
+    if transport is None:
+        transport = AdbTransport()
+
+    if backup_img is not None:
+        if backup_img.is_symlink() or not backup_img.is_file():
+            raise ValueError(f"backup image not found or symlink: {backup_img}")
+        if backup_img.stat().st_size != total_size:
+            raise ValueError(
+                f"backup image size {backup_img.stat().st_size} != local image size {total_size}"
+            )
+
+    pin_before = transport.pinalloc_map(remote_path, pinalloc_bin=pinalloc_bin)
+    created = False
+    if not pin_before["exists"]:
+        if not init_if_missing:
+            raise ValueError(
+                f"remote {remote_path} does not exist and --no-init-if-missing was specified"
+            )
+        pin_before = transport.pinalloc_create(
+            remote_path,
+            total_size,
+            recreate_unpinned=False,
+            pinalloc_bin=pinalloc_bin,
+            allow_non_hackios_dir=allow_non_hackios_dir,
+        )
+        created = True
+    else:
+        try:
+            validate_pinned_contiguous_extents(pin_before, total_size)
+        except ValueError:
+            if not recreate_unpinned:
+                raise
+            pin_before = transport.pinalloc_create(
+                remote_path,
+                total_size,
+                recreate_unpinned=True,
+                pinalloc_bin=pinalloc_bin,
+                allow_non_hackios_dir=allow_non_hackios_dir,
+            )
+            created = True
+
+    phys0, phys_end = validate_pinned_contiguous_extents(pin_before, total_size)
+    bounds = (phys0, phys_end)
+    BOUNDS = bounds
+    chunk_backups: dict[int, Path] = {}
+    written_indices: list[int] = []
+    transferred_bytes = 0
+    try:
+        # Always scan raw userdata chunks (even right after pinalloc create, because fallocated raw
+        # flash blocks may retain non-zero stale data below dm-default-key).
+        remote_hashes = transport.raw_chunk_hashes(
+            userdata_dev,
+            phys0,
+            total_size,
+            bounds=bounds,
+            chunk_size=chunk_size,
+        )
+        changed_indices = [i for i in range(num_chunks) if remote_hashes[i] != local_chunk_hashes[i]]
+
+        if not created and changed_indices and backup_img is None and snapshot_changed_chunks:
+            for idx in changed_indices:
+                bk_path = tmp_dir / f"raw-backup-chunk-{idx}.bin"
+                transport.raw_read_chunk(
+                    userdata_dev,
+                    phys0 + idx * chunk_size,
+                    chunk_size,
+                    bk_path,
+                    bounds=bounds,
+                )
+                chunk_backups[idx] = bk_path
+
+        def _rollback_raw(indices: Sequence[int]) -> bool:
+            if not indices or (backup_img is None and not chunk_backups):
+                return False
+            for r_idx in indices:
+                if backup_img is not None:
+                    rb_bytes = _read_chunk_bytes(backup_img, r_idx * chunk_size, chunk_size)
+                elif r_idx in chunk_backups:
+                    rb_bytes = chunk_backups[r_idx].read_bytes()
+                else:
+                    continue
+                transport.raw_write_chunk(
+                    userdata_dev,
+                    phys0 + r_idx * chunk_size,
+                    rb_bytes,
+                    bounds=bounds,
+                    label=f"rollback-chunk[{r_idx}]",
+                    verify_readback=False,
+                )
+            return True
+
+        try:
+            for idx in changed_indices:
+                chunk_bytes_data = _read_chunk_bytes(effective_img, idx * chunk_size, chunk_size)
+                transport.raw_write_chunk(
+                    userdata_dev,
+                    phys0 + idx * chunk_size,
+                    chunk_bytes_data,
+                    bounds=bounds,
+                    label=f"chunk[{idx}]",
+                    verify_readback=True,
+                )
+                written_indices.append(idx)
+                transferred_bytes += chunk_size
+        except ValueError as exc:
+            if "RAW_CHUNK_READBACK_MISMATCH" in str(exc):
+                rb_targets = list(written_indices)
+                if idx not in rb_targets:
+                    rb_targets.append(idx)
+                rolled_back = _rollback_raw(rb_targets)
+                raise ValueError(f"{exc} (rolled_back={rolled_back})") from None
+            raise
+
+        pin_after = transport.pinalloc_map(remote_path, pinalloc_bin=pinalloc_bin)
+        if not pin_after["exists"]:
+            raise RuntimeError(f"PINNED_RAW_MISSING_AFTER_SYNC: {remote_path} disappeared")
+        phys0_after, phys_end_after = validate_pinned_contiguous_extents(pin_after, total_size)
+        if (phys0_after, phys_end_after) != bounds:
+            raise RuntimeError(
+                f"PINNED_RAW_EXTENT_DRIFT: extent moved [{phys0:#x},{phys_end:#x}) -> "
+                f"[{phys0_after:#x},{phys_end_after:#x})"
+            )
+
+        remote_sha256 = transport.raw_region_sha256(userdata_dev, phys0, total_size, bounds=bounds)
+        if remote_sha256 != local_sha256:
+            rolled_back = _rollback_raw(changed_indices)
+            raise ValueError(
+                f"REMOTE_SHA256_MISMATCH on {remote_path} ({userdata_dev}@{phys0:#x}): "
+                f"remote={remote_sha256} != local={local_sha256} (rolled_back={rolled_back})"
+            )
+    finally:
+        BOUNDS = None
+
+    out: dict[str, Any] = {
+        "ok": True,
+        "mode": "sync",
+        "storage_backend": "pinned-raw",
+        "writes_performed": bool(changed_indices or created),
+        "created": created,
+        "remote_path": remote_path,
+        "userdata_dev": userdata_dev,
+        "userdata_phys_offset_bytes": phys0,
+        "userdata_length_bytes": total_size,
+        "pinned": True,
+        "local_size_bytes": total_size,
+        "local_sha256": local_sha256,
+        "remote_sha256": remote_sha256,
+        "total_chunks": num_chunks,
+        "changed_chunks": changed_indices,
+        "changed_chunk_count": len(changed_indices),
+        "skipped_chunk_count": num_chunks - len(changed_indices),
+        "transferred_bytes": transferred_bytes,
+        "pinalloc_before": pin_before,
+        "pinalloc_after": pin_after,
+        "preflight": preflight,
+    }
+    if lan_status is not None:
+        out["lan_status"] = lan_status
+    return out
+
+
 def sync_esp_image(
     *,
     img_path: Path | None = None,
     esp_dir: Path | None = None,
     fat_size_mib: int = 256,
     mode: str = "dry-run",
+    storage_backend: str = "vfs",
     remote_path: str = DEFAULT_REMOTE_ESP_PATH,
     allow_non_hackios_dir: bool = False,
     transport: AdbTransport | None = None,
@@ -462,6 +1097,9 @@ def sync_esp_image(
     strict_macho: bool = True,
     allow_attended: bool = False,
     init_if_missing: bool = True,
+    recreate_unpinned: bool = False,
+    pinalloc_bin: str = DEFAULT_PINALLOC_BIN,
+    userdata_dev: str = DEFAULT_USERDATA_DEV,
     probe_remote_in_dry_run: bool = False,
     probe_host: str | None = None,
     lan_rescue_port: int = DEFAULT_LAN_RESCUE_PORT,
@@ -474,9 +1112,13 @@ def sync_esp_image(
     """Validate and optionally sync esp.img in-place with Pinned Extent protection."""
     if mode not in ("dry-run", "sync"):
         raise ValueError(f"invalid mode {mode!r}; expected 'dry-run' or 'sync'")
+    if storage_backend not in ("vfs", "pinned-raw"):
+        raise ValueError(f"invalid storage_backend {storage_backend!r}; expected 'vfs' or 'pinned-raw'")
     if (img_path is None) == (esp_dir is None):
         raise ValueError("specify exactly one of --img or --esp-dir")
     validate_remote_target_path(remote_path, allow_non_hackios_dir=allow_non_hackios_dir)
+    if storage_backend == "pinned-raw":
+        validate_pinned_raw_target(remote_path, allow_non_hackios_dir=allow_non_hackios_dir)
 
     with tempfile.TemporaryDirectory(prefix="zizhan-esp-sync-") as td:
         tmp_dir = Path(td)
@@ -512,6 +1154,29 @@ def sync_esp_image(
                 lan_rescue_port=lan_rescue_port,
                 ipados_debug_port=ipados_debug_port,
                 token=lan_token,
+            )
+
+        if storage_backend == "pinned-raw":
+            return _sync_esp_pinned_raw(
+                effective_img=effective_img,
+                tmp_dir=tmp_dir,
+                mode=mode,
+                remote_path=remote_path,
+                allow_non_hackios_dir=allow_non_hackios_dir,
+                transport=transport,
+                chunk_size=chunk_size,
+                local_sha256=local_sha256,
+                local_chunk_hashes=local_chunk_hashes,
+                total_size=total_size,
+                preflight=preflight,
+                lan_status=lan_status,
+                init_if_missing=init_if_missing,
+                recreate_unpinned=recreate_unpinned,
+                probe_remote_in_dry_run=probe_remote_in_dry_run,
+                backup_img=backup_img,
+                snapshot_changed_chunks=snapshot_changed_chunks,
+                pinalloc_bin=pinalloc_bin,
+                userdata_dev=userdata_dev,
             )
 
         if mode == "dry-run":
@@ -680,13 +1345,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     src_group.add_argument("--esp-dir", type=Path, help="Path to staged EFI/UniXNU directory (auto-packed to FAT32)")
 
     ap.add_argument("--mode", choices=("dry-run", "sync"), default="dry-run")
+    ap.add_argument("--storage-backend", choices=("vfs", "pinned-raw"), default="vfs")
+    ap.add_argument("--recreate-unpinned", action="store_true",
+                    help="Under pinned-raw, recreate /data/hackios/esp.img if existing file is unpinned or fragmented")
+    ap.add_argument("--pinalloc-bin", default=DEFAULT_PINALLOC_BIN)
+    ap.add_argument("--userdata-dev", default=DEFAULT_USERDATA_DEV)
     ap.add_argument("--transport", choices=("adb",), default="adb")
     ap.add_argument("-s", "--serial", default=None, help="ADB device serial or wireless host:5555")
     ap.add_argument("--adb-bin", default="adb")
     ap.add_argument("--no-su", action="store_true", help="Run adb shell commands without su -c wrapper")
     ap.add_argument("--remote-path", default=DEFAULT_REMOTE_ESP_PATH)
     ap.add_argument("--fat-size-mib", type=int, default=256)
-    ap.add_argument("--chunk-bytes", type=int, default=DEFAULT_CHUNK_BYTES)
+    ap.add_argument("--chunk-bytes", "--chunk-size", dest="chunk_bytes", type=int, default=DEFAULT_CHUNK_BYTES)
     ap.add_argument("--no-strict-macho", action="store_true")
     ap.add_argument("--allow-attended", action="store_true", help="Requires ZIZHAN_USER_PRESENT=yes")
     ap.add_argument("--no-init-if-missing", action="store_true")
@@ -709,12 +1379,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             esp_dir=args.esp_dir,
             fat_size_mib=args.fat_size_mib,
             mode=args.mode,
+            storage_backend=args.storage_backend,
             remote_path=args.remote_path,
             transport=transport,
             chunk_size=args.chunk_bytes,
             strict_macho=not args.no_strict_macho,
             allow_attended=args.allow_attended,
             init_if_missing=not args.no_init_if_missing,
+            recreate_unpinned=args.recreate_unpinned,
+            pinalloc_bin=args.pinalloc_bin,
+            userdata_dev=args.userdata_dev,
             probe_remote_in_dry_run=args.probe_remote,
             probe_host=args.probe_host,
             lan_rescue_port=args.lan_rescue_port,

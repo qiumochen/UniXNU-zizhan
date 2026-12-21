@@ -84,6 +84,7 @@ def main(argv=None):
         "fastbootd-rescue.py",
         "reboot-to-ipados.py",
         "build-m4-dualboot.py",
+        "build-m4-slice-shell.py",
         "run-wave-outer-o2.py",
         "run-wave-outer-o3.py",
         "run-wave-o2-soak.py",
@@ -116,6 +117,7 @@ def main(argv=None):
         "run-wave-cc30-stress.py",
         "run-wave-audio30-safari12.py",
         "run-wave-core5-perf-bench.py",
+        "run-wave-apps-deep-net10.py",
     ):
         suites.append(host_check_runner.SuiteSpec(name=daily02_name, cmd=(sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)), timeout=120.0))
     suites.append(host_check_runner.SuiteSpec(name="check-infra-app-host.py", cmd=(sys.executable, str(ROOT / "tools/zizhan/mac/check-infra-app-host.py")), timeout=180.0))

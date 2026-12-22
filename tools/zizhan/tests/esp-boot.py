@@ -474,6 +474,9 @@ class EspBootTests(unittest.TestCase):
                     self.assertNotIn("fastboot", cmd)
                     return subprocess.CompletedProcess(cmd, 0, stdout="rebooting -> android\n", stderr="")
                 if any("wait-android.py" in c for c in cmd):
+                    self.assertIn("--timeout", cmd)
+                    self.assertEqual(cmd[cmd.index("--timeout") + 1], "260.0")
+                    self.assertGreaterEqual(timeout, 305.0)
                     return subprocess.CompletedProcess(
                         cmd,
                         0,
@@ -933,6 +936,46 @@ class EspBootTests(unittest.TestCase):
                 env={},
             )
             self.assertEqual(rc_bad, self.mod.RC_GUARD_REFUSED)
+
+    def test_16_return_android_default_timeout_260s_and_subprocess_margin(self) -> None:
+        self.assertEqual(self.mod.DEFAULT_RETURN_ANDROID_TIMEOUT_S, 260.0)
+        parsed_default = self.mod.build_parser().parse_args(["return-android"])
+        self.assertEqual(parsed_default.wait_android_timeout_s, 260.0)
+
+        with tempfile.TemporaryDirectory(prefix="esp-boot-t16-") as td:
+            base = Path(td)
+            seen_wait: list[tuple[list[str], float]] = []
+
+            def fake_run(cmd, *, timeout=120.0, env=None):
+                if any("zctl.py" in c for c in cmd):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="rebooting -> android\n", stderr="")
+                if any("wait-android.py" in c for c in cmd):
+                    seen_wait.append((list(cmd), float(timeout)))
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout="WAIT_ANDROID: PASS attempts=60 elapsed=220.4 reason=boot_completed=1\n", stderr=""
+                    )
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            rc1, _, err1 = self._run_cli(
+                ["return-android", "--evidence-out", str(base / "ret-default.json")],
+                run_cmd=fake_run,
+                env={},
+            )
+            self.assertEqual(rc1, 0, err1)
+            rc2, _, err2 = self._run_cli(
+                ["return-android", "--menu-grace-s", "15", "--evidence-out", str(base / "ret-grace.json")],
+                run_cmd=fake_run,
+                env={},
+            )
+            self.assertEqual(rc2, 0, err2)
+            self.assertEqual(len(seen_wait), 2)
+            cmd_def, to_def = seen_wait[0]
+            self.assertEqual(cmd_def[cmd_def.index("--timeout") + 1], "260.0")
+            self.assertEqual(to_def, 305.0)
+            cmd_gr, to_gr = seen_wait[1]
+            self.assertEqual(cmd_gr[cmd_gr.index("--timeout") + 1], "260.0")
+            self.assertEqual(cmd_gr[cmd_gr.index("--menu-grace-s") + 1], "15.0")
+            self.assertEqual(to_gr, 320.0)
 
 
 if __name__ == "__main__":

@@ -509,6 +509,8 @@ class TestRunWavePhotosEdit(unittest.TestCase):
                     )
                 if "esp-boot.py" in joined and "return-android" in joined:
                     self.assertTrue((out_dir / "klog-photos-edit.txt").is_file())
+                    self.assertIn("--wait-android-timeout-s", cmd)
+                    self.assertEqual(cmd[cmd.index("--wait-android-timeout-s") + 1], "260.0")
                     return SimpleNamespace(returncode=0, stdout=json.dumps({"status": "PASS"}), stderr="")
                 raise AssertionError(f"unexpected ABL command under esp-boot: {cmd}")
 
@@ -905,6 +907,205 @@ class TestRunWavePhotosEdit(unittest.TestCase):
             self.assertFalse(rep_stuck["photos_edit_verdict"]["ok"])
             self.assertFalse(rep_stuck["steps"]["step3_edit_crop_rotate_save"]["edit_entered_ok"])
             self.assertFalse(rep_stuck["steps"]["step3_edit_crop_rotate_save"]["ok"])
+
+    def test_13_grid_return_cy_constraint_unlock_gate_and_dark_ui_nonblack(self) -> None:
+        mod = _load_mod()
+        blue = (15, 125, 245)
+        white = (240, 240, 240)
+        yellow = (245, 200, 15)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # 13a. pick_bright_photo_grid_cell enforces default cy <= int(h * 0.62)
+            #      (avoids Featured/sidebar card at y=[700..920] while picking grid photo at y=[380..480]).
+            cy_only_high = root / "cy_only_high.png"
+            _make_canvas_png(
+                cy_only_high,
+                1080,
+                958,
+                [
+                    (260, 760, 380, 920, (220, 210, 195)),
+                    (260, 760, 320, 840, (40, 45, 50)),
+                ],
+            )
+            res_high = mod.pick_bright_photo_grid_cell(cy_only_high)
+            self.assertFalse(res_high["found"], res_high)
+
+            cy_both = root / "cy_both.png"
+            _make_canvas_png(
+                cy_both,
+                1080,
+                958,
+                [
+                    (260, 760, 380, 920, (250, 250, 250)),
+                    (260, 760, 320, 840, (20, 20, 20)),
+                    (555, 405, 645, 495, (215, 205, 190)),
+                    (555, 405, 600, 450, (55, 60, 65)),
+                ],
+            )
+            res_both = mod.pick_bright_photo_grid_cell(cy_both)
+            self.assertTrue(res_both["found"], res_both)
+            self.assertLessEqual(res_both["cy"], int(958 * 0.62))
+            self.assertTrue(555 <= res_both["cx"] <= 645 and 405 <= res_both["cy"] <= 495, res_both)
+
+            # 13b. detect_recently_deleted_unlock_button locates blue '查看相簿' button on dark gate,
+            #      and ignores bright pages or pure black pages.
+            rd_locked_p = root / "rd_locked.png"
+            _make_canvas_png(
+                rd_locked_p,
+                1080,
+                958,
+                [
+                    (520, 420, 560, 540, (235, 235, 235)),  # white lock title glyphs
+                    (612, 452, 626, 512, (12, 128, 248)),   # blue '查看相簿' button around (619, 482)
+                ],
+            )
+            det_locked = mod.detect_recently_deleted_unlock_button(rd_locked_p)
+            self.assertTrue(det_locked["detected"], det_locked)
+            self.assertTrue(612 <= det_locked["cx"] <= 626, det_locked)
+            self.assertTrue(452 <= det_locked["cy"] <= 512, det_locked)
+            self.assertLess(det_locked["mean_luma"], 25.0)
+
+            rd_bright_p = root / "rd_bright.png"
+            _make_canvas_png(
+                rd_bright_p,
+                1080,
+                958,
+                [
+                    (0, 0, 1080, 958, (90, 95, 100)),
+                    (612, 452, 626, 512, (12, 128, 248)),
+                ],
+            )
+            self.assertFalse(mod.detect_recently_deleted_unlock_button(rd_bright_p)["detected"])
+
+            rd_black_p = root / "rd_black.png"
+            _make_png(rd_black_p, 1080, 958, (0, 0, 0))
+            self.assertFalse(mod.detect_recently_deleted_unlock_button(rd_black_p)["detected"])
+
+            # 13c. analyze_png accepts legitimate dark-UI screens with bright glyphs (mean_luma < 2.0,
+            #      max_luma >= 180, bright_80_ratio >= 0.0008, bright_80_est_px >= 400) while strictly
+            #      rejecting dead black / dim / tiny-speck screens.
+            dark_ui_p = root / "dark_ui.png"
+            _make_canvas_png(
+                dark_ui_p,
+                1080,
+                958,
+                [
+                    (520, 420, 550, 500, (240, 240, 240)),  # 30x80 = 2400 bright px -> mean_luma ~ 0.56
+                    (612, 452, 626, 512, (12, 128, 248)),   # 14x60 = 840 blue px
+                ],
+            )
+            a_dark_ui = mod.analyze_png(dark_ui_p)
+            self.assertTrue(a_dark_ui["ok"], a_dark_ui)
+            self.assertTrue(a_dark_ui["dark_ui_nonblack"], a_dark_ui)
+            self.assertLess(a_dark_ui["mean_luma"], 2.0)
+            self.assertGreaterEqual(a_dark_ui["max_luma"], 180.0)
+
+            dead_dim_p = root / "dead_dim.png"
+            _make_png(dead_dim_p, 1080, 958, (10, 10, 10))
+            self.assertFalse(mod.analyze_png(dead_dim_p)["ok"])
+
+            dead_black_p = root / "dead_black.png"
+            _make_png(dead_black_p, 1080, 958, (0, 0, 0))
+            self.assertFalse(mod.analyze_png(dead_black_p)["ok"])
+
+            dead_speck_p = root / "dead_speck.png"
+            _make_canvas_png(dead_speck_p, 1080, 958, [(10, 10, 20, 20, (255, 255, 255))])
+            self.assertFalse(mod.analyze_png(dead_speck_p)["ok"])
+
+            # 13d. End-to-end session verifies Step 1 reverse scroll-back (01b), launch fallback when
+            #      01b lacks a bright photo, and Step 4 auto-unlock of Recently Deleted blue gate.
+            zctl_calls: list[tuple[str, ...]] = []
+            rd_unlocked = [False]
+            single_p = root / "single_13d.png"
+            _make_canvas_png(
+                single_p,
+                1080,
+                958,
+                [
+                    (200, 200, 800, 750, (130, 145, 160)),
+                    (1012, 327, 1035, 346, blue),
+                    (1016, 418, 1034, 439, blue),
+                    (1014, 468, 1035, 489, blue),
+                    (1015, 518, 1034, 539, blue),
+                    (1012, 611, 1036, 630, blue),
+                ],
+            )
+            edit_p = root / "edit_13d.png"
+            _make_canvas_png(
+                edit_p,
+                1080,
+                958,
+                [
+                    (160, 160, 840, 780, (175, 130, 95)),
+                    (984, 360, 1004, 380, white),
+                    (984, 470, 1004, 490, white),
+                    (984, 580, 1004, 600, white),
+                    (40, 895, 56, 915, white),
+                    (40, 845, 56, 865, white),
+                    (36, 26, 62, 86, yellow),
+                ],
+            )
+
+            def _fake_zctl_13d(host: str, *zargs: str, timeout: float = 30.0):
+                zctl_calls.append(tuple(zargs))
+                cmd = zargs[0]
+                if cmd == "tap":
+                    tx, ty = int(zargs[1]), int(zargs[2])
+                    if 605 <= tx <= 635 and 450 <= ty <= 515:
+                        rd_unlocked[0] = True
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "shot":
+                    out_p = Path(zargs[zargs.index("-o") + 1])
+                    nm = out_p.name
+                    if nm == "00-photos-launch.png":
+                        out_p.write_bytes(cy_both.read_bytes())
+                    elif nm in ("01-photos-grid-scrolled.png", "01b-photos-grid-returned.png"):
+                        # Simulate dim/unreturned 01b with bright card only at y>0.62*h -> forces launch fallback
+                        out_p.write_bytes(cy_only_high.read_bytes())
+                    elif nm in ("02a-photo-single.png", "02b-photo-zoomed.png", "02c-photo-zoom-restored.png", "03d-photo-edit-saved.png"):
+                        out_p.write_bytes(single_p.read_bytes())
+                    elif nm in ("03a-photo-edit-mode.png", "03b-photo-edit-crop.png", "03c-photo-edit-rotated.png"):
+                        out_p.write_bytes(edit_p.read_bytes())
+                    elif nm == "04c-recently-deleted.png":
+                        if not rd_unlocked[0]:
+                            out_p.write_bytes(rd_locked_p.read_bytes())
+                        else:
+                            out_p.write_bytes(dark_ui_p.read_bytes())
+                    else:
+                        out_p.write_bytes(dark_ui_p.read_bytes())
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=_healthy_photos_klog(), stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep_13d = mod.run_photos_edit_session(
+                host="127.0.0.1",
+                out_dir=root / "session-13d",
+                zctl_fn=_fake_zctl_13d,
+                ocr_fn=lambda _p: [],
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+            self.assertTrue(rep_13d["photos_edit_verdict"]["ok"], rep_13d["photos_edit_verdict"])
+            self.assertTrue(rep_13d["steps"]["step1_grid_scroll"]["returned_shot_ok"])
+            self.assertTrue(any(s["name"] == "01b-photos-grid-returned.png" for s in rep_13d["shots"]))
+            ret_swipes = [
+                c for c in zctl_calls
+                if c == ("swipe", "220", "320", "820", "320", "--from-shot-scale", "2", "--ms", "180")
+            ]
+            self.assertEqual(len(ret_swipes), 2)
+            s2 = rep_13d["steps"]["step2_zoom_restore"]
+            self.assertEqual(s2["grid_cell_source"], "launch_fallback")
+            self.assertTrue(555 <= s2["grid_cell_xy"][0] <= 645 and 405 <= s2["grid_cell_xy"][1] <= 495, s2)
+            s4 = rep_13d["steps"]["step4_delete_and_recover"]
+            self.assertTrue(s4["recently_deleted_gate_unlocked"])
+            self.assertTrue(rd_unlocked[0])
+            self.assertIsNotNone(s4["recently_deleted_unlock_xy"])
+            self.assertTrue(612 <= s4["recently_deleted_unlock_xy"][0] <= 626, s4)
+            self.assertTrue(452 <= s4["recently_deleted_unlock_xy"][1] <= 512, s4)
 
 
 if __name__ == "__main__":

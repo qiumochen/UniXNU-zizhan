@@ -62,6 +62,7 @@ MIN_UNATTENDED_AUTORESET_S = 180
 DEFAULT_FAT_SIZE_MIB = 256
 MAX_DUAL_SLOT_ESP_BYTES = 240 * 1024 * 1024
 DEFAULT_STAGE2_TIMEOUT_S = 1
+DEFAULT_RETURN_ANDROID_TIMEOUT_S = 260.0
 DEFAULT_CANDIDATE_SLOT_ID = "pong-xnu"
 DEFAULT_REMOTE_ESP_PATH = "/data/hackios/esp.img"
 DEFAULT_REMOTE_REBOOT_SCRIPT = "/data/local/tmp/reboot-to-ipados.sh"
@@ -1367,7 +1368,7 @@ def run_return_android(
             wa_cmd.extend(["--max-uptime", str(args.max_uptime)])
         wa_res = run_cmd(
             wa_cmd,
-            timeout=args.wait_android_timeout_s + args.menu_grace_s + 30.0,
+            timeout=args.wait_android_timeout_s + args.menu_grace_s + 45.0,
             env=env,
         )
         if wa_res.returncode != 0:
@@ -1598,7 +1599,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--zizhan-src", type=Path, default=None)
     p_ret.add_argument("--debugd-host", default=None)
     p_ret.add_argument("--adb-bin", default="adb")
-    p_ret.add_argument("--wait-android-timeout-s", type=float, default=120.0)
+    p_ret.add_argument("--wait-android-timeout-s", type=float, default=DEFAULT_RETURN_ANDROID_TIMEOUT_S)
     p_ret.add_argument("--menu-grace-s", type=float, default=0.0)
     p_ret.add_argument("--max-uptime", type=float, default=None)
     p_ret.add_argument("--reboot-timeout-s", type=float, default=20.0)

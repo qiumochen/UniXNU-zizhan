@@ -54,6 +54,8 @@ MIN_REDLINE_CATEGORIES = 13
 #     top bar x=43 -> more=(43,21), back=(43,936);
 #     Info popover close 'x' circle (when popover open): center=(96,50) [x=82..110, y=36..65].
 PHOTOS_GRID_CELL_FALLBACK = (595, 370)
+GRID_SCROLL_SWIPE = (820, 320, 220, 320)
+GRID_SCROLL_RETURN_SWIPE = (220, 320, 820, 320)
 PHOTOS_CENTER_FALLBACK = (540, 480)
 PHOTOS_INFO_CLOSE_FALLBACK = (96, 50)
 PHOTOS_BTN_INFO_FALLBACK = (1024, 478)
@@ -286,8 +288,8 @@ def decode_png_rgb(path: Path) -> tuple[int, int, bytes]:
     return width, height, bytes(out)
 
 
-def analyze_png(path: Path, *, luma_thresh: int = 12) -> dict[str, Any]:
-    """Validate PNG readability, dimensions, `mean_luma`, and `nonblack_ratio`."""
+def analyze_png(path: Path, *, luma_thresh: int = 12, min_luma: float = 2.0) -> dict[str, Any]:
+    """Validate PNG readability, dimensions, `mean_luma`, `nonblack_ratio`, and dark-UI glyphs."""
     if not path.is_file():
         return {"path": str(path), "name": path.name, "ok": False, "valid_png": False, "bytes": 0, "error": "missing"}
     raw = path.read_bytes()
@@ -320,6 +322,8 @@ def analyze_png(path: Path, *, luma_thresh: int = 12) -> dict[str, Any]:
     step_y = max(1, h // 180)
     total = 0
     nonblack = 0
+    bright_80 = 0
+    max_luma = 0.0
     luma_sum = 0.0
     for y in range(0, h, step_y):
         row_base = y * w * 3
@@ -328,23 +332,39 @@ def analyze_png(path: Path, *, luma_thresh: int = 12) -> dict[str, Any]:
             r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
             luma = 0.299 * r + 0.587 * g + 0.114 * b
             luma_sum += luma
+            if luma > max_luma:
+                max_luma = luma
+            if luma >= 80.0:
+                bright_80 += 1
             if r >= luma_thresh or g >= luma_thresh or b >= luma_thresh:
                 nonblack += 1
             total += 1
     nonblack_ratio = (nonblack / total) if total > 0 else 0.0
     mean_luma = (luma_sum / total) if total > 0 else 0.0
-    is_nonblack = nonblack_ratio >= 0.01 and mean_luma >= 2.0
+    bright_80_ratio = (bright_80 / total) if total > 0 else 0.0
+    bright_80_est_px = bright_80 * step_x * step_y
+    min_bright_px = min(400, max(16, int(round(w * h * 0.002))))
+    dark_ui_nonblack = (
+        max_luma >= 180.0
+        and bright_80_ratio >= 0.0008
+        and bright_80_est_px >= min_bright_px
+    )
+    is_nonblack = (nonblack_ratio >= 0.01 and mean_luma >= min_luma) or dark_ui_nonblack
     return {
         "path": str(path),
         "name": path.name,
         "ok": is_nonblack,
         "valid_png": True,
         "nonblack": is_nonblack,
+        "dark_ui_nonblack": bool(dark_ui_nonblack),
         "bytes": size,
         "width": w,
         "height": h,
         "mean_luma": round(mean_luma, 3),
+        "max_luma": round(max_luma, 1),
         "nonblack_ratio": round(nonblack_ratio, 4),
+        "bright_80_ratio": round(bright_80_ratio, 5),
+        "bright_80_est_px": int(bright_80_est_px),
         "sha256": sha[:16],
     }
 
@@ -442,10 +462,12 @@ def pick_bright_photo_grid_cell(
     fallback: tuple[int, int] = PHOTOS_GRID_CELL_FALLBACK,
     min_mean_luma: float = 35.0,
     min_nonblack_ratio: float = 0.40,
+    max_cy_ratio: float | None = 0.62,
 ) -> dict[str, Any]:
     """Deterministically pick a bright, high-contrast still-photo cell in the Photos grid.
 
-    Scans the left-side photo grid region (`x in [0.09*w .. 0.598*w]`, `y in [0.02*h .. 0.98*h]`)
+    Scans the left-side photo grid region (`x in [0.09*w .. 0.598*w]`, `y in [0.02*h .. 0.98*h]`,
+    constrained by default to `cy <= int(h * 0.62)` to avoid Featured/Collections/sidebar cards)
     of a `wori=4` (`1080x958`) screenshot using stdlib PNG decoding only. Excludes dark-room
     captures (`mean_luma < 35`), mostly-black tiles with text badges, flat blue UI pills, and
     video thumbnails (when OCR reports a duration badge like `0:04`). Falls back cleanly to
@@ -505,6 +527,7 @@ def pick_bright_photo_grid_cell(
     if last_y >= roi_y0 and (not ys or ys[-1] != last_y):
         ys.append(last_y)
 
+    max_cy = int(h * max_cy_ratio) if max_cy_ratio is not None else None
     px_sx = max(1, cell_w // 18)
     px_sy = max(1, cell_h // 18)
     best_solid: tuple[float, float, float, float, int, int, list[int]] | None = None
@@ -514,6 +537,8 @@ def pick_bright_photo_grid_cell(
     for y0 in ys:
         y1 = min(h, y0 + cell_h)
         cy = (y0 + y1) // 2
+        if max_cy is not None and cy > max_cy:
+            continue
         for x0 in xs:
             x1 = min(w, x0 + cell_w)
             cx = (x0 + x1) // 2
@@ -1020,6 +1045,95 @@ def find_yellow_done_button(png_path: Path) -> tuple[int, int] | None:
     return (int(best["cx"]), int(best["cy"]))
 
 
+def detect_recently_deleted_unlock_button(
+    png_path: Path,
+    *,
+    max_page_mean_luma: float = 25.0,
+    min_blue_px: int | None = None,
+) -> dict[str, Any]:
+    """Detect iPadOS 18 Recently Deleted lock gate's blue '查看相簿' / 'View Album' button.
+
+    Scans `[0.45*w .. 0.72*w] x [0.38*h .. 0.62*h]` for iOS system-blue button pixels
+    (`b >= 140 and (b - r) >= 75`) when the overall page is dark (`mean_luma < 25.0`).
+    Returns shot-space `(cx, cy)` coordinates matching `zctl tap --from-shot-scale 2`.
+    """
+    try:
+        w, h, rgb = decode_png_rgb(Path(png_path))
+    except Exception as exc:
+        return {
+            "detected": False,
+            "xy": None,
+            "cx": None,
+            "cy": None,
+            "blue_px": 0,
+            "mean_luma": 0.0,
+            "error": str(exc),
+        }
+    if w < 64 or h < 64:
+        return {
+            "detected": False,
+            "xy": None,
+            "cx": None,
+            "cy": None,
+            "blue_px": 0,
+            "mean_luma": 0.0,
+        }
+
+    step_x = max(1, w // 180)
+    step_y = max(1, h // 180)
+    total = 0
+    luma_sum = 0.0
+    for y in range(0, h, step_y):
+        row_base = y * w * 3
+        for x in range(0, w, step_x):
+            off = row_base + x * 3
+            luma_sum += 0.299 * rgb[off] + 0.587 * rgb[off + 1] + 0.114 * rgb[off + 2]
+            total += 1
+    page_mean_luma = (luma_sum / total) if total > 0 else 0.0
+
+    roi_x0 = max(0, int(round(w * 0.45)))
+    roi_x1 = min(w, int(round(w * 0.72)))
+    roi_y0 = max(0, int(round(h * 0.38)))
+    roi_y1 = min(h, int(round(h * 0.62)))
+    xs: list[int] = []
+    ys: list[int] = []
+    for y in range(roi_y0, roi_y1):
+        row_base = y * w * 3
+        for x in range(roi_x0, roi_x1):
+            off = row_base + x * 3
+            r = rgb[off]
+            b = rgb[off + 2]
+            if b >= 140 and (b - r) >= 75:
+                xs.append(x)
+                ys.append(y)
+
+    scale = min(w / 1080.0, h / 958.0)
+    eff_min_px = int(min_blue_px) if min_blue_px is not None else max(12, int(round(40 * scale * scale)))
+    if page_mean_luma >= max_page_mean_luma or len(xs) < eff_min_px:
+        return {
+            "detected": False,
+            "xy": None,
+            "cx": None,
+            "cy": None,
+            "blue_px": len(xs),
+            "mean_luma": round(page_mean_luma, 3),
+        }
+
+    xs.sort()
+    ys.sort()
+    cx = xs[len(xs) // 2]
+    cy = ys[len(ys) // 2]
+    return {
+        "detected": True,
+        "xy": [cx, cy],
+        "cx": cx,
+        "cy": cy,
+        "blue_px": len(xs),
+        "bbox": [xs[0], ys[0], xs[-1], ys[-1]],
+        "mean_luma": round(page_mean_luma, 3),
+    }
+
+
 def find_ocr_target(
     items: list[dict[str, Any]],
     keywords: tuple[str, ...] | list[str],
@@ -1376,29 +1490,56 @@ def run_photos_edit_session(
     # Step 1: Photos grid rapid vertical scroll along wori=4 vertical x-axis at y=320 (inside grid)
     s1_rcs = [
         _rc(r_open),
-        _swipe(820, 320, 220, 320, ms=180),
-        _swipe(220, 320, 820, 320, ms=140),
-        _swipe(220, 320, 820, 320, ms=140),
+        _swipe(*GRID_SCROLL_SWIPE, ms=180),
+        _swipe(*GRID_SCROLL_RETURN_SWIPE, ms=140),
+        _swipe(*GRID_SCROLL_RETURN_SWIPE, ms=140),
         _swipe(760, 320, 260, 320, ms=160),
     ]
     _slp(1.5)
     p_scrolled, sh_scrolled, ocr_scrolled = _cap("01-photos-grid-scrolled.png", run_ocr=True)
+    grid_diff = compare_png_diff(p_launch, p_scrolled)
+    # Scroll back up from Collections/Featured to the top photo library grid (2 reverse swipes)
+    s1_rcs.append(_swipe(*GRID_SCROLL_RETURN_SWIPE, ms=180))
+    _slp(0.35)
+    s1_rcs.append(_swipe(*GRID_SCROLL_RETURN_SWIPE, ms=180))
+    _slp(1.2)
+    p_returned, sh_returned, ocr_returned = _cap("01b-photos-grid-returned.png", run_ocr=True)
     steps["step1_grid_scroll"] = {
-        "ok": all(rc == 0 for rc in s1_rcs) and bool(sh_launch.get("ok")) and bool(sh_scrolled.get("ok")),
+        "ok": (
+            all(rc == 0 for rc in s1_rcs)
+            and bool(sh_launch.get("ok"))
+            and bool(sh_scrolled.get("ok"))
+            and bool(sh_returned.get("ok"))
+        ),
         "command_rcs": s1_rcs,
         "launch_shot_ok": bool(sh_launch.get("ok")),
         "scrolled_shot_ok": bool(sh_scrolled.get("ok")),
-        "grid_diff": compare_png_diff(p_launch, p_scrolled),
+        "returned_shot_ok": bool(sh_returned.get("ok")),
+        "grid_diff": grid_diff,
+        "return_diff": compare_png_diff(p_scrolled, p_returned),
     }
 
     # Step 2: Pick bright high-contrast still photo -> open -> dismiss any Info popover -> zoom -> pan -> restore 1x
     s2_rcs: list[int] = []
     info_popover_dismissed = False
-    grid_pick = pick_bright_photo_grid_cell(p_scrolled, ocr_items=ocr_scrolled)
-    if not grid_pick.get("found") and sh_launch.get("valid_png"):
-        launch_pick = pick_bright_photo_grid_cell(p_launch, ocr_items=ocr_launch)
-        if launch_pick.get("found"):
+    grid_pick = pick_bright_photo_grid_cell(p_returned, ocr_items=ocr_returned)
+    grid_cell_source = "returned_grid" if grid_pick.get("found") else "fallback"
+    launch_pick = (
+        pick_bright_photo_grid_cell(p_launch, ocr_items=ocr_launch)
+        if sh_launch.get("valid_png")
+        else {"found": False}
+    )
+    if launch_pick.get("found"):
+        if not grid_pick.get("found"):
             grid_pick = launch_pick
+            grid_cell_source = "launch_fallback"
+        elif (
+            (float(grid_pick.get("score", 0.0)) < 70.0 or float(grid_pick.get("mean_luma", 0.0)) < 80.0)
+            and float(launch_pick.get("score", 0.0)) >= float(grid_pick.get("score", 0.0)) + 20.0
+            and float(launch_pick.get("mean_luma", 0.0)) >= 90.0
+        ):
+            grid_pick = launch_pick
+            grid_cell_source = "launch_higher_score_fallback"
     grid_cell_xy = (int(grid_pick["cx"]), int(grid_pick["cy"]))
     s2_rcs.append(_tap(*grid_cell_xy))
     _slp(1.8)
@@ -1447,6 +1588,7 @@ def run_photos_edit_session(
         ),
         "command_rcs": s2_rcs,
         "grid_cell_xy": list(grid_cell_xy),
+        "grid_cell_source": grid_cell_source,
         "grid_cell_pick": grid_pick,
         "info_popover_dismissed": info_popover_dismissed,
         "single_vs_zoomed_diff": compare_png_diff(p_single, p_zoomed),
@@ -1661,7 +1803,25 @@ def run_photos_edit_session(
     rd_xy = (int(rd_btn["cx"]), int(rd_btn["cy"])) if rd_btn else PHOTOS_RD_FALLBACK
     s4_rcs.append(_tap(*rd_xy))
     _slp(2.0)
-    _, sh_rd, ocr_rd = _cap("04c-recently-deleted.png", run_ocr=True)
+    p_rd, sh_rd, ocr_rd = _cap("04c-recently-deleted.png", run_ocr=True)
+    recently_deleted_gate_unlocked = False
+    rd_unlock_det = (
+        detect_recently_deleted_unlock_button(p_rd)
+        if sh_rd.get("valid_png")
+        else {"detected": False, "xy": None, "cx": None, "cy": None, "blue_px": 0, "mean_luma": 0.0}
+    )
+    rd_unlock_xy: tuple[int, int] | None = None
+    if rd_unlock_det.get("detected") and rd_unlock_det.get("xy"):
+        rd_unlock_xy = (int(rd_unlock_det["cx"]), int(rd_unlock_det["cy"]))
+    else:
+        ocr_view_album = find_ocr_target(ocr_rd, ("查看相簿", "View Album"))
+        if ocr_view_album is not None and float(sh_rd.get("mean_luma", 100.0)) < 25.0:
+            rd_unlock_xy = (int(ocr_view_album["cx"]), int(ocr_view_album["cy"]))
+    if rd_unlock_xy is not None:
+        s4_rcs.append(_tap(*rd_unlock_xy))
+        _slp(1.5)
+        p_rd, sh_rd, ocr_rd = _cap("04c-recently-deleted.png", run_ocr=True)
+        recently_deleted_gate_unlocked = True
 
     sel_btn = find_ocr_target(ocr_rd, ("选择", "Select"))
     sel_xy = (int(sel_btn["cx"]), int(sel_btn["cy"])) if sel_btn else PHOTOS_BTN_SELECT_FALLBACK
@@ -1695,6 +1855,9 @@ def run_photos_edit_session(
         "duplicated_copy": duplicated,
         "trash_xy": list(trash_xy),
         "recently_deleted_xy": list(rd_xy),
+        "recently_deleted_gate_unlocked": recently_deleted_gate_unlocked,
+        "recently_deleted_unlock_xy": list(rd_unlock_xy) if rd_unlock_xy is not None else None,
+        "recently_deleted_unlock_detect": rd_unlock_det,
         "recover_xy": list(rec_xy),
     }
 
@@ -2029,6 +2192,7 @@ def run_wave_main(
                         host=host,
                         env=env,
                         run_cmd_fn=run_cmd_fn,
+                        wait_android_timeout_s=260.0,
                         klog_backup_path=None if has_klog else (out_dir / "klog-photos-edit.txt"),
                         health_backup_path=None if summary.get("health") else (out_dir / "health-pre-return.txt"),
                     )

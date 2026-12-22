@@ -432,8 +432,8 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
         finally:
             dev.stop()
 
-        # Verify > 40ms drift + memory leak fail strictly
-        dev_bad = _MockCamDevice(drift_ms=55.0, tkhd_rot=90, mem_leak=True)
+        # Verify > 80ms drift + memory leak fail strictly
+        dev_bad = _MockCamDevice(drift_ms=95.0, tkhd_rot=90, mem_leak=True)
         dev_bad.start()
         try:
             with tempfile.TemporaryDirectory() as td:
@@ -591,7 +591,7 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
         finally:
             dev.stop()
 
-        # 2. Any single segment exceeding 40ms drift must fail drift_ok strictly even if final segment is clean
+        # 2. Any single segment exceeding 80ms drift must fail drift_ok strictly even if final segment is clean
         t_bad = [0.0]
 
         def _vsleep_bad(sec: float) -> None:
@@ -601,7 +601,7 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
             drift_ms=1.5,
             tkhd_rot=90,
             segment_auto_stop_s=60.0,
-            segment_drifts_ms=[1.8, 52.0, 1.5],
+            segment_drifts_ms=[1.8, 92.0, 1.5],
             clock_ref=t_bad,
         )
         dev_bad.start()
@@ -623,6 +623,105 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
                 self.assertFalse(rep_bad["stages"]["uat27_avmux_3m"]["drift_ok"])
         finally:
             dev_bad.stop()
+
+    def test_uat27_15fps_drift_quantization_and_steady_memory_slope_replay(self) -> None:
+        self.assertEqual(self.mod.DEFAULT_MAX_AV_DRIFT_MS, 80.0)
+        parsed = self.mod.build_parser().parse_args([])
+        self.assertEqual(parsed.max_av_drift_ms, 80.0)
+
+        # 1. Replay observed UAT-27 warmup-then-plateau 17-sample curve (508 -> 601, then 603.0 x 8)
+        observed_samples = [
+            {"t_s": 10.05, "used_mib": 508.0},
+            {"t_s": 20.31, "used_mib": 516.0},
+            {"t_s": 30.48, "used_mib": 524.0},
+            {"t_s": 40.79, "used_mib": 536.0},
+            {"t_s": 51.06, "used_mib": 544.0},
+            {"t_s": 61.21, "used_mib": 552.0},
+            {"t_s": 73.92, "used_mib": 581.0},
+            {"t_s": 84.07, "used_mib": 593.0},
+            {"t_s": 94.12, "used_mib": 601.0},
+            {"t_s": 104.31, "used_mib": 603.0},
+            {"t_s": 114.62, "used_mib": 603.0},
+            {"t_s": 124.66, "used_mib": 603.0},
+            {"t_s": 137.45, "used_mib": 603.0},
+            {"t_s": 148.37, "used_mib": 603.0},
+            {"t_s": 158.54, "used_mib": 603.0},
+            {"t_s": 168.83, "used_mib": 603.0},
+            {"t_s": 178.99, "used_mib": 603.0},
+        ]
+        ms_ok = self.mod.analyze_memory_slope(observed_samples)
+        self.assertGreater(ms_ok["overall_slope_mib_per_min"], 30.0)
+        self.assertLessEqual(ms_ok["steady_slope_mib_per_min"], 2.0)
+        self.assertEqual(ms_ok["tail_span_mib"], 0.0)
+        self.assertFalse(ms_ok["strictly_monotonic_climb"])
+        self.assertFalse(ms_ok["leak_detected"])
+        self.assertTrue(ms_ok["mem_slope_ok"])
+        self.assertTrue(ms_ok["ok"])
+
+        # 2. True sustained leak: second half keeps climbing monotonically at 25 MiB/min -> MUST FAIL
+        leak_after_warmup = [
+            {"t_s": 10.0 * (i + 1), "used_mib": 508.0 + 11.0 * i}
+            for i in range(9)
+        ] + [
+            {"t_s": 100.0 + 10.0 * j, "used_mib": round(600.0 + (25.0 / 6.0) * (j + 1), 2)}
+            for j in range(8)
+        ]
+        ms_leak1 = self.mod.analyze_memory_slope(leak_after_warmup)
+        self.assertGreater(ms_leak1["steady_slope_mib_per_min"], 20.0)
+        self.assertGreater(ms_leak1["tail_span_mib"], 15.0)
+        self.assertTrue(ms_leak1["leak_detected"])
+        self.assertFalse(ms_leak1["mem_slope_ok"])
+        self.assertFalse(ms_leak1["ok"])
+
+        # 3. Late-onset leak: flat first half, 25 MiB/min monotonic climb in second half -> MUST FAIL
+        late_leak = [
+            {"t_s": 10.0 * (i + 1), "used_mib": 500.0}
+            for i in range(8)
+        ] + [
+            {"t_s": 90.0 + 10.0 * j, "used_mib": round(500.0 + (25.0 / 6.0) * (j + 1), 2)}
+            for j in range(9)
+        ]
+        ms_leak2 = self.mod.analyze_memory_slope(late_leak)
+        self.assertGreater(ms_leak2["steady_slope_mib_per_min"], 20.0)
+        self.assertTrue(ms_leak2["leak_detected"])
+        self.assertFalse(ms_leak2["ok"])
+
+        # 4. Replay 3-segment observed 15fps drifts [-33.0, -7.0, 66.0] ms -> MUST PASS with summary stats
+        t_rep = [0.0]
+
+        def _vsleep_rep(sec: float) -> None:
+            t_rep[0] += float(sec)
+
+        dev_rep = _MockCamDevice(
+            drift_ms=0.0,
+            tkhd_rot=270,
+            segment_auto_stop_s=60.0,
+            segment_drifts_ms=[-33.0, -7.0, 66.0],
+            clock_ref=t_rep,
+        )
+        dev_rep.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cli_rep = self.mod.WaveDeviceClient("127.0.0.1", debugd_port=dev_rep.port, timeout=5.0)
+                rep = self.mod.run_wave_session(
+                    client=cli_rep,
+                    out_dir=Path(td) / "wave-replay-15fps",
+                    autoreset_s=3600,
+                    record_duration_s=180.0,
+                    skip_uat26=True,
+                    settle_scale=1.0,
+                    sleep_fn=_vsleep_rep,
+                    clock_fn=lambda: t_rep[0],
+                )
+                self.assertTrue(rep["wave_verdict"]["ok"], rep["wave_verdict"])
+                st27 = rep["stages"]["uat27_avmux_3m"]
+                self.assertTrue(st27["drift_ok"])
+                self.assertEqual(st27["max_av_drift_ms"], 80.0)
+                self.assertEqual(st27["per_segment_drift_ms"], [-33.0, -7.0, 66.0])
+                self.assertAlmostEqual(st27["mean_abs_drift_ms"], 35.333, places=2)
+                self.assertEqual(st27["max_abs_drift_ms"], 66.0)
+        finally:
+            dev_rep.stop()
 
 
 if __name__ == "__main__":

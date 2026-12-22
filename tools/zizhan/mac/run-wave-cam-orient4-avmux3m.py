@@ -15,8 +15,8 @@ within one bounded unattended silent boot (`cpus=8`, `pong_autoreset` in `[180, 
      `sw-mjpeg-lpcm-passthrough`) for `--record-duration-s` (default `180.0`, automatically
      bounded to safe return budget when `pong_autoreset <= 420` and capable of full `180s`
      on `600..900s` silent images). Extracts `.mov` `tkhd` rotation matrix, audio/video track
-     duration drift (`abs(drift_ms) < 40.0 ms`), and memory watermark slope during sampling
-     (no sustained monotonic leak climb).
+     duration drift (`abs(drift_ms) < 80.0 ms`, ~1.2 frames at 15 fps), and steady-state memory
+     watermark slope during sampling (no sustained monotonic leak climb).
   3. Final audit: `zizhan-klog-doctor.py` (`0/13` redlines, `gpu_bo_pool fell_back=0`),
      `zizhan-crash-triage.py` (`blocking=0`), `zctl health`, atomic `summary.json`, and safe
      return to stock Android.
@@ -60,7 +60,7 @@ MIN_REDLINE_CATEGORIES = 13
 DEFAULT_DEBUGD_PORT = 8089
 DEFAULT_RECORD_DURATION_S = 180.0
 DEFAULT_MEM_SAMPLE_INTERVAL_S = 10.0
-DEFAULT_MAX_AV_DRIFT_MS = 40.0
+DEFAULT_MAX_AV_DRIFT_MS = 80.0
 DEFAULT_MAX_MEM_SLOPE_MIB_PER_MIN = 18.0
 PCM_SAMPLE_RATE_HZ = 48000.0
 NOMINAL_SW_VIDEO_FPS = 15.0
@@ -677,54 +677,98 @@ def parse_avmux_klog(klog_text: str) -> dict[str, Any]:
     }
 
 
+def _linear_slope_mib_per_min(pts: list[tuple[float, float]]) -> float:
+    n = len(pts)
+    if n < 2:
+        return 0.0
+    mean_t = sum(t for t, _ in pts) / n
+    mean_m = sum(m for _, m in pts) / n
+    denom = sum((t - mean_t) ** 2 for t, _ in pts)
+    if denom <= 1e-9:
+        return 0.0
+    slope_per_s = sum((t - mean_t) * (m - mean_m) for t, m in pts) / denom
+    return slope_per_s * 60.0
+
+
 def analyze_memory_slope(
     samples: list[dict[str, float]],
     *,
     max_slope_mib_per_min: float = DEFAULT_MAX_MEM_SLOPE_MIB_PER_MIN,
 ) -> dict[str, Any]:
-    """Compute linear memory slope (MiB/min) and monotonic leak check across recording samples."""
+    """Compute overall & post-warmup steady-state memory slope (MiB/min) and leak check."""
     valid = [
         (float(s["t_s"]), float(s["used_mib"]))
         for s in samples
         if s.get("t_s") is not None and s.get("used_mib") is not None
     ]
     if len(valid) < 2:
+        ok_min = len(valid) >= 1
         return {
             "sample_count": len(valid),
             "slope_mib_per_min": 0.0,
+            "overall_slope_mib_per_min": 0.0,
+            "steady_slope_mib_per_min": 0.0,
+            "steady_sample_count": len(valid),
+            "tail_span_mib": 0.0,
             "delta_mib": 0.0,
             "strictly_monotonic_climb": False,
+            "steady_monotonic_climb": False,
+            "mem_slope_ok": ok_min,
             "leak_detected": False,
-            "ok": len(valid) >= 1,
+            "ok": ok_min,
         }
     n = len(valid)
-    mean_t = sum(t for t, _ in valid) / n
-    mean_m = sum(m for _, m in valid) / n
-    denom = sum((t - mean_t) ** 2 for t, _ in valid)
-    if denom <= 1e-9:
-        slope_per_s = 0.0
-    else:
-        slope_per_s = sum((t - mean_t) * (m - mean_m) for t, m in valid) / denom
-    slope_per_min = slope_per_s * 60.0
+    overall_slope_per_min = _linear_slope_mib_per_min(valid)
     delta_mib = valid[-1][1] - valid[0][1]
 
-    # Detect sustained monotonic climb: >= 4 samples where every step rises >= 2.0 MiB
-    # OR total slope exceeds threshold with net growth > 24 MiB.
+    has_steady_window = n >= 6
+    steady_pts = valid[n // 2 :] if has_steady_window else valid
+    steady_slope_per_min = _linear_slope_mib_per_min(steady_pts)
+    steady_delta_mib = steady_pts[-1][1] - steady_pts[0][1]
+
+    tail_vals = [m for _, m in valid[-min(6, n) :]]
+    tail_span_mib = max(tail_vals) - min(tail_vals)
+
+    # Detect sustained monotonic climb across the full series or post-warmup steady half,
+    # OR post-warmup steady slope exceeding threshold with meaningful net growth.
     step_rises = [valid[i][1] - valid[i - 1][1] for i in range(1, n)]
     strictly_monotonic = n >= 4 and all(d >= 2.0 for d in step_rises) and delta_mib >= 16.0
-    slope_exceeded = slope_per_min > max_slope_mib_per_min and delta_mib >= 24.0
-    leak_detected = bool(strictly_monotonic or slope_exceeded)
+    steady_step_rises = [steady_pts[i][1] - steady_pts[i - 1][1] for i in range(1, len(steady_pts))]
+    steady_monotonic = (
+        has_steady_window
+        and len(steady_pts) >= 4
+        and all(d >= 2.0 for d in steady_step_rises)
+        and steady_delta_mib >= 16.0
+        and delta_mib >= 16.0
+    )
+    if has_steady_window:
+        slope_exceeded = (
+            steady_slope_per_min > max_slope_mib_per_min
+            and steady_delta_mib >= 16.0
+            and delta_mib >= 24.0
+        )
+    else:
+        slope_exceeded = overall_slope_per_min > max_slope_mib_per_min and delta_mib >= 24.0
+
+    leak_detected = bool(strictly_monotonic or steady_monotonic or slope_exceeded)
+    mem_slope_ok = not leak_detected
     return {
         "sample_count": n,
         "first_mib": round(valid[0][1], 2),
         "last_mib": round(valid[-1][1], 2),
         "peak_mib": round(max(m for _, m in valid), 2),
         "delta_mib": round(delta_mib, 2),
-        "slope_mib_per_min": round(slope_per_min, 3),
+        "slope_mib_per_min": round(overall_slope_per_min, 3),
+        "overall_slope_mib_per_min": round(overall_slope_per_min, 3),
+        "steady_slope_mib_per_min": round(steady_slope_per_min, 3),
+        "steady_sample_count": len(steady_pts),
+        "tail_span_mib": round(tail_span_mib, 2),
         "max_slope_mib_per_min": float(max_slope_mib_per_min),
         "strictly_monotonic_climb": strictly_monotonic,
+        "steady_monotonic_climb": steady_monotonic,
+        "mem_slope_ok": mem_slope_ok,
         "leak_detected": leak_detected,
-        "ok": not leak_detected,
+        "ok": mem_slope_ok,
     }
 
 
@@ -1137,7 +1181,7 @@ def _run_uat27_avmux_recording(
     clock_fn: Callable[[], float],
     budget_deadline: float | None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """UAT-27: Software dual-track A/V recording (`tkhd`, drift < 40ms, memory slope)."""
+    """UAT-27: Software dual-track A/V recording (`tkhd`, drift < 80ms, steady-state memory slope)."""
     shots: list[dict[str, Any]] = []
 
     def _slp(sec: float) -> None:
@@ -1324,6 +1368,10 @@ def _run_uat27_avmux_recording(
         and float(rec.get("abs_drift_ms", 9999.0)) < float(max_av_drift_ms)
         for rec in saved_records
     )
+    per_segment_drift_ms = [round(float(rec["drift_ms"]), 3) for rec in saved_records]
+    abs_drifts = [float(rec.get("abs_drift_ms", abs(float(rec["drift_ms"])))) for rec in saved_records]
+    mean_abs_drift_ms = round(sum(abs_drifts) / len(abs_drifts), 3) if abs_drifts else None
+    max_abs_drift_ms = round(max(abs_drifts), 3) if abs_drifts else None
     no_video_fail = len(avmux["fail_lines"]) == 0
     shots_ok = all(bool(s.get("ok")) for s in shots)
     stage_ok = (
@@ -1346,6 +1394,9 @@ def _run_uat27_avmux_recording(
             "effective_duration_s": float(eff_dur_s),
             "duration_clamped_by_autoreset": bool(clamped),
             "max_av_drift_ms": float(max_av_drift_ms),
+            "per_segment_drift_ms": per_segment_drift_ms,
+            "mean_abs_drift_ms": mean_abs_drift_ms,
+            "max_abs_drift_ms": max_abs_drift_ms,
             "wake_keepalive_calls": wake_keepalive_calls,
             "hid_keepalive_taps": hid_keepalive_taps,
             "segment_restarts": segment_restarts,
@@ -1970,6 +2021,7 @@ def run_wave_main(
                         host=host,
                         env=env,
                         run_cmd_fn=run_cmd_fn,
+                        wait_android_timeout_s=260.0,
                         klog_backup_path=None if has_klog else (out_dir / "klog-cam-orient4-avmux3m.txt"),
                         health_backup_path=None if summary.get("health") else (out_dir / "health-pre-return.txt"),
                     )

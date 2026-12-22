@@ -39,6 +39,8 @@ DEFAULT_MAX_BATT_TEMP_C = 36.0
 DEFAULT_COOLDOWN_WAIT_MAX_S = 900.0
 DEFAULT_COOLDOWN_POLL_S = 30.0
 DEFAULT_INTER_STEP_SETTLE_S = 5.0
+DEFAULT_POST_RETURN_LAN_WAIT_S = 45.0
+DEFAULT_POST_RETURN_LAN_POLL_S = 3.0
 DEFAULT_DRY_RUN_TIMEOUT_S = 60.0
 DEFAULT_LOCK_REL = Path("work/.device-wave.lock")
 
@@ -796,6 +798,21 @@ def build_parser(src_root: Path | None = None) -> argparse.ArgumentParser:
         help=f"Short settle delay between steps after Android is verified (default: {DEFAULT_INTER_STEP_SETTLE_S})",
     )
     ap.add_argument(
+        "--post-return-lan-wait-s",
+        type=float,
+        default=DEFAULT_POST_RETURN_LAN_WAIT_S,
+        help=(
+            "Bounded wait in seconds for Android Wi-Fi :8090 rescue daemon after USB ADB "
+            f"boot_completed=1 returns (default: {DEFAULT_POST_RETURN_LAN_WAIT_S})"
+        ),
+    )
+    ap.add_argument(
+        "--post-return-lan-poll-s",
+        type=float,
+        default=DEFAULT_POST_RETURN_LAN_POLL_S,
+        help=f"Polling interval in seconds for post-return Android :8090 check (default: {DEFAULT_POST_RETURN_LAN_POLL_S})",
+    )
+    ap.add_argument(
         "--stop-on-step-fail",
         action="store_true",
         help="Also halt queue on functional non-zero wave rc even when Android returned cleanly with 0 redlines",
@@ -1059,8 +1076,22 @@ def run_queue_main(
 
             post_ok, post_status, post_err = query_android_status(env=base_env, run_cmd_fn=run_cmd_fn)
             post_is_android = bool(post_ok and post_status.get("os") == "android")
+            post_poll_attempts = 1
+            lan_wait_max_s = max(0.0, float(args.post_return_lan_wait_s))
+            lan_poll_s = max(0.5, float(args.post_return_lan_poll_s))
+            if (not post_is_android) and (child_audit["return_android_ok"] is not False) and lan_wait_max_s > 0.0:
+                lan_deadline = clock_fn() + lan_wait_max_s
+                max_extra_polls = max(1, int(lan_wait_max_s / lan_poll_s) + 1)
+                extra = 0
+                while (not post_is_android) and extra < max_extra_polls and clock_fn() < lan_deadline:
+                    sleep_fn(lan_poll_s)
+                    extra += 1
+                    post_poll_attempts += 1
+                    post_ok, post_status, post_err = query_android_status(env=base_env, run_cmd_fn=run_cmd_fn)
+                    post_is_android = bool(post_ok and post_status.get("os") == "android")
             step_rec["post_android_status"] = {
                 "ok": post_is_android,
+                "poll_attempts": post_poll_attempts,
                 "error": "" if post_is_android else (post_err if not post_ok else f"os={post_status.get('os')!r}"),
                 "status": post_status,
             }

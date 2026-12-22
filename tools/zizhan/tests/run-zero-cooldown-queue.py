@@ -435,6 +435,58 @@ class ZeroCooldownQueueTests(unittest.TestCase):
                 self.assertEqual(rc_ok, 0)
                 self.assertEqual(waves_run, ["run-wave-photos-edit.py", "run-wave-cc30-stress.py"])
                 self.assertFalse(lock_file.exists())
+
+                # Case D: USB ADB boot_completed=1 returns first (return_android_ok=True), while Android Wi-Fi :8090
+                # comes online 2 polls later (~6-14s lag observed live) -> bounded post-return poll absorbs race!
+                waves_run.clear()
+                out_root_lag = src / "work/q-lan-lag"
+                lan_calls = {"post_step1": 0}
+                step1_done = {"flag": False}
+
+                def runner_lan_lag(cmd: list[str], *, env: dict[str, str], timeout: float = 60.0):
+                    if "lan-rescue.py" in cmd[1]:
+                        if step1_done["flag"] and len(waves_run) == 1 and lan_calls["post_step1"] < 2:
+                            lan_calls["post_step1"] += 1
+                            return _fake_completed(1, "", "LAN_RESCUE: phone Android rescue daemon not reachable on LAN")
+                        if step1_done["flag"] and len(waves_run) == 1:
+                            lan_calls["post_step1"] += 1
+                        return _fake_completed(
+                            0,
+                            json.dumps({
+                                "host": "127.0.0.1",
+                                "status": {"ok": True, "os": "android", "device": "zizhan", "batt_pct": 98, "batt_temp_dc": 310},
+                            }),
+                        )
+                    waves_run.append(Path(cmd[1]).name)
+                    step1_done["flag"] = True
+                    out_dir = Path(cmd[cmd.index("--out") + 1])
+                    out_dir.mkdir(parents=True, exist_ok=True)
+                    (out_dir / "summary.json").write_text(
+                        json.dumps({"status": "PASS", "return_android_ok": True, "klog_doctor": {"redlines": {}}}),
+                        encoding="utf-8",
+                    )
+                    return _fake_completed(0)
+
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc_lag = self.mod.run_queue_main(
+                        [
+                            "--profile", "calibrated-reruns",
+                            "--only", "uat29-photos-edit,uat32-cc30",
+                            "--out-root", str(out_root_lag),
+                            "--inter-step-settle-s", "0",
+                            "--post-return-lan-wait-s", "15",
+                            "--post-return-lan-poll-s", "3",
+                        ],
+                        run_cmd_fn=runner_lan_lag,
+                        sleep_fn=lambda _s: None,
+                    )
+                self.assertEqual(rc_lag, 0)
+                self.assertEqual(waves_run, ["run-wave-photos-edit.py", "run-wave-cc30-stress.py"])
+                # 3 post-step1 polls (2 transient fails + 1 ok) + 1 pre-step2 thermal/battery gate check = 4
+                self.assertEqual(lan_calls["post_step1"], 4)
+                qsum_lag = json.loads((out_root_lag / "queue-summary.json").read_text(encoding="utf-8"))
+                self.assertEqual(qsum_lag["steps"][0]["post_android_status"]["poll_attempts"], 3)
+                self.assertFalse(lock_file.exists())
             finally:
                 if old_src is None:
                     os.environ.pop("ZIZHAN_SRC", None)

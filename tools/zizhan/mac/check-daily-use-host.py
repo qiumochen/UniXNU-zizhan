@@ -128,6 +128,7 @@ def main(argv=None):
         "no-fastboot-self-heal.py",
         "esp-boot.py",
         "build-m4-esp-aprime.py",
+        "m4-bootb-rollout.py",
     ):
         suites.append(host_check_runner.SuiteSpec(name=daily02_name, cmd=(sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)), timeout=120.0))
     suites.append(host_check_runner.SuiteSpec(name="check-infra-app-host.py", cmd=(sys.executable, str(ROOT / "tools/zizhan/mac/check-infra-app-host.py")), timeout=180.0))

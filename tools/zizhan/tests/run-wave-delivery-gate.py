@@ -2457,6 +2457,137 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             _write_rgb_png(p_f, w, h, bytearray([30, 30, 30] * (w * h)))
             self.assertFalse(self.mod.is_bili_feed_ready(p_f)["ready"])
 
+    def test_esp_boot_zero_cooldown_preflight_thermal_guard_and_zero_abl_return(self) -> None:
+        import os
+        from unittest import mock
+
+        self.assertIn("esp-boot.py", self.mod.REQUIRED_SIBLING_TOOLS)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img_dir = root / "unattended-v71-cam-silent"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            img = img_dir / "pong-xnu-initial.img"
+            img.write_bytes(b"fake-cam-img")
+            (img_dir / "unixnu.toml").write_text(
+                'args = "cpus=8 pong_autoreset=420 zizhan_cam_ife0=1 zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1"\n',
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"ZIZHAN_BOOT_VIA": "esp-boot"}, clear=False):
+                self.assertEqual(self.mod._resolve_boot_via_default(), "esp-boot")
+                ns = self.mod.build_parser(root).parse_args([])
+                self.assertEqual(ns.boot_via, "esp-boot")
+
+            pf_cmds: list[list[str]] = []
+
+            def fake_pf(cmd, *, env=None, timeout=120.0):
+                pf_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"PASS"}\n', stderr="")
+
+            pf = self.mod.run_dry_run_preflight(
+                image=img,
+                stock_boot=root / "nonexistent-stock.img",
+                src_root=root,
+                env={"PATH": "/usr/bin:/bin"},
+                check_handoff=False,
+                allow_cam_ife0=True,
+                allow_outer_o2=True,
+                boot_via="esp-boot",
+                run_cmd_fn=fake_pf,
+            )
+            self.assertTrue(pf["ok"], pf)
+            self.assertEqual(pf["status"], "DRY_RUN OK")
+            self.assertEqual(pf["boot_via"], "esp-boot")
+            self.assertEqual(pf["return_via"], "reboot-android")
+            self.assertTrue(pf["zero_abl_fastboot"])
+            self.assertTrue(pf["zero_abl_return"])
+            self.assertTrue(pf["checks"]["stock_boot"]["skipped_for_zero_abl_return"])
+            self.assertTrue(pf["checks"]["esp_boot_preflight"]["ok"])
+            self.assertTrue(any("daily-use-regression.py" in str(c) and "--boot-via" in c and "--allow-outer-o2" in c for c in pf_cmds))
+            self.assertTrue(any("esp-boot.py" in str(c) and "preflight" in c and "--allow-outer-o2" in c for c in pf_cmds))
+
+            # Thermal gate still blocks under esp-boot
+            hot_cmds: list[list[str]] = []
+
+            def fake_hot(cmd, *, env=None, timeout=120.0):
+                hot_cmds.append(list(cmd))
+                if any("lan-rescue.py" in str(x) for x in cmd):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"status": {"uptime_s": 45, "batt_temp_dc": 390}}), stderr=""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"PASS"}\n', stderr="")
+
+            rc_hot = self.mod.main(
+                [
+                    "--boot-via", "esp-boot",
+                    "--image", str(img),
+                    "--out", str(root / "dg-hot"),
+                    "--stock-boot", str(root / "nonexistent-stock.img"),
+                    "--skip-handoff-check",
+                ],
+                run_cmd_fn=fake_hot,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rc_hot, 1)
+            self.assertFalse(any("esp-boot.py" in str(c) and "boot" in c for c in hot_cmds))
+            hot_sum = json.loads((root / "dg-hot/summary.json").read_text(encoding="utf-8"))
+            self.assertIn("thermal gate failed", hot_sum["error"])
+
+            # Cool phone with low uptime (45s < 2460s): skips cooldown, boots via esp-boot, saves klog/health before zero-ABL return
+            live_cmds: list[list[str]] = []
+            out_live = root / "dg-live"
+
+            def fake_live(cmd, *, env=None, timeout=120.0):
+                live_cmds.append(list(cmd))
+                joined = " ".join(str(x) for x in cmd)
+                if "lan-rescue.py" in joined and "status" in joined:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"status": {"uptime_s": 45, "batt_temp_dc": 305}}), stderr=""
+                    )
+                if "esp-boot.py" in joined and " boot " in f" {joined} ":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"status": "PASS", "debugd_host": "192.0.2.88"}), stderr=""
+                    )
+                if "zctl.py" in joined and "log" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Darwin Kernel Version 24.6.0\n", stderr="")
+                if "zctl.py" in joined and "health" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Verdict: PASS  Crashes: 0\n", stderr="")
+                if "esp-boot.py" in joined and "return-android" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"status": "PASS"}), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"PASS"}\n', stderr="")
+
+            with mock.patch.object(
+                self.mod._load_sibling_module("zctl.py"),
+                "load_token",
+                side_effect=RuntimeError("simulated post-boot stop"),
+            ):
+                rc_live = self.mod.main(
+                    [
+                        "--boot-via", "esp-boot",
+                        "--image", str(img),
+                        "--out", str(out_live),
+                        "--stock-boot", str(root / "nonexistent-stock.img"),
+                        "--skip-handoff-check",
+                    ],
+                    run_cmd_fn=fake_live,
+                    sleep_fn=lambda _s: None,
+                )
+            self.assertEqual(rc_live, 1)
+            self.assertFalse(any("usbkick" in " ".join(map(str, c)) or "usb-attach" in " ".join(map(str, c)) or "fastboot" in " ".join(map(str, c)) for c in live_cmds))
+            self.assertFalse(any("lan-rescue.py" in " ".join(map(str, c)) and "reboot" in c for c in live_cmds))
+            self.assertTrue(any("esp-boot.py" in str(c) and "boot" in c and str(out_live / "esp-boot") in c for c in live_cmds))
+            self.assertTrue(any("zctl.py" in str(c) and "log" in c for c in live_cmds))
+            self.assertTrue(any("zctl.py" in str(c) and "health" in c for c in live_cmds))
+            self.assertTrue(any("esp-boot.py" in str(c) and "return-android" in c and str(out_live / "esp-return") in c for c in live_cmds))
+            self.assertTrue((out_live / "klog-delivery-gate.txt").is_file())
+            self.assertTrue((out_live / "health-pre-return.txt").is_file())
+            live_sum = json.loads((out_live / "summary.json").read_text(encoding="utf-8"))
+            self.assertTrue(live_sum["cooldown_skipped_for_esp_boot"])
+            self.assertEqual(live_sum["boot_via"], "esp-boot")
+            self.assertEqual(live_sum["return_via"], "reboot-android")
+            self.assertTrue(live_sum["android_return"]["zero_abl_return"])
+
 
 if __name__ == "__main__":
     unittest.main()

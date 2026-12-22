@@ -563,6 +563,7 @@ def validate_candidate_gate(
     payload: dict[str, Any],
     *,
     allow_attended: bool = False,
+    allow_outer_o2: bool = False,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Enforce unattended silence & boot-arg hard gate via `scripts/zizhan_boot_guards.py`."""
@@ -667,10 +668,21 @@ def validate_candidate_gate(
                     "to carry explicit zizhan_pulse_dry=1 zizhan_haptics_dry=1 in Stage-2 unixnu.toml"
                 )
 
+    # Detect optional zizhan_outer_native mode (O-2 = 2 is always allowed for silent O-2 waves).
+    outer_native_mode = 0
+    for tok in combined_tokens:
+        if tok.startswith("zizhan_outer_native="):
+            try:
+                outer_native_mode = int(tok.split("=", 1)[1], 0)
+            except ValueError:
+                raise GuardRefusedError(f"{label} malformed zizhan_outer_native boot-arg: {tok!r}") from None
+
     return {
         "ok": True,
         "label": label,
         "attended_authorized": attended_ok,
+        "allow_outer_o2": bool(allow_outer_o2),
+        "outer_native_mode": outer_native_mode,
         "cpus": 8,
         "pong_autoreset_s": autoreset_val,
         "max_unattended_autoreset_s": max_autoreset,
@@ -991,7 +1003,12 @@ def run_preflight(
             src_root=src_root,
             label="candidate",
         )
-        cand_gate = validate_candidate_gate(cand, allow_attended=args.allow_attended, env=env)
+        cand_gate = validate_candidate_gate(
+            cand,
+            allow_attended=args.allow_attended,
+            allow_outer_o2=bool(getattr(args, "allow_outer_o2", False)),
+            env=env,
+        )
         kg_gate = None
         if args.known_good_image is not None:
             kg = extract_candidate_payload(
@@ -1001,7 +1018,12 @@ def run_preflight(
                 src_root=src_root,
                 label="known-good",
             )
-            kg_gate = validate_candidate_gate(kg, allow_attended=args.allow_attended, env=env)
+            kg_gate = validate_candidate_gate(
+                kg,
+                allow_attended=args.allow_attended,
+                allow_outer_o2=bool(getattr(args, "allow_outer_o2", False)),
+                env=env,
+            )
     summary: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "action": "preflight",
@@ -1015,6 +1037,16 @@ def run_preflight(
     return RC_OK, summary
 
 
+def _resolve_evidence_path(args: argparse.Namespace, src_root: Path, run_id: str, default_name: str) -> Path:
+    explicit = getattr(args, "evidence_out", None)
+    if explicit is not None:
+        return Path(explicit)
+    out_dir = getattr(args, "out", None)
+    if out_dir is not None:
+        return Path(out_dir) / default_name
+    return _default_evidence_path(src_root, run_id)
+
+
 def run_boot(
     args: argparse.Namespace,
     *,
@@ -1024,7 +1056,7 @@ def run_boot(
 ) -> tuple[int, dict[str, Any], Path]:
     src_root = Path(args.zizhan_src) if getattr(args, "zizhan_src", None) else DEFAULT_SRC
     run_id = secrets.token_hex(4)
-    evidence_path = args.evidence_out or _default_evidence_path(src_root, run_id)
+    evidence_path = _resolve_evidence_path(args, src_root, run_id, "esp-boot.json")
     started_at = _now_utc_iso()
     attended_ok = is_attended_authorized(args.allow_attended, env=env)
 
@@ -1059,12 +1091,19 @@ def run_boot(
                 label="candidate",
             )
             evidence["candidate_image_sha256"] = cand["candidate_image_sha256"]
-            cand_gate = validate_candidate_gate(cand, allow_attended=args.allow_attended, env=env)
+            cand_gate = validate_candidate_gate(
+                cand,
+                allow_attended=args.allow_attended,
+                allow_outer_o2=bool(getattr(args, "allow_outer_o2", False)),
+                env=env,
+            )
             evidence["candidate_gate"] = {
                 "cpus": cand_gate["cpus"],
                 "pong_autoreset_s": cand_gate["pong_autoreset_s"],
                 "staged_cmdline_bytes": cand_gate["staged_cmdline_bytes"],
                 "arg_sources": cand_gate["arg_sources"],
+                "allow_outer_o2": cand_gate["allow_outer_o2"],
+                "outer_native_mode": cand_gate["outer_native_mode"],
             }
 
             kg = None
@@ -1077,7 +1116,12 @@ def run_boot(
                     src_root=src_root,
                     label="known-good",
                 )
-                kg_gate = validate_candidate_gate(kg, allow_attended=args.allow_attended, env=env)
+                kg_gate = validate_candidate_gate(
+                    kg,
+                    allow_attended=args.allow_attended,
+                    allow_outer_o2=bool(getattr(args, "allow_outer_o2", False)),
+                    env=env,
+                )
 
             esp_img_path = args.save_esp_img or (tmp_dir / "esp.img")
             stage_out_dir = tmp_dir / "stage-esp"
@@ -1274,7 +1318,7 @@ def run_return_android(
 ) -> tuple[int, dict[str, Any], Path]:
     src_root = Path(args.zizhan_src) if getattr(args, "zizhan_src", None) else DEFAULT_SRC
     run_id = secrets.token_hex(4)
-    evidence_path = args.evidence_out or _default_evidence_path(src_root, run_id)
+    evidence_path = _resolve_evidence_path(args, src_root, run_id, "esp-return.json")
     started_at = _now_utc_iso()
 
     evidence: dict[str, Any] = {
@@ -1372,7 +1416,7 @@ def run_clear_oneshot(
     """Zero out [4096, 8192) inside pinned /data/hackios/esp.img via pinned-raw and verify read-back."""
     src_root = Path(args.zizhan_src) if getattr(args, "zizhan_src", None) else DEFAULT_SRC
     run_id = secrets.token_hex(4)
-    evidence_path = args.evidence_out or _default_evidence_path(src_root, run_id)
+    evidence_path = _resolve_evidence_path(args, src_root, run_id, "esp-clear-oneshot.json")
     started_at = _now_utc_iso()
     sync_mod = _esp_sync()
 
@@ -1506,6 +1550,7 @@ def _add_common_image_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--known-good-image", type=Path, default=None, help="Optional known-good fallback image/dir")
     p.add_argument("--stage2-boot-efi", type=Path, default=None, help="Optional explicit Stage-2 BOOTAA64.EFI")
     p.add_argument("--allow-attended", action="store_true", help="Requires ZIZHAN_USER_PRESENT=yes")
+    p.add_argument("--allow-outer-o2", action="store_true", help="Explicitly permit zizhan_outer_native=2 silent O-2 images")
     p.add_argument("--zizhan-src", type=Path, default=None, help="Override $ZIZHAN_SRC root")
 
 
@@ -1544,6 +1589,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--trigger-timeout-s", type=float, default=30.0)
     p_boot.add_argument("--wait-boot-timeout-s", type=float, default=90.0)
     p_boot.add_argument("--save-esp-img", type=Path, default=None, help="Optional path to keep packed esp.img")
+    p_boot.add_argument("--out", type=Path, default=None, help="Output directory for esp-boot.json evidence")
     p_boot.add_argument("--evidence-out", type=Path, default=None, help="Override esp-boot-*.json output path")
     p_boot.add_argument("--allow-small-adt", action="store_true", help="Test-only: allow synthetic small ADT")
 
@@ -1559,6 +1605,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--probe-host", default=None, help="Optional Android LAN IP to verify :8090 recovery")
     p_ret.add_argument("--lan-rescue-port", type=int, default=8090)
     p_ret.add_argument("--lan-wait-timeout-s", type=float, default=30.0)
+    p_ret.add_argument("--out", type=Path, default=None, help="Output directory for esp-return.json evidence")
     p_ret.add_argument("--evidence-out", type=Path, default=None)
 
     p_clr = sub.add_parser("clear-oneshot", help="Zero out esp.img offset [4096, 8192) via pinned-raw and read-back verify")
@@ -1572,6 +1619,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_clr.add_argument("--no-su", action="store_true")
     p_clr.add_argument("--timeout-s", type=float, default=30.0)
     p_clr.add_argument("--zizhan-src", type=Path, default=None)
+    p_clr.add_argument("--out", type=Path, default=None, help="Output directory for esp-clear-oneshot.json evidence")
     p_clr.add_argument("--evidence-out", type=Path, default=None)
 
     return ap

@@ -18,6 +18,7 @@ Safety invariants enforced by default:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import os
@@ -30,7 +31,13 @@ import sys
 import tempfile
 import time
 import tomllib
-from typing import Any
+from typing import Any, Callable, Mapping, Sequence
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+MAC_TOOLS_DIR = Path(__file__).resolve().parent
+VALID_BOOT_VIA: tuple[str, ...] = ("usb-attach", "boot-sh", "esp-boot")
+VALID_DAILY_BOOT_VIA: tuple[str, ...] = ("boot-sh", "esp-boot")
+VALID_RETURN_VIA: tuple[str, ...] = ("fastboot", "reboot-android")
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -675,6 +682,342 @@ def format_soak_markdown(summary: dict[str, Any]) -> str:
     ) + "\n"
 
 
+def resolve_default_boot_via(
+    *,
+    allowed: Sequence[str] = VALID_BOOT_VIA,
+    fallback: str = "usb-attach",
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve default --boot-via from ZIZHAN_BOOT_VIA while keeping backward-compatible fallback."""
+    environ = os.environ if env is None else env
+    raw = str(environ.get("ZIZHAN_BOOT_VIA") or "").strip().lower()
+    if raw in allowed:
+        return raw
+    return fallback
+
+
+def resolve_default_return_via(
+    boot_via: str,
+    explicit: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve effective --return-via: explicit > ZIZHAN_RETURN_VIA > esp-boot default (reboot-android) > fastboot."""
+    if explicit is not None:
+        norm = str(explicit).strip().lower()
+        if norm in VALID_RETURN_VIA:
+            return norm
+        raise ValueError(f"unsupported return_via: {explicit!r}")
+    environ = os.environ if env is None else env
+    raw = str(environ.get("ZIZHAN_RETURN_VIA") or "").strip().lower()
+    if raw in VALID_RETURN_VIA:
+        return raw
+    if str(boot_via).strip().lower() == "esp-boot":
+        return "reboot-android"
+    return "fastboot"
+
+
+def _load_boot_guards_module():
+    mod_key = "zizhan_daily_use_boot_guards"
+    if mod_key in sys.modules:
+        return sys.modules[mod_key]
+    path = REPO_ROOT / "scripts/zizhan_boot_guards.py"
+    spec = importlib.util.spec_from_file_location(mod_key, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load boot guards module: {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_key] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def verify_esp_boot_unattended_image(
+    image_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Enforce 100% esp-boot unattended silence & boot-arg gates (cpus=8, dry=1, debugd=1, strict pong_autoreset, no *-attended)."""
+    safe, why = check_unattended_image_safe(image_path)
+    if not safe:
+        return False, why
+
+    out_dir = image_path.parent if image_path.is_file() else image_path
+    toml_file = out_dir / "stage/EFI/UniXNU/unixnu.toml"
+    chosen_file = out_dir.parent / f"{out_dir.name}.chosen-bootargs.txt"
+    adt_file = out_dir / "stage/EFI/UniXNU/kernel.macho.adt"
+
+    tokens: list[str] = []
+    if toml_file.is_file():
+        toml_txt = toml_file.read_text(encoding="utf-8", errors="ignore")
+        for args_str in _extract_unixnu_toml_args(toml_txt):
+            tokens.extend(args_str.split())
+    if chosen_file.is_file():
+        raw_c = chosen_file.read_bytes()
+        ok_c, msg_c, txt_c = _validate_chosen_blob_bytes(raw_c, chosen_file.name)
+        if not ok_c:
+            return False, msg_c
+        tokens.extend(txt_c.split())
+    if adt_file.is_file():
+        for _vlen, val_bytes in _iter_embedded_adt_chosen_bootargs(adt_file.read_bytes()):
+            ok_z, msg_z, z_txt = _validate_chosen_blob_bytes(val_bytes, adt_file.name)
+            if not ok_z:
+                return False, msg_z
+            for tok in z_txt.split():
+                if tok not in tokens:
+                    tokens.append(tok)
+    if not tokens and image_path.is_file():
+        raw_img = image_path.read_bytes()
+        for m in re.finditer(rb'\bargs\s*=\s*"([^"\r\n]+)"', raw_img):
+            tokens.extend(m.group(1).decode("utf-8", errors="ignore").split())
+        for _vlen, val_bytes in _iter_embedded_adt_chosen_bootargs(raw_img):
+            ok_z, msg_z, z_txt = _validate_chosen_blob_bytes(val_bytes, image_path.name)
+            if not ok_z:
+                return False, msg_z
+            tokens.extend(z_txt.split())
+
+    if not tokens:
+        return False, f"esp-boot gate refused: missing boot-arg metadata for {out_dir.name}"
+
+    guards = _load_boot_guards_module()
+    try:
+        max_ar = guards.resolve_max_unattended_autoreset(env if env is not None else os.environ)
+    except TypeError:
+        max_ar = guards.resolve_max_unattended_autoreset()
+    except ValueError as exc:
+        return False, f"esp-boot gate refused: invalid ZIZHAN_MAX_UNATTENDED_AUTORESET: {exc}"
+
+    # 1. Require cpus=8
+    try:
+        cpus_vals = guards.lookup_all_uint_bootargs(tokens, "cpus")
+    except ValueError as exc:
+        return False, f"esp-boot gate refused: malformed cpus boot-arg: {exc}"
+    if not cpus_vals:
+        return False, f"esp-boot gate refused: missing required cpus=8 in {out_dir.name}"
+    for _tok, cval in cpus_vals:
+        try:
+            guards.validate_adt_cpu_count(cval, allow_non8=False)
+        except ValueError as exc:
+            return False, f"esp-boot gate refused: {exc}"
+
+    # 2. Enforce zizhan_boot_guards unattended checks
+    try:
+        guards.validate_unattended_args(tokens, attended=False, min_autoreset=180, max_autoreset=max_ar)
+    except ValueError as exc:
+        return False, f"esp-boot gate refused: {exc}"
+
+    # 3. Require explicit zizhan_pulse_dry=1, zizhan_haptics_dry=1, zizhan_debugd=1
+    for req_key in ("zizhan_pulse_dry", "zizhan_haptics_dry", "zizhan_debugd"):
+        try:
+            vals = guards.lookup_all_uint_bootargs(tokens, req_key)
+        except ValueError as exc:
+            return False, f"esp-boot gate refused: malformed {req_key}: {exc}"
+        if not vals or any(v != 1 for _tok, v in vals):
+            return False, f"esp-boot gate refused: requires explicit {req_key}=1 in {out_dir.name}"
+
+    # 4. Require strict decimal pong_autoreset in [180, max_ar]
+    try:
+        ar = guards.parse_strict_darwinboot_autoreset(tokens)
+    except ValueError as exc:
+        return False, f"esp-boot gate refused: invalid pong_autoreset: {exc}"
+    if ar is None or not (180 <= ar <= max_ar):
+        return False, f"esp-boot gate refused: pong_autoreset={ar!r} not in [180, {max_ar}]"
+
+    # 5. Reject any stray attended token
+    for tok in tokens:
+        if "attended" in tok.lower():
+            return False, f"esp-boot gate refused: forbidden attended token {tok!r}"
+
+    return True, "ok"
+
+
+def _parse_trailing_json(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        doc = json.loads(text)
+        return doc if isinstance(doc, dict) else {}
+    except json.JSONDecodeError:
+        idx = text.find("{")
+        if idx >= 0:
+            try:
+                doc = json.loads(text[idx:])
+                return doc if isinstance(doc, dict) else {}
+            except json.JSONDecodeError:
+                pass
+    return {}
+
+
+def _run_subprocess_default(
+    cmd: Sequence[str],
+    *,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 60.0,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        list(cmd),
+        env=dict(env) if env is not None else None,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def boot_via_esp_boot(
+    image: Path,
+    out_dir: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    run_cmd_fn: Callable[..., Any] | None = None,
+    timeout_s: float = 420.0,
+    wait_boot_timeout_s: float = 120.0,
+    expected_phys_offset: int | None = None,
+    allow_outer_o2: bool = False,
+) -> dict[str, Any]:
+    """Boot a verified silent image via zero-ABL `esp-boot.py boot --image <img> --out <out>/esp-boot`."""
+    runner = run_cmd_fn or _run_subprocess_default
+    esp_out = out_dir / "esp-boot"
+    cmd = [
+        sys.executable,
+        str(MAC_TOOLS_DIR / "esp-boot.py"),
+        "boot",
+        "--image",
+        str(image),
+        "--out",
+        str(esp_out),
+        "--wait-boot-timeout-s",
+        str(wait_boot_timeout_s),
+    ]
+    if allow_outer_o2:
+        cmd.append("--allow-outer-o2")
+    if expected_phys_offset is not None:
+        cmd.extend(["--expected-phys-offset", str(expected_phys_offset)])
+    res = runner(cmd, env=dict(env) if env is not None else dict(os.environ), timeout=timeout_s)
+    rc = int(getattr(res, "returncode", 1))
+    stdout = getattr(res, "stdout", "") or ""
+    stderr = getattr(res, "stderr", "") or ""
+    doc = _parse_trailing_json(stdout)
+    combined = (stdout + "\n" + stderr).strip()
+    return {
+        "ok": rc == 0,
+        "rc": rc,
+        "boot_via": "esp-boot",
+        "zero_abl_fastboot": True,
+        "debugd_host": doc.get("debugd_host") if isinstance(doc, dict) else None,
+        "evidence": doc,
+        "esp_boot_dir": str(esp_out),
+        "out": combined[-800:],
+    }
+
+
+def save_debugd_klog_snapshot(
+    host: str | None,
+    klog_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    run_cmd_fn: Callable[..., Any] | None = None,
+    timeout_s: float = 45.0,
+) -> dict[str, Any]:
+    """Fetch full live `:8089` klog via `zctl.py log --since 0` and write atomically before return reboot."""
+    runner = run_cmd_fn or _run_subprocess_default
+    cmd = [sys.executable, str(MAC_TOOLS_DIR / "zctl.py")]
+    if host:
+        cmd.extend(["--host", str(host)])
+    cmd.extend(["log", "--since", "0"])
+    try:
+        res = runner(cmd, env=dict(env) if env is not None else dict(os.environ), timeout=timeout_s)
+        rc = int(getattr(res, "returncode", 1))
+        text = getattr(res, "stdout", "") or ""
+        if rc == 0 and text:
+            _atomic_write_text(klog_path, text)
+            return {"ok": True, "rc": 0, "path": str(klog_path), "bytes": len(text)}
+        return {"ok": False, "rc": rc, "path": str(klog_path), "bytes": len(text)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "rc": -1, "path": str(klog_path), "error": repr(exc)}
+
+
+def save_debugd_health_snapshot(
+    host: str | None,
+    health_path: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    run_cmd_fn: Callable[..., Any] | None = None,
+    timeout_s: float = 25.0,
+) -> dict[str, Any]:
+    """Fetch live `:8089` health report via `zctl.py health` and write atomically before return reboot."""
+    runner = run_cmd_fn or _run_subprocess_default
+    cmd = [sys.executable, str(MAC_TOOLS_DIR / "zctl.py")]
+    if host:
+        cmd.extend(["--host", str(host)])
+    cmd.append("health")
+    try:
+        res = runner(cmd, env=dict(env) if env is not None else dict(os.environ), timeout=timeout_s)
+        rc = int(getattr(res, "returncode", 1))
+        text = getattr(res, "stdout", "") or ""
+        if text:
+            _atomic_write_text(health_path, text)
+        return {"ok": rc == 0, "rc": rc, "path": str(health_path), "bytes": len(text)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "rc": -1, "path": str(health_path), "error": repr(exc)}
+
+
+def return_to_android_via_esp_boot(
+    out_dir: Path,
+    *,
+    host: str | None = None,
+    env: Mapping[str, str] | None = None,
+    run_cmd_fn: Callable[..., Any] | None = None,
+    wait_android_timeout_s: float = 150.0,
+    menu_grace_s: float = 15.0,
+    klog_backup_path: Path | None = None,
+    health_backup_path: Path | None = None,
+) -> dict[str, Any]:
+    """Zero-ABL return to stock Android via `esp-boot.py return-android` (saves `:8089` klog/health first if missing)."""
+    runner = run_cmd_fn or _run_subprocess_default
+    eff_env = dict(env) if env is not None else dict(os.environ)
+    t0 = time.monotonic()
+    out: dict[str, Any] = {
+        "return_via": "esp-boot:return-android",
+        "zero_abl_return": True,
+    }
+
+    if klog_backup_path is not None and (not klog_backup_path.is_file() or klog_backup_path.stat().st_size == 0):
+        out["pre_return_klog"] = save_debugd_klog_snapshot(host, klog_backup_path, env=eff_env, run_cmd_fn=runner)
+    if health_backup_path is not None and (not health_backup_path.is_file() or health_backup_path.stat().st_size == 0):
+        out["pre_return_health"] = save_debugd_health_snapshot(host, health_backup_path, env=eff_env, run_cmd_fn=runner)
+
+    esp_ret_dir = out_dir / "esp-return"
+    cmd = [
+        sys.executable,
+        str(MAC_TOOLS_DIR / "esp-boot.py"),
+        "return-android",
+        "--out",
+        str(esp_ret_dir),
+        "--wait-android-timeout-s",
+        str(wait_android_timeout_s),
+        "--menu-grace-s",
+        str(menu_grace_s),
+    ]
+    if host:
+        cmd.extend(["--debugd-host", str(host)])
+    res = runner(cmd, env=eff_env, timeout=wait_android_timeout_s + menu_grace_s + 60.0)
+    rc = int(getattr(res, "returncode", 1))
+    stdout = getattr(res, "stdout", "") or ""
+    stderr = getattr(res, "stderr", "") or ""
+    doc = _parse_trailing_json(stdout)
+    out.update({
+        "return_android_ok": rc == 0,
+        "return_rc": rc,
+        "return_android_s": round(time.monotonic() - t0, 2),
+        "esp_return_dir": str(esp_ret_dir),
+        "esp_return_status": doc.get("status") if isinstance(doc, dict) else None,
+    })
+    if rc != 0:
+        out["return_error"] = (stderr or stdout).strip()[-400:]
+    return out
+
+
 def build_execution_plan(
     mode: str,
     image: Path | None,
@@ -682,23 +1025,30 @@ def build_execution_plan(
     runs: int | None = None,
     max_temp_c: float = 82.0,
     min_batt_pct: int = 25,
+    *,
+    boot_via: str = "boot-sh",
+    return_via: str | None = None,
 ) -> dict[str, Any]:
     if mode not in MODE_SPECS:
         raise ValueError(f"unsupported mode: {mode}")
     spec = dict(MODE_SPECS[mode])
     effective_runs = int(runs) if runs is not None and runs > 0 else int(spec["rounds"])
+    eff_return_via = resolve_default_return_via(boot_via, return_via)
     return {
         "schema": "zizhan-daily-use-regression-v1",
         "mode": mode,
         "description": spec["description"],
         "image": str(image) if image else "",
         "out_dir": str(out_dir),
+        "boot_via": boot_via,
+        "return_via": eff_return_via,
         "rounds": effective_runs,
         "round_sleep_s": int(spec["round_sleep_s"]),
         "timeout_s": int(spec["default_timeout_s"]),
         "guards": {
             "unattended_silent_only": True,
             "zero_partition_writes": True,
+            "zero_abl_fastboot": boot_via == "esp-boot",
             "max_temp_c": float(max_temp_c),
             "min_batt_pct": int(min_batt_pct),
         },
@@ -711,33 +1061,65 @@ def run_coldboot_repeat(
     out_dir: Path,
     runs: int,
     wait_timeout_s: int = 180,
+    *,
+    boot_via: str = "boot-sh",
+    return_via: str | None = None,
+    allow_outer_o2: bool = False,
+    run_cmd_fn: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     mac_dir = wt / "tools/zizhan/mac"
+    runner = run_cmd_fn or _run_subprocess_default
+    eff_return_via = resolve_default_return_via(boot_via, return_via)
     boot_latencies: list[float] = []
     wifi_latencies: list[float] = []
     android_latencies: list[float] = []
     records: list[dict[str, Any]] = []
 
     for idx in range(1, runs + 1):
-        rec: dict[str, Any] = {"run": idx, "ok": False}
-        try:
-            subprocess.run([sys.executable, str(mac_dir / "klog.py"), "arm"], check=False, timeout=45)
-        except subprocess.TimeoutExpired:
-            rec["error"] = "klog_arm_timeout"
-            records.append(rec)
-            break
+        rec: dict[str, Any] = {
+            "run": idx,
+            "ok": False,
+            "boot_via": boot_via,
+            "return_via": eff_return_via,
+        }
+        run_dir = out_dir / f"run-{idx}"
+        live_host: str | None = None
+
+        if boot_via != "esp-boot":
+            try:
+                runner([sys.executable, str(mac_dir / "klog.py"), "arm"], timeout=45.0)
+            except subprocess.TimeoutExpired:
+                rec["error"] = "klog_arm_timeout"
+                records.append(rec)
+                break
+
         t_boot0 = time.monotonic()
-        try:
-            b_res = subprocess.run(
-                ["bash", str(mac_dir / "boot.sh"), str(image)],
-                capture_output=True, text=True, timeout=180,
-            )
-            b_rc = b_res.returncode
-            b_err = (b_res.stderr or b_res.stdout)[-300:]
-        except subprocess.TimeoutExpired:
-            b_rc = 124
-            b_err = "boot.sh timed out (180s)"
+        if boot_via == "esp-boot":
+            try:
+                eb = boot_via_esp_boot(
+                    image,
+                    run_dir,
+                    run_cmd_fn=runner,
+                    timeout_s=420.0,
+                    allow_outer_o2=allow_outer_o2,
+                )
+                b_rc = int(eb["rc"])
+                b_err = str(eb.get("out") or "")[-300:]
+                live_host = eb.get("debugd_host")
+                rec["esp_boot_dir"] = eb.get("esp_boot_dir")
+            except subprocess.TimeoutExpired:
+                b_rc = 124
+                b_err = "esp-boot.py timed out (420s)"
+        else:
+            try:
+                b_res = runner(["bash", str(mac_dir / "boot.sh"), str(image)], timeout=180.0)
+                b_rc = int(getattr(b_res, "returncode", 1))
+                b_err = ((getattr(b_res, "stderr", "") or getattr(b_res, "stdout", "")) or "")[-300:]
+            except subprocess.TimeoutExpired:
+                b_rc = 124
+                b_err = "boot.sh timed out (180s)"
         t_boot = round(time.monotonic() - t_boot0, 2)
         rec["fastboot_rc"] = b_rc
         rec["fastboot_s"] = t_boot
@@ -753,58 +1135,77 @@ def run_coldboot_repeat(
         status_out = ""
         while time.monotonic() - t_wifi0 < 140.0:
             try:
-                s_res = subprocess.run(
-                    [sys.executable, str(mac_dir / "zctl.py"), "status"],
-                    capture_output=True, text=True, timeout=25,
-                )
-                if s_res.returncode == 0 and "Uptime:" in s_res.stdout:
+                st_cmd = [sys.executable, str(mac_dir / "zctl.py")]
+                if live_host:
+                    st_cmd.extend(["--host", str(live_host)])
+                st_cmd.append("status")
+                s_res = runner(st_cmd, timeout=25.0)
+                s_out = getattr(s_res, "stdout", "") or ""
+                if int(getattr(s_res, "returncode", 1)) == 0 and ("Uptime:" in s_out or "uptime_ms" in s_out):
                     wifi_ready = True
-                    status_out = s_res.stdout.strip()
+                    status_out = s_out.strip()
                     break
             except subprocess.TimeoutExpired:
                 pass
-            time.sleep(2.0)
+            sleep_fn(2.0)
         t_wifi = round(time.monotonic() - t_wifi0, 2)
         rec["wifi_ready"] = wifi_ready
         rec["wifi_ready_s"] = t_wifi
         rec["status_summary"] = status_out.splitlines()[:4]
+        klog_out = out_dir / f"run-{idx}-klog.txt"
         if wifi_ready:
             wifi_latencies.append(t_wifi)
-            try:
-                subprocess.run(
-                    [sys.executable, str(mac_dir / "zctl.py"), "reboot", "android"],
-                    check=False, timeout=20,
-                )
-            except subprocess.TimeoutExpired:
-                pass
+            # Capture full live :8089 klog BEFORE rebooting back to Android so zero-ABL returns never drop logs.
+            save_debugd_klog_snapshot(live_host, klog_out, run_cmd_fn=runner, timeout_s=45.0)
+
         t_and0 = time.monotonic()
-        try:
-            w_res = subprocess.run(
-                [sys.executable, str(mac_dir / "wait-android.py"), "--timeout", str(wait_timeout_s)],
-                capture_output=True, text=True, timeout=wait_timeout_s + 30,
-            )
-            w_rc = w_res.returncode
-        except subprocess.TimeoutExpired:
-            w_rc = 124
+        if eff_return_via == "reboot-android":
+            try:
+                ret_doc = return_to_android_via_esp_boot(
+                    run_dir,
+                    host=live_host,
+                    run_cmd_fn=runner,
+                    wait_android_timeout_s=float(wait_timeout_s),
+                    klog_backup_path=klog_out if wifi_ready else None,
+                )
+                w_rc = 0 if ret_doc.get("return_android_ok") else int(ret_doc.get("return_rc", 1))
+                rec["esp_return_dir"] = ret_doc.get("esp_return_dir")
+            except subprocess.TimeoutExpired:
+                w_rc = 124
+        else:
+            if wifi_ready:
+                try:
+                    rb_cmd = [sys.executable, str(mac_dir / "zctl.py")]
+                    if live_host:
+                        rb_cmd.extend(["--host", str(live_host)])
+                    rb_cmd.extend(["reboot", "android"])
+                    runner(rb_cmd, timeout=20.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            try:
+                w_res = runner(
+                    [sys.executable, str(mac_dir / "wait-android.py"), "--timeout", str(wait_timeout_s)],
+                    timeout=wait_timeout_s + 30.0,
+                )
+                w_rc = int(getattr(w_res, "returncode", 1))
+            except subprocess.TimeoutExpired:
+                w_rc = 124
         t_and = round(time.monotonic() - t_and0, 2)
         rec["android_rc"] = w_rc
         rec["android_return_s"] = t_and
         if w_rc == 0:
             android_latencies.append(t_and)
-            klog_out = out_dir / f"run-{idx}-klog.txt"
-            try:
-                subprocess.run(
-                    [sys.executable, str(mac_dir / "klog.py"), "read", str(klog_out)],
-                    check=False, timeout=90,
-                )
-            except subprocess.TimeoutExpired:
-                pass
+            if not klog_out.is_file() and boot_via != "esp-boot":
+                try:
+                    runner([sys.executable, str(mac_dir / "klog.py"), "read", str(klog_out)], timeout=90.0)
+                except subprocess.TimeoutExpired:
+                    pass
             if klog_out.is_file():
                 doc_json = out_dir / f"run-{idx}-doctor.json"
                 try:
-                    subprocess.run(
+                    runner(
                         [sys.executable, str(mac_dir / "zizhan-klog-doctor.py"), str(klog_out), "--json", str(doc_json)],
-                        stdout=subprocess.DEVNULL, check=False, timeout=45,
+                        timeout=45.0,
                     )
                 except subprocess.TimeoutExpired:
                     pass
@@ -820,14 +1221,16 @@ def run_coldboot_repeat(
                         pass
         rec["ok"] = bool(b_rc == 0 and wifi_ready and w_rc == 0)
         records.append(rec)
-        print(f"[COLDBOOT {idx}/{runs}] ok={rec['ok']} fastboot={t_boot}s wifi={t_wifi}s android={t_and}s", flush=True)
+        print(f"[COLDBOOT {idx}/{runs}] ok={rec['ok']} boot={t_boot}s wifi={t_wifi}s android={t_and}s", flush=True)
         if not rec["ok"]:
             break
-        time.sleep(4.0)
+        sleep_fn(4.0)
 
     passed = sum(1 for r in records if r.get("ok"))
     report = {
         "schema": "zizhan-coldboot-repeat-v1",
+        "boot_via": boot_via,
+        "return_via": eff_return_via,
         "runs_requested": runs,
         "runs_passed": passed,
         "pass_rate_pct": round(100.0 * passed / max(1, runs), 1),
@@ -1412,14 +1815,32 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--runs", type=int, default=None)
     ap.add_argument("--max-temp-c", type=float, default=82.0)
     ap.add_argument("--min-batt-pct", type=int, default=25)
+    ap.add_argument(
+        "--boot-via",
+        choices=VALID_DAILY_BOOT_VIA,
+        default=resolve_default_boot_via(allowed=VALID_DAILY_BOOT_VIA, fallback="boot-sh"),
+        help="Boot transport: boot-sh (default) or esp-boot (zero-ABL, also via ZIZHAN_BOOT_VIA=esp-boot)",
+    )
+    ap.add_argument(
+        "--return-via",
+        choices=VALID_RETURN_VIA,
+        default=None,
+        help="Android return transport: fastboot or reboot-android (defaults to reboot-android under esp-boot or ZIZHAN_RETURN_VIA)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Validate safety guards & emit plan without touching device")
     ap.add_argument(
         "--require-silent-bootargs",
         action="store_true",
         help="Require unixnu.toml / .chosen-bootargs.txt metadata with positive silent+debugd boot-args",
     )
+    ap.add_argument(
+        "--allow-outer-o2",
+        action="store_true",
+        help="Explicitly permit zizhan_outer_native=2 silent O-2 images and forward to esp-boot.py",
+    )
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
+    effective_return_via = resolve_default_return_via(args.boot_via, args.return_via)
 
     if args.mode == "usb-trend":
         udir = Path(args.usb_log_dir) if args.usb_log_dir else Path(args.out_dir)
@@ -1457,6 +1878,11 @@ def main(argv: list[str] | None = None) -> int:
             if not soak_ok:
                 print(f"ERROR: {soak_reason}", file=sys.stderr)
                 return 2
+        if args.boot_via == "esp-boot":
+            esp_ok, esp_reason = verify_esp_boot_unattended_image(img)
+            if not esp_ok:
+                print(f"ERROR: {esp_reason}", file=sys.stderr)
+                return 2
 
     out_dir = Path(args.out_dir)
     if args.mode == "waves":
@@ -1464,6 +1890,8 @@ def main(argv: list[str] | None = None) -> int:
             wplan = plan_verification_waves(
                 args.wave, img, out_dir, max_temp_c=args.max_temp_c, min_batt_pct=args.min_batt_pct
             )
+            wplan["boot_via"] = args.boot_via
+            wplan["return_via"] = effective_return_via
         except ValueError as exc:
             print(f"ERROR: {exc}", file=sys.stderr)
             return 2
@@ -1472,17 +1900,29 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"ok": True, "dry_run": True, "wave_plan": wplan}, indent=2, ensure_ascii=False))
             else:
                 ids = ",".join(w["id"] for w in wplan["waves"])
-                print(f"DRY_RUN OK: mode=waves selected=[{ids}] est={wplan['estimated_total_min']}m")
+                print(f"DRY_RUN OK: mode=waves selected=[{ids}] boot_via={args.boot_via} return_via={effective_return_via} est={wplan['estimated_total_min']}m")
             return 0
         print(f"Wave plan ready ({wplan['wave_count']} waves, est {wplan['estimated_total_min']}m); out={out_dir}")
         return 0
 
-    plan = build_execution_plan(args.mode, img, out_dir, args.runs, args.max_temp_c, args.min_batt_pct)
+    plan = build_execution_plan(
+        args.mode,
+        img,
+        out_dir,
+        args.runs,
+        args.max_temp_c,
+        args.min_batt_pct,
+        boot_via=args.boot_via,
+        return_via=effective_return_via,
+    )
     if args.dry_run:
         if args.json:
             print(json.dumps({"ok": True, "dry_run": True, "plan": plan}, indent=2))
         else:
-            print(f"DRY_RUN OK: mode={plan['mode']} rounds={plan['rounds']} out={plan['out_dir']}")
+            print(
+                f"DRY_RUN OK: mode={plan['mode']} rounds={plan['rounds']} "
+                f"boot_via={plan['boot_via']} return_via={plan['return_via']} out={plan['out_dir']}"
+            )
         return 0
 
     wt = Path(__file__).resolve().parents[3]
@@ -1490,7 +1930,15 @@ def main(argv: list[str] | None = None) -> int:
         if img is None or not img.is_file():
             print("ERROR: --image <silent pong-xnu-initial.img> is required for --mode coldboot-repeat", file=sys.stderr)
             return 2
-        rep = run_coldboot_repeat(wt, img, out_dir, plan["rounds"])
+        rep = run_coldboot_repeat(
+            wt,
+            img,
+            out_dir,
+            plan["rounds"],
+            boot_via=args.boot_via,
+            return_via=effective_return_via,
+            allow_outer_o2=bool(args.allow_outer_o2),
+        )
         if args.json:
             print(json.dumps(rep, indent=2, ensure_ascii=False))
         return 0 if rep["runs_passed"] == rep["runs_requested"] else 1

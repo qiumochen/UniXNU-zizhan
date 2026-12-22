@@ -736,6 +736,11 @@ def run_audio30_safari12_session(
     return host, rep
 
 
+def _resolve_boot_via_default() -> str:
+    raw = os.environ.get("ZIZHAN_BOOT_VIA", "usb-attach").strip().lower()
+    return raw if raw in ("usb-attach", "boot-sh", "esp-boot") else "usb-attach"
+
+
 def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     src = src or DEFAULT_SRC
     default_img = src / "out/phase74-v59-tier2-silent/pong-xnu-initial.img"
@@ -746,7 +751,8 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--image", default=str(default_img), help="Silent unattended pong-xnu-initial.img")
     ap.add_argument("--out", default=str(default_out), help="Output directory for shots, klog, and summary.json")
     ap.add_argument("--stock-boot", default=str(default_stock), help="Stock Android boot_b return image")
-    ap.add_argument("--boot-via", choices=("usb-attach", "boot-sh"), default="usb-attach")
+    ap.add_argument("--boot-via", choices=("usb-attach", "boot-sh", "esp-boot"), default=_resolve_boot_via_default())
+    ap.add_argument("--return-via", choices=("fastboot", "reboot-android"), default=None)
     ap.add_argument("--audio-rounds", type=int, default=DEFAULT_AUDIO_ROUNDS, help="Cross-app audio preemption rounds (default: 30)")
     ap.add_argument("--safari-tabs", type=int, default=DEFAULT_SAFARI_TABS, help="Concurrent Safari tabs (default: 12)")
     ap.add_argument("--min-cooldown-s", type=int, default=MIN_COOLDOWN_S)
@@ -777,25 +783,27 @@ def run_wave_main(
     env["ZIZHAN_BOOT_NO_RETRY"] = "1"
     env["PATH"] = f"{src}/venv/bin:{os.path.expanduser('~/.local/bin')}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
+    daily_mod = _load_sibling_module("daily-use-regression.py")
+    effective_return_via = daily_mod.resolve_default_return_via(args.boot_via, args.return_via, env=env)
+    pf_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"),
+        "--mode",
+        "daily",
+        "--require-silent-bootargs",
+        "--image",
+        str(img),
+        "--dry-run",
+    ]
+    if args.boot_via == "esp-boot":
+        pf_cmd.extend(["--boot-via", "esp-boot"])
+
     ok_silent, why_silent = verify_silent_wave_image(img)
     if args.dry_run:
         if not ok_silent:
             print(f"DRY_RUN REFUSED: {why_silent}", file=sys.stderr)
             return 2
-        pf = run_cmd_fn(
-            [
-                sys.executable,
-                str(REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"),
-                "--mode",
-                "daily",
-                "--require-silent-bootargs",
-                "--image",
-                str(img),
-                "--dry-run",
-            ],
-            env=env,
-            timeout=30,
-        )
+        pf = run_cmd_fn(pf_cmd, env=env, timeout=30)
         if int(getattr(pf, "returncode", 1)) != 0:
             print(
                 f"DRY_RUN REFUSED: daily-use-regression preflight rc={getattr(pf, 'returncode', 1)}: "
@@ -805,7 +813,7 @@ def run_wave_main(
             return 2
         print(
             f"DRY_RUN OK: uat40-42-audio30-safari12 image={img.name} audio_rounds={args.audio_rounds} "
-            f"safari_tabs={args.safari_tabs} check={why_silent} out={out_dir}"
+            f"safari_tabs={args.safari_tabs} boot_via={args.boot_via} check={why_silent} out={out_dir}"
         )
         return 0
 
@@ -818,6 +826,7 @@ def run_wave_main(
         "audio_rounds_requested": args.audio_rounds,
         "safari_tabs_requested": args.safari_tabs,
         "boot_via": args.boot_via,
+        "return_via": effective_return_via,
         "boot_no_retry": True,
         "status": "INIT",
     }
@@ -853,24 +862,11 @@ def run_wave_main(
         if not ok_silent:
             summary["status"] = "PREFLIGHT_REFUSED"
             raise RuntimeError(f"silent image gate failed: {why_silent}")
-        if not stock_boot.is_file():
+        if effective_return_via == "fastboot" and not stock_boot.is_file():
             summary["status"] = "PREFLIGHT_REFUSED"
             raise RuntimeError(f"missing stock boot: {stock_boot}")
 
-        pf = run_cmd_fn(
-            [
-                sys.executable,
-                str(REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"),
-                "--mode",
-                "daily",
-                "--require-silent-bootargs",
-                "--image",
-                str(img),
-                "--dry-run",
-            ],
-            env=env,
-            timeout=30,
-        )
+        pf = run_cmd_fn(pf_cmd, env=env, timeout=30)
         summary["preflight_rc"] = int(getattr(pf, "returncode", 1))
         if summary["preflight_rc"] != 0:
             summary["status"] = "PREFLIGHT_REFUSED"
@@ -895,16 +891,29 @@ def run_wave_main(
         batt_temp_c = float(st_obj["batt_temp_dc"]) / 10.0 if st_obj.get("batt_temp_dc") is not None else None
         summary["pre_android_uptime_s"] = uptime_s
         summary["pre_android_batt_temp_c"] = batt_temp_c
-        if uptime_s < args.min_cooldown_s:
+        if args.boot_via == "esp-boot":
+            summary["cooldown_skipped_for_esp_boot"] = True
+        elif uptime_s < args.min_cooldown_s:
             summary["status"] = "COOLDOWN_BLOCKED"
             raise RuntimeError(f"Cooldown violation: uptime_s={uptime_s} < {args.min_cooldown_s}s")
         if batt_temp_c is not None and batt_temp_c > args.max_batt_temp_c:
             summary["status"] = "THERMAL_BLOCKED"
             raise RuntimeError(f"Battery temp violation: {batt_temp_c:.1f}C > {args.max_batt_temp_c:.1f}C")
 
-        run_cmd_fn(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15)
-
-        if args.boot_via == "boot-sh":
+        if args.boot_via == "esp-boot":
+            eb = daily_mod.boot_via_esp_boot(img, out_dir, env=env, run_cmd_fn=run_cmd_fn, timeout_s=420.0)
+            summary["esp_boot_rc"] = eb["rc"]
+            summary["esp_boot_dir"] = eb["esp_boot_dir"]
+            summary["esp_boot_out"] = eb["out"]
+            if not eb["ok"]:
+                summary["status"] = "ESP_BOOT_FAILED"
+                summary["no_retry_aborted"] = True
+                return 1
+            booted_ios = True
+            if discover_fn is None and eb.get("debugd_host"):
+                host = str(eb["debugd_host"])
+        elif args.boot_via == "boot-sh":
+            run_cmd_fn(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15)
             b_res = run_cmd_fn(
                 ["bash", str(REPO_ROOT / "tools/zizhan/mac/boot.sh"), str(img)],
                 env=env,
@@ -920,6 +929,7 @@ def run_wave_main(
                 return 1
             booted_ios = True
         else:
+            run_cmd_fn(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15)
             ua = run_cmd_fn(
                 [
                     sys.executable,
@@ -951,7 +961,8 @@ def run_wave_main(
                 return 1
             booted_ios = True
 
-        host = active_discover(130.0)
+        if not host:
+            host = active_discover(130.0)
         summary["debugd_host_ready"] = bool(host)
         if args.settle_scale > 0.0:
             sleep_fn(4.0 * args.settle_scale)
@@ -977,6 +988,16 @@ def run_wave_main(
             try:
                 if return_android_fn is not None:
                     ret = return_android_fn(src_root=src, stock_boot=stock_boot, host=host, env=env)
+                elif args.boot_via == "esp-boot" or effective_return_via == "reboot-android":
+                    has_klog = any(p.is_file() and p.stat().st_size > 0 for p in out_dir.glob("klog*.txt"))
+                    ret = daily_mod.return_to_android_via_esp_boot(
+                        out_dir,
+                        host=host,
+                        env=env,
+                        run_cmd_fn=run_cmd_fn,
+                        klog_backup_path=None if has_klog else (out_dir / "klog-audio30-safari12.txt"),
+                        health_backup_path=None if summary.get("health") else (out_dir / "health-pre-return.txt"),
+                    )
                 else:
                     orch_mod = _load_sibling_module("post-replug-orchestrator.py")
                     ret = orch_mod.return_to_android_from_ios(

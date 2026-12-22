@@ -1155,7 +1155,7 @@ static struct {
    unsigned inflight_count;
    uint32_t last_fence;
    NativeAdrenoAbiParams params;
-} dw = { .lock = PTHREAD_MUTEX_INITIALIZER };
+} dw = { PTHREAD_MUTEX_INITIALIZER, {}, 0u, 0u, { 0u } };
 
 static uint64_t g_now_us;
 static uint64_t g_busy_until_us;

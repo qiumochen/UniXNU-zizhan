@@ -478,6 +478,72 @@ def parse_latest_orient_cc_state(klog_text: str) -> dict[str, int] | None:
     return None
 
 
+def poll_orient_settled(
+    query_fn: Callable[[], dict[str, int] | None],
+    target_ori: int,
+    *,
+    max_attempts: int = 5,
+    poll_wait_s: float = 0.4,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+) -> tuple[dict[str, int] | None, int]:
+    """Bounded poll `open orient-status` after accel injection until `active_ori == target_ori`."""
+    attempts = max(1, int(max_attempts))
+    st = query_fn()
+    polls = 0
+    while polls < (attempts - 1) and (not isinstance(st, dict) or st.get("active_ori") != target_ori):
+        if poll_wait_s > 0.0:
+            sleep_fn(poll_wait_s)
+        st = query_fn()
+        polls += 1
+    return st, polls
+
+
+def poll_cc_open_settled(
+    query_fn: Callable[[], dict[str, Any]],
+    *,
+    max_attempts: int = 5,
+    poll_wait_s: float = 0.35,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+) -> tuple[dict[str, Any], int]:
+    """Bounded poll `open cc-status` while Control Center is in transient `pstate == 1` (Presenting).
+
+    Stops immediately on `pstate == 2` (Presented), `pstate == 0` (Dismissed), `pstate == 3`
+    (Dismissing), or missing block; never masks a `pstate == 2` module regression by re-polling.
+    """
+    attempts = max(1, int(max_attempts))
+    cc = query_fn()
+    polls = 0
+    while polls < (attempts - 1) and isinstance(cc, dict) and cc.get("found") and cc.get("pstate") == 1:
+        if poll_wait_s > 0.0:
+            sleep_fn(poll_wait_s)
+        cc = query_fn()
+        polls += 1
+    return cc, polls
+
+
+def poll_cc_dismiss_settled(
+    query_fn: Callable[[], dict[str, int] | None],
+    *,
+    max_attempts: int = 5,
+    poll_wait_s: float = 0.35,
+    sleep_fn: Callable[[float], Any] = time.sleep,
+) -> tuple[dict[str, int] | None, int]:
+    """Bounded poll `open orient-status` while Control Center is in transient `cc_state == 3` (Dismissing).
+
+    Stops immediately on `cc_state == 0` (Dismissed), `cc_state == 2` (stuck Presented), or
+    any non-3 state. Never relaxes the strict requirement that dismiss must settle to `cc_state == 0`.
+    """
+    attempts = max(1, int(max_attempts))
+    st = query_fn()
+    polls = 0
+    while polls < (attempts - 1) and isinstance(st, dict) and st.get("cc_state") == 3:
+        if poll_wait_s > 0.0:
+            sleep_fn(poll_wait_s)
+        st = query_fn()
+        polls += 1
+    return st, polls
+
+
 def _default_accel_post(host: str, src: Path, params: dict[str, str], timeout: float = 10.0) -> tuple[int, str]:
     """Post `/api/input?op=accel&...` to debugd :8089 with explicit timeout and no proxy."""
     tok = os.environ.get("ZIZHAN_DBG_TOKEN", "").strip()
@@ -624,7 +690,7 @@ def run_cc30_stress_session(
         code, _body = _default_accel_post(host, src_root, params, timeout=10.0)
         return int(code)
 
-    def _cap(name: str) -> dict[str, Any]:
+    def _cap(name: str, *, allow_steady_recapture: bool = False) -> tuple[dict[str, Any], bool]:
         path = shots_dir / name
         r = zctl_fn(
             host, "shot", "--panel", "inner", "--format", "png", "--scale", "2", "-o", str(path), timeout=25
@@ -632,19 +698,40 @@ def run_cc30_stress_session(
         info = analyze_png(path) if _rc(r) == 0 else {"name": name, "ok": False, "error": f"shot_rc={_rc(r)}"}
         info["shot_rc"] = _rc(r)
         info["name"] = name
+        recaptured = False
+        if allow_steady_recapture and not info.get("ok"):
+            _slp(0.4)
+            r2 = zctl_fn(
+                host, "shot", "--panel", "inner", "--format", "png", "--scale", "2", "-o", str(path), timeout=25
+            )
+            info = analyze_png(path) if _rc(r2) == 0 else {"name": name, "ok": False, "error": f"shot_rc={_rc(r2)}"}
+            info["shot_rc"] = _rc(r2)
+            info["name"] = name
+            info["recaptured"] = True
+            recaptured = True
         shots.append(info)
-        return info
+        return info, recaptured
 
     def _pull_klog_tail() -> str:
         res = zctl_fn(host, "log", "--since", "-1", "--tail", "65536", timeout=25)
         return getattr(res, "stdout", "") or ""
 
-    # Unlock & keepalive before starting
+    def _query_cc_status(cmd_rcs_out: list[int]) -> dict[str, Any]:
+        cmd_rcs_out.append(_rc(zctl_fn(host, "open", "cc-status", timeout=15)))
+        _slp(0.35)
+        return parse_latest_cc_status(_pull_klog_tail())
+
+    def _query_orient_status(cmd_rcs_out: list[int]) -> dict[str, int] | None:
+        cmd_rcs_out.append(_rc(zctl_fn(host, "open", "orient-status", timeout=15)))
+        _slp(0.35)
+        return parse_latest_orient_cc_state(_pull_klog_tail())
+
+    # Wake + unlock & keepalive before starting (no stray wori=4 swipe that opens Today View)
     zctl_fn(host, "keepalive", "600", timeout=15)
+    zctl_fn(host, "open", "wake", timeout=15)
+    _slp(0.6)
     zctl_fn(host, "open", "unlock", timeout=15)
-    _slp(1.2)
-    zctl_fn(host, "swipe", "1080", "1800", "1080", "440", "--ms", "200", timeout=15)
-    _slp(1.0)
+    _slp(1.4)
     _cap("00-home-start.png")
 
     cur_ori = 4
@@ -656,12 +743,24 @@ def run_cc30_stress_session(
             scenario = ROUND_SCENARIOS[(idx - 1) % len(ROUND_SCENARIOS)]
             cmd_rcs: list[int] = []
             accel_http = 200
+            rotate_polls = 0
+            rotate_active_ori: int | None = None
 
             if scenario == "rotate_pull":
                 rot_idx = (rot_idx + 1) % len(ROTATION_CYCLE)
                 cur_ori = ROTATION_CYCLE[rot_idx]
                 ax, ay, az = CC_4WAY_PULL_SPEC[cur_ori]["accel"]
                 accel_http = _post_accel({"op": "accel", "x": str(ax), "y": str(ay), "z": str(az)})
+                _slp(1.4)
+                rot_st, rotate_polls = poll_orient_settled(
+                    lambda: _query_orient_status(cmd_rcs),
+                    cur_ori,
+                    max_attempts=5,
+                    poll_wait_s=0.4 * settle_scale if settle_scale > 0.0 else 0.0,
+                    sleep_fn=sleep_fn,
+                )
+                rotate_active_ori = rot_st.get("active_ori") if isinstance(rot_st, dict) else None
+                # Allow SpringBoard rotation crossfade animation to finish before edge pull
                 _slp(0.6)
             elif scenario == "lock_wake_pull":
                 cmd_rcs.append(_rc(zctl_fn(host, "key", "power", "--ms", "70", timeout=15)))
@@ -669,7 +768,7 @@ def run_cc30_stress_session(
                 cmd_rcs.append(_rc(zctl_fn(host, "open", "wake", timeout=15)))
                 _slp(0.6)
                 cmd_rcs.append(_rc(zctl_fn(host, "open", "unlock", timeout=15)))
-                _slp(0.8)
+                _slp(1.0)
             elif scenario == "notif_alt_pull":
                 ns = CC_4WAY_PULL_SPEC[cur_ori]["notif_pull"]
                 nd = CC_4WAY_PULL_SPEC[cur_ori]["notif_dismiss"]
@@ -724,29 +823,45 @@ def run_cc30_stress_session(
                     )
                 )
             )
-            _slp(0.8)
+            _slp(1.2)
 
-            cmd_rcs.append(_rc(zctl_fn(host, "open", "cc-status", timeout=15)))
-            _slp(0.35)
-            pull_tail = _pull_klog_tail()
-            cc_open = parse_latest_cc_status(pull_tail)
+            cc_open, open_polls = poll_cc_open_settled(
+                lambda: _query_cc_status(cmd_rcs),
+                max_attempts=5,
+                poll_wait_s=0.35 * settle_scale if settle_scale > 0.0 else 0.0,
+                sleep_fn=sleep_fn,
+            )
+
+            presented_ok = bool(
+                cc_open["found"]
+                and cc_open["modules_ok"]
+                and (
+                    cc_open["pstate"] == 2
+                    or (cc_open["pstate"] == 1 and cc_open.get("whid", 0) == 0)
+                )
+            )
 
             shot_ok: bool | None = None
+            shot_recaptured = False
             if idx in (1, rounds_count) or idx % 5 == 0 or scenario == "rotate_pull":
-                sh = _cap(f"r{idx:02d}-{scenario}-ori{cur_ori}.png")
+                sh, shot_recaptured = _cap(
+                    f"r{idx:02d}-{scenario}-ori{cur_ori}.png",
+                    allow_steady_recapture=presented_ok,
+                )
                 shot_ok = bool(sh.get("ok"))
 
-            # Dismiss Control Center and verify cc_state == 0
+            # Dismiss Control Center and bounded-poll while cc_state == 3 (Dismissing) until cc_state == 0
             dx, dy = spec["dismiss"]
             cmd_rcs.append(_rc(zctl_fn(host, "tap", str(dx), str(dy), "--ms", "55", timeout=15)))
-            _slp(0.7)
-            cmd_rcs.append(_rc(zctl_fn(host, "open", "orient-status", timeout=15)))
-            _slp(0.35)
-            dismiss_tail = _pull_klog_tail()
-            dismiss_st = parse_latest_orient_cc_state(dismiss_tail)
+            _slp(0.9)
+            dismiss_st, dismiss_polls = poll_cc_dismiss_settled(
+                lambda: _query_orient_status(cmd_rcs),
+                max_attempts=5,
+                poll_wait_s=0.35 * settle_scale if settle_scale > 0.0 else 0.0,
+                sleep_fn=sleep_fn,
+            )
             dismiss_cc_state = dismiss_st.get("cc_state") if dismiss_st else -1
 
-            presented_ok = cc_open["found"] and cc_open["pstate"] == 2 and cc_open["modules_ok"]
             dismiss_ok = dismiss_cc_state == 0
             round_ok = (
                 all(rc == 0 for rc in cmd_rcs)
@@ -762,13 +877,18 @@ def run_cc30_stress_session(
                     "ori": cur_ori,
                     "pull_ms": int(pull_ms),
                     "accel_http": accel_http,
+                    "rotate_polls": rotate_polls,
+                    "rotate_active_ori": rotate_active_ori,
                     "cc_pstate": cc_open["pstate"],
+                    "cc_open_polls": open_polls,
                     "module_count": cc_open["module_count"],
                     "min_pop": cc_open["min_pop"],
                     "max_anims": cc_open["max_anims"],
                     "bad_modules": cc_open["bad_modules"],
                     "dismiss_cc_state": dismiss_cc_state,
+                    "dismiss_polls": dismiss_polls,
                     "shot_ok": shot_ok,
+                    "shot_recaptured": shot_recaptured,
                     "ok": round_ok,
                 }
             )

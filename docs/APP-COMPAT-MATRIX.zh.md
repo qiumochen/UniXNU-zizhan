@@ -1,6 +1,6 @@
 # 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-11** 累计验证的 **100 款第三方 / 用户态应用**——**已达成 `100/100` 款全部实机直装成功（`MIInstallerClient ok=1`，`100%` 安装通过率）**，其中 **`90` 款实机首屏及交互目视截屏双核验 `DEVICE_RENDER_PASS`**（含 5/5 中文主流商业 App、3/3 自研设施 App 与 82 款纯原生开源日用/工具/影音/模拟器 App），其余 10 款均已逐一定界为 Flutter 3.29+/Impeller 引擎边界（4 款）、`sdk 27.1` 缺失 `@rpath`（`SameBoy`）、越狱/防重签自检边界（`misaka`/`TrollApps`/`ControlConfig`/`ESign`）或非越狱黑屏等待（`TrollStoreRemoteHelper`）。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-22** 累计验证的 **100 款第三方 / 用户态应用**。已达成 `100/100` 款实机直装成功（`MIInstallerClient ok=1`），其中 **91 款实机首屏及交互目视截屏双核验 `DEVICE_RENDER_PASS`**（含 5/5 中文主流商业 App、3/3 自研设施 App 与 83 款纯原生开源应用）。其余 9 款均已定界为 Flutter 3.29+/Impeller 引擎边界（4 款）、越狱/防重签自检边界（`misaka`/`TrollApps`/`ControlConfig`/`ESign`）或非越狱黑屏等待（`TrollStoreRemoteHelper`）。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -15,11 +15,11 @@
 
 | 维度 | 数量 | 说明 |
 | --- | ---: | --- |
-| **矩阵总计** | **100 款** | 5 款中文商业 App + 3 款自研设施 App + 92 款开源日用/工具/影音/模拟器 App（第 8–20 批全量推进） |
-| **实机已安装（`MIInstallerClient ok=1`）** | **100 款（100%）** | 原 96 款 + `DU-473`（`wave-du458-100apps-v20`）以新版 `ZizhanInstaller` 一次直装最后 4 款嵌套 `.framework` 修复包（`Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`）全数 `ok=1`，**达成 `100/100` 实机装通里程碑**（剩余可用数据卷 `>34 GiB`） |
-| **实机冷启渲染 PASS（目视截屏双核验）** | **90 款** | 原 89 款 + `DU-557`（`wave-du495-v66`）无遮挡复拍 **`pocket8`**（`com.jevon.pocket8`）全彩像素风 `LIBRARY / 0 CARTRIDGES / Library Setup` 主界面目视确认 `DEVICE_RENDER_PASS`（**突破 `90/100` 目视渲染里程碑**） |
-| **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（已安装，实机未改判，仍为 `DEVICE_VERIFIED` 4 款边界；`UAT-55` 主机剖析 `HOST_VERIFIED`：前 3 款已剥离 Skia，`kobi` 仍保留 Skia，已支持 `--disable-impeller` 写入 `FLTEnableImpeller=false` 待下轮静音波次实机复测） |
-| **已安装已知早退 / 越狱专用 / 非越狱暗屏（纯原生）** | **6 款** | `SameBoy`（`sdk 27.1` 缺 `/usr/lib/swift` `LC_RPATH`，`UAT-54` 自动注入与 4K 重签已 `HOST_VERIFIED`，待下轮静音波次实机复测，暂维持既有实机计数）；`misaka`（KFD 自断言）；`TrollApps` / `ControlConfig`（0 崩溃存活，TrollStore/MDC 专用）；`ESign`（`ok=1` 启动 332 ms 主动 `exit(0)` 防重签自检）；`TrollStoreRemoteHelper`（`ok=1` 0 崩溃存活，无越狱 `posix_spawn EPERM` 后停留暗屏） |
+| **总计** | **100 款** | 5 款中文商业 App + 3 款自研设施 App + 92 款开源日用/工具/影音/模拟器 App（第 8–20 批全量推进） |
+| **实机已安装（`MIInstallerClient ok=1`）** | **100 款（100%）** | 原 96 款 + `DU-473`（`wave-du458-100apps-v20`）以新版 `ZizhanInstaller` 一次直装最后 4 款嵌套 `.framework` 修复包（`Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`）全数 `ok=1`，达成 `100/100` 实机装通（剩余可用数据卷 `>34 GiB`） |
+| **实机冷启渲染 PASS（目视截屏双核验）** | **91 款** | 原 90 款 + Phase 105 `UAT-54`（`v71 + v104-64g`）为 **`SameBoy`** 注入 `/usr/lib/swift` `LC_RPATH` 后经 `:8088` 直装冷启进入主界面并点开菜单（`mean_abs_diff=58.05`，`0` 崩溃），突破 `91/100` |
+| **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（前 3 款已剥离 Skia；Phase 105 `UAT-55` 实测重打包 `kobi` 设 `FLTEnableImpeller=false` 后越过 Metal 初始化运行 `3.58 s` 触发 Flutter 运行时 `SIGABRT`，维持 4 款引擎边界） |
+| **已安装已知早退 / 越狱专用 / 非越狱暗屏（纯原生）** | **5 款** | `misaka`（KFD 自断言）；`TrollApps` / `ControlConfig`（0 崩溃存活，TrollStore/MDC 专用）；`ESign`（`ok=1` 启动 332 ms 主动 `exit(0)` 防重签自检）；`TrollStoreRemoteHelper`（`ok=1` 0 崩溃存活，无越狱 `posix_spawn EPERM` 后停留暗屏） |
 
 ---
 
@@ -68,9 +68,9 @@
 | 22 | **Anx-Reader** | 电子书阅读器 | **Flutter 3.29+ / Impeller** | 第 4 批（`DU-89`/`DU-109`） | `INSTALLED_IMPELLER_LIMIT` | 已装通 `ok=1`；前台 ~3.3 s `SIGABRT`（强制 Impeller 依赖 Turnip 缺失的 Apple GPU Family tile/framebuffer-fetch） |
 | 23 | **Kazumi** | 番剧播放器 | **Flutter 3.29+ / Impeller** | 第 4 批（`DU-89`/`DU-109`） | `INSTALLED_IMPELLER_LIMIT` | 同上（Flutter 3.29+ Impeller 上游 Turnip 能力边界） |
 | 24 | **PiliPlus** | B 站第三方客户端 | **Flutter 3.29+ / Impeller** | 第 4 批（`DU-89`/`DU-109`） | `INSTALLED_IMPELLER_LIMIT` | 同上（建议同场景使用已通的原生 Bilibili 客户端） |
-| 25 | **kobi** | 漫画阅读器 | **Flutter（保留 Skia）/ Impeller** | 第 4 批（`DU-89`/`DU-109`/`UAT-55`） | `INSTALLED_IMPELLER_LIMIT` | 实机仍按未过渲染统计；`UAT-55` 剖析确认其 `Flutter.framework` 仍保留 Skia 后端，已支持 `--disable-impeller` 写入 `FLTEnableImpeller=false`（`HOST_VERIFIED`，待实机复测） |
+| 25 | **kobi** | 漫画阅读器 | **Flutter（保留 Skia）/ Impeller** | 第 4 批（`DU-89`/`DU-109`/`UAT-55`） | `INSTALLED_IMPELLER_LIMIT` | 实机写入 `FLTEnableImpeller=false` 重打包直装后，越过 Metal 初始化运行 `3.58 s` 仍触发 Flutter 运行时 `SIGABRT`，维持诚实引擎边界 |
 
-### E. 第 5–7 批纯原生开源 App（11 款 — 11/11 实机安装 + 10/11 渲染 PASS）
+### E. 第 5–7 批纯原生开源 App（11 款 — 11/11 实机安装 + 11/11 渲染 PASS）
 
 | # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与关键机制 |
 | ---: | --- | --- | --- | --- | --- | --- |
@@ -84,7 +84,7 @@
 | 33 | **iNDS** | NDS 模拟器 | 原生 ObjC/C++ + UIKit | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，首次冷启完整渲染原生界面 0 崩溃 |
 | 34 | **Cowabunga** | 系统定制工具 | 原生 SwiftUI / UIKit | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 直装 `ok=1`，首次冷启完整渲染原生界面 0 崩溃 |
 | 35 | **UTM-HV** | 虚拟机（143.7 MiB） | 原生 SwiftUI / QEMU | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 百 MB 级大包流式直装 `ok=1`，首次冷启完整渲染原生界面 |
-| 36 | **SameBoy** | GB/GBC 模拟器 | 原生 C/ObjC + UIKit | 第 7 批（`DU-151`/`DU-275`/`UAT-54`） | `INSTALLED_EARLY_EXIT` | 实机直装 `ok=1`；原包以 `sdk 27.1` 链接 `@rpath/libswiftCoreMedia.dylib` 且缺少 `LC_RPATH`；`UAT-54` 已实现主机与机内自动注入 `/usr/lib/swift` `LC_RPATH` 与 4K 重签（实包 `otool -l` 与 `codesign -dv` 已 `HOST_VERIFIED`，待下轮静音波次实机复测） |
+| 36 | **SameBoy** | GB/GBC 模拟器 | 原生 C/ObjC + UIKit | 第 7 批（`DU-151`/`DU-275`/`UAT-54`） | `DEVICE_RENDER_PASS` | Phase 105 `UAT-54` 自动注入 `/usr/lib/swift` `LC_RPATH` 并 4K 重签后经 `:8088` 直装冷启，进入 Game Boy 主界面并点开菜单（`mean_abs_diff=58.05`，`0` 崩溃），推动实机渲染升至 `91/100` |
 
 ### F. 第 8–14 批纯原生开源 App（34 款 — Wave C 实机 `30/34` 安装成功、`26` 款确认渲染 PASS、`4` 款已根治嵌套 `.framework` 签名待复测）
 
@@ -202,12 +202,12 @@
 
 ---
 
-## 四、最新主机侧修复进展（`HOST_VERIFIED`，待实机复测）
+## 四、近期修复与实机复测进展
 
-以下修复已完成主机单测与实包改写验证，尚未计入上方实机 `90/100` 渲染通过数：
+以下汇总近期三项侧载与兼容改进的实机/主机验证状态：
 
 | 任务 | 修复内容 | 验证范围 | 证据状态 | 下一步 |
 | --- | --- | --- | --- | --- |
-| `UAT-54` | `sdk 27.1` 缺 `@rpath/libswift*.dylib` 时自动原地注入 `/usr/lib/swift` `LC_RPATH` 并 4K 重签 | `zizhan-ipa-compat.py` + `zizhan-ipa-install18.h` + `ZizhanInstaller.m`；`SameBoy` 实包 `otool -l` / `codesign -dv` 通过 | `HOST_VERIFIED` | 下轮静音波次实机复测 `SameBoy` |
-| `UAT-55` | 剖析 4 款 Flutter 应用并区分 Skia 存活；新增 `repack --disable-impeller` 写入 `FLTEnableImpeller=false` | `Anx-Reader`/`Kazumi`/`PiliPlus` 确认剥离 Skia；`kobi` 保留 Skia 并改写验证 | `HOST_VERIFIED` | 下轮静音波次实机复测重打包 `kobi` |
+| `UAT-54` | `sdk 27.1` 缺 `@rpath/libswift*.dylib` 时自动原地注入 `/usr/lib/swift` `LC_RPATH` 并 4K 重签 | `SameBoy` 经 `:8088` 实机直装进入主界面并点开菜单（`mean_abs_diff=58.05`，`0` 崩溃），已计入 `91/100` | `DEVICE_VERIFIED` | 已结项 |
+| `UAT-55` | 剖析 4 款 Flutter 应用并新增 `repack --disable-impeller` 写入 `FLTEnableImpeller=false` | `kobi` 实机直装越过 Metal 初始化运行 `3.58 s` 触发 Flutter 运行时 `SIGABRT` | `DEVICE_VERIFIED` | 维持 4 款引擎边界 |
 | `UAT-58` | `ZizhanInstaller` v2 加固：解包前 ZIP64 EOCD 与 `2.5x + 128 MiB` 余量预检、跳过 `Watch/`、嵌套包递归重签与畸形包防护 | `ipa-install18.py`（含 2048 轮 ASan+UBSan 模糊测试 0 崩溃）与 `zizhan-ipa-compat.py` | `HOST_VERIFIED` | 随下次安装器发版上机复验 |

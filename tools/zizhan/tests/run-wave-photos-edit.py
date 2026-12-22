@@ -40,6 +40,35 @@ def _make_png(path: Path, width: int, height: int, rgb: tuple[int, int, int]) ->
     path.write_bytes(png)
 
 
+def _make_canvas_png(path: Path, width: int, height: int, rects: list[tuple[int, int, int, int, tuple[int, int, int]]]) -> None:
+    """Write a black RGB PNG with solid colored rectangles `(x0, y0, x1, y1, rgb)` painted on top."""
+    buf = bytearray(width * height * 3)
+    for x0, y0, x1, y1, (r, g, b) in rects:
+        rx0, rx1 = max(0, x0), min(width, x1)
+        ry0, ry1 = max(0, y0), min(height, y1)
+        if rx0 >= rx1 or ry0 >= ry1:
+            continue
+        row_bytes = bytes((r, g, b)) * (rx1 - rx0)
+        for y in range(ry0, ry1):
+            off = (y * width + rx0) * 3
+            buf[off : off + len(row_bytes)] = row_bytes
+
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    rows = bytearray()
+    stride = width * 3
+    for y in range(height):
+        rows.append(0)
+        rows.extend(buf[y * stride : (y + 1) * stride])
+    idat = zlib.compress(bytes(rows))
+    png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(png)
+
+
 def _make_fake_boot_image(
     root: Path,
     *,
@@ -516,6 +545,177 @@ class TestRunWavePhotosEdit(unittest.TestCase):
             self.assertTrue(summary["return_android_ok"])
             self.assertEqual(summary["return_via"], "esp-boot:return-android")
             self.assertFalse(any("usb-attach.py" in " ".join(c) or "usbkick.sh" in " ".join(c) for c in calls))
+
+    def test_10_pick_bright_photo_grid_cell_avoids_black_collections_and_videos(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 10a. All-black grid falls back cleanly to PHOTOS_GRID_CELL_FALLBACK
+            dark_p = root / "dark.png"
+            _make_png(dark_p, 1080, 958, (2, 2, 2))
+            res_dark = mod.pick_bright_photo_grid_cell(dark_p)
+            self.assertFalse(res_dark["found"])
+            self.assertEqual((res_dark["cx"], res_dark["cy"]), mod.PHOTOS_GRID_CELL_FALLBACK)
+
+            # 10b. Grid with right-side Collections card (x>660, must ignore), a video tile (0:04),
+            #      and a textured still-photo tile at x=[540..644], y=[220..324] -> must pick still photo
+            grid_p = root / "grid.png"
+            rects = [
+                # Bright Collections card on right side (x >= 660 -> outside photo grid ROI)
+                (700, 100, 980, 800, (240, 240, 240)),
+                # Bright video tile at x=[200..310], y=[680..790] (tagged with OCR 0:04 -> must skip)
+                (200, 680, 310, 790, (230, 220, 210)),
+                (200, 680, 255, 735, (60, 60, 60)),
+                # Real bright high-contrast still photo at x=[540..644], y=[220..324]
+                (540, 220, 644, 324, (210, 200, 185)),
+                (540, 220, 592, 272, (45, 50, 55)),
+                (592, 272, 644, 324, (245, 240, 230)),
+            ]
+            _make_canvas_png(grid_p, 1080, 958, rects)
+            ocr_vid = [{"text": "0:04", "cx": 295, "cy": 735}]
+            res_bright = mod.pick_bright_photo_grid_cell(grid_p, ocr_items=ocr_vid)
+            self.assertTrue(res_bright["found"], res_bright)
+            self.assertGreaterEqual(res_bright["mean_luma"], 35.0)
+            self.assertGreater(res_bright["contrast"], 20.0)
+            self.assertTrue(540 <= res_bright["cx"] <= 644, res_bright)
+            self.assertTrue(220 <= res_bright["cy"] <= 324, res_bright)
+
+    def test_11_live_calibrated_wori4_controls_and_scroll_axis(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 11a. Synthetic 02a-photo-single.png matching 22H374 wori=4 blue icon layout
+            single_p = root / "single.png"
+            blue = (15, 125, 245)
+            _make_canvas_png(
+                single_p,
+                1080,
+                958,
+                [
+                    (40, 14, 46, 28, blue),         # top-right More (...)
+                    (37, 932, 50, 941, blue),       # top-left Back chevron
+                    (1012, 327, 1035, 346, blue),   # bottom-right Trash
+                    (1016, 418, 1034, 439, blue),   # bottom capsule: Edit (sliders)
+                    (1014, 468, 1035, 489, blue),   # bottom capsule: Info (i)
+                    (1015, 518, 1034, 539, blue),   # bottom capsule: Favorite (heart)
+                    (1012, 611, 1036, 630, blue),   # bottom-left Share
+                ],
+            )
+            bot = mod.find_photo_single_bottom_controls(single_p)
+            self.assertEqual(bot.get("trash"), (1023, 336))
+            self.assertEqual(bot.get("edit"), (1024, 428))
+            self.assertEqual(bot.get("info"), (1024, 478))
+            self.assertEqual(bot.get("favorite"), (1024, 528))
+            self.assertEqual(bot.get("share"), (1023, 620))
+            top = mod.find_photo_single_top_controls(single_p)
+            self.assertEqual(top.get("more"), (42, 20))
+            self.assertEqual(top.get("back"), (43, 936))
+
+            # 11b. Edit mode pixel detectors: Crop tab, Rotate icon, and Yellow Done pill
+            edit_p = root / "edit.png"
+            white = (235, 235, 235)
+            yellow = (250, 205, 25)
+            _make_canvas_png(
+                edit_p,
+                1080,
+                958,
+                [
+                    (984, 360, 1004, 380, white),   # Crop tab (smallest y = visual right)
+                    (984, 470, 1004, 490, white),   # Filters tab
+                    (984, 580, 1004, 600, white),   # Adjust tab (largest y = visual left)
+                    (40, 895, 56, 915, white),      # Top-left Flip icon
+                    (40, 845, 56, 865, white),      # Top-left Rotate 90 icon
+                    (36, 26, 62, 86, yellow),       # Top-right yellow Done pill
+                ],
+            )
+            self.assertEqual(mod.find_photo_edit_crop_control(edit_p), (993, 369))
+            self.assertEqual(mod.find_photo_edit_rotate_control(edit_p), (47, 854))
+            self.assertEqual(mod.find_yellow_done_button(edit_p), (48, 55))
+
+            # 11c. Session uses wori=4 x-axis scroll, skips Today-View swipe, and uses pixel Edit capsule
+            #      WITHOUT falsely tapping center to hide an already-visible toolbar when OCR lacks "编辑".
+            out_dir = root / "session-pixel"
+            zctl_calls: list[tuple[str, ...]] = []
+
+            def _fake_zctl(host: str, *zargs: str, timeout: float = 30.0):
+                zctl_calls.append(tuple(zargs))
+                cmd = zargs[0]
+                if cmd == "shot":
+                    out_p = Path(zargs[zargs.index("-o") + 1])
+                    if "02c-photo-zoom-restored" in out_p.name or "02a-photo-single" in out_p.name:
+                        _make_canvas_png(
+                            out_p,
+                            1080,
+                            958,
+                            [
+                                (200, 200, 800, 750, (130, 145, 160)),
+                                (1012, 327, 1035, 346, blue),
+                                (1016, 418, 1034, 439, blue),
+                                (1014, 468, 1035, 489, blue),
+                                (1015, 518, 1034, 539, blue),
+                                (1012, 611, 1036, 630, blue),
+                            ],
+                        )
+                    elif "03a-photo-edit-mode" in out_p.name or "03b-photo-edit-crop" in out_p.name or "03c-photo-edit-rotated" in out_p.name:
+                        _make_canvas_png(
+                            out_p,
+                            1080,
+                            958,
+                            [
+                                (200, 200, 800, 750, (125, 150, 175)),
+                                (984, 360, 1004, 380, white),
+                                (984, 470, 1004, 490, white),
+                                (984, 580, 1004, 600, white),
+                                (40, 895, 56, 915, white),
+                                (40, 845, 56, 865, white),
+                                (36, 26, 62, 86, yellow),
+                            ],
+                        )
+                    else:
+                        _make_canvas_png(
+                            out_p,
+                            1080,
+                            958,
+                            [
+                                (660, 0, 1080, 958, (38, 38, 42)),  # Collections area (ignored by grid picker)
+                                (540, 220, 644, 324, (205, 195, 185)),
+                                (540, 220, 592, 272, (45, 55, 65)),
+                            ],
+                        )
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=_healthy_photos_klog(), stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep = mod.run_photos_edit_session(
+                host="127.0.0.1",
+                out_dir=out_dir,
+                zctl_fn=_fake_zctl,
+                ocr_fn=lambda _p: [],  # Empty OCR forces full pixel-detector path!
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+            self.assertTrue(rep["photos_edit_verdict"]["ok"], rep["photos_edit_verdict"])
+            # Step 2 bright-cell picker targeted the textured tile inside [540..644, 220..324]
+            s2 = rep["steps"]["step2_zoom_restore"]
+            self.assertTrue(s2["grid_cell_pick"]["found"])
+            self.assertTrue(540 <= s2["grid_cell_xy"][0] <= 644, s2)
+            self.assertTrue(220 <= s2["grid_cell_xy"][1] <= 324, s2)
+            # No stray wori=4 Today View swipe on unlock
+            self.assertNotIn(("swipe", "540", "900", "540", "220", "--from-shot-scale", "2", "--ms", "200"), zctl_calls)
+            # Step 1 scrolls along x-axis at y=320
+            self.assertIn(("swipe", "820", "320", "220", "320", "--from-shot-scale", "2", "--ms", "180"), zctl_calls)
+            self.assertIn(("swipe", "220", "320", "820", "320", "--from-shot-scale", "2", "--ms", "140"), zctl_calls)
+            # Step 3 detected pixel Edit capsule, Crop tab, Rotate icon, and Yellow Done pill without toolbar-reveal hide
+            s3 = rep["steps"]["step3_edit_crop_rotate_save"]
+            self.assertEqual(s3["edit_source"], "pixel_capsule")
+            self.assertEqual(s3["edit_xy"], [1024, 428])
+            self.assertEqual(s3["crop_source"], "pixel")
+            self.assertEqual(s3["rotate_source"], "pixel")
+            self.assertEqual(s3["done_source"], "pixel_yellow")
+            self.assertFalse(any(s["name"] == "03a0-photo-toolbar-reveal.png" for s in rep["shots"]))
 
 
 if __name__ == "__main__":

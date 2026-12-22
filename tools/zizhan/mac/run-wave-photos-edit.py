@@ -42,19 +42,28 @@ MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 MIN_REDLINE_CATEGORIES = 13
 
-# Fallback coordinates in `--scale 2` (1080x958) inner display screenshot space
-PHOTOS_GRID_CELL_FALLBACK = (540, 560)
+# Fallback coordinates in `--scale 2` (1080x958) raw inner display space under wori=4
+# (90 deg CCW upright unfolded panel: +x = visual down, -x = visual up, +y = visual left, -y = visual right).
+# Measured directly against live 22H374 Photos.app captures:
+#   - 00-photos-launch.png: bright grid tiles at x=[543..647], y=[213..424]; sidebar=(40,918), select=(39,89).
+#   - 02a-photo-single.png: bottom bar x=1024 -> trash=(1023,336), edit=(1025,428), info=(1024,478),
+#     favorite=(1024,528), share=(1024,620); top bar x=43 -> more=(43,21), back=(43,936).
+PHOTOS_GRID_CELL_FALLBACK = (595, 370)
 PHOTOS_CENTER_FALLBACK = (540, 480)
-PHOTOS_BTN_EDIT_FALLBACK = (985, 42)
-PHOTOS_BTN_CROP_FALLBACK = (60, 540)
-PHOTOS_BTN_ROTATE_FALLBACK = (96, 42)
-PHOTOS_BTN_DONE_FALLBACK = (1015, 42)
-PHOTOS_BTN_MORE_FALLBACK = (1030, 42)
-PHOTOS_BTN_TRASH_FALLBACK = (925, 42)
-PHOTOS_BTN_BACK_FALLBACK = (44, 42)
-PHOTOS_BTN_SIDEBAR_FALLBACK = (38, 40)
-PHOTOS_BTN_SELECT_FALLBACK = (995, 40)
-PHOTOS_RD_CELL_FALLBACK = (420, 260)
+PHOTOS_BTN_EDIT_FALLBACK = (1025, 428)
+PHOTOS_BTN_CROP_FALLBACK = (992, 368)
+PHOTOS_BTN_ROTATE_FALLBACK = (48, 855)
+PHOTOS_BTN_DONE_FALLBACK = (48, 56)
+PHOTOS_BTN_MORE_FALLBACK = (43, 21)
+PHOTOS_BTN_TRASH_FALLBACK = (1023, 336)
+PHOTOS_BTN_DEL_CONFIRM_FALLBACK = (920, 336)
+PHOTOS_BTN_BACK_FALLBACK = (43, 936)
+PHOTOS_BTN_SIDEBAR_FALLBACK = (40, 918)
+PHOTOS_RD_FALLBACK = (780, 820)
+PHOTOS_BTN_SELECT_FALLBACK = (39, 89)
+PHOTOS_RD_CELL_FALLBACK = (220, 840)
+PHOTOS_RECOVER_FALLBACK = (1024, 90)
+RE_VIDEO_DURATION_OCR = re.compile(r"^(?:\d{1,2}:\d{2}|[tT]\d:\d)$")
 
 VISION_OCR_SWIFT = r'''
 import Foundation
@@ -419,6 +428,449 @@ class VisionOcrHelper:
             return []
 
 
+def pick_bright_photo_grid_cell(
+    png_path: Path,
+    *,
+    ocr_items: list[dict[str, Any]] | None = None,
+    fallback: tuple[int, int] = PHOTOS_GRID_CELL_FALLBACK,
+    min_mean_luma: float = 35.0,
+    min_nonblack_ratio: float = 0.40,
+) -> dict[str, Any]:
+    """Deterministically pick a bright, high-contrast still-photo cell in the Photos grid.
+
+    Scans the left-side photo grid region (`x in [0.09*w .. 0.598*w]`, `y in [0.02*h .. 0.98*h]`)
+    of a `wori=4` (`1080x958`) screenshot using stdlib PNG decoding only. Excludes dark-room
+    captures (`mean_luma < 35`), mostly-black tiles with text badges, flat blue UI pills, and
+    video thumbnails (when OCR reports a duration badge like `0:04`). Falls back cleanly to
+    `fallback` if the entire grid is dark or unreadable.
+    """
+    try:
+        w, h, rgb = decode_png_rgb(Path(png_path))
+    except Exception as exc:
+        return {
+            "found": False,
+            "xy": [int(fallback[0]), int(fallback[1])],
+            "cx": int(fallback[0]),
+            "cy": int(fallback[1]),
+            "mean_luma": 0.0,
+            "contrast": 0.0,
+            "nonblack_ratio": 0.0,
+            "candidates": 0,
+            "error": str(exc),
+        }
+
+    roi_x0 = max(0, int(round(w * 0.09)))
+    roi_x1 = min(w, int(round(w * 0.598)))
+    roi_y0 = max(0, int(round(h * 0.02)))
+    roi_y1 = min(h, int(round(h * 0.98)))
+    roi_w = max(1, roi_x1 - roi_x0)
+    roi_h = max(1, roi_y1 - roi_y0)
+
+    cell_w = max(8, min(72, roi_w // 4))
+    cell_h = max(8, min(72, roi_h // 4))
+    step_x = max(4, cell_w // 2)
+    step_y = max(4, cell_h // 2)
+
+    scale_x = w / 1080.0
+    scale_y = h / 958.0
+    video_boxes: list[tuple[int, int, int, int]] = []
+    for it in ocr_items or ():
+        txt = str(it.get("text", "")).strip()
+        if RE_VIDEO_DURATION_OCR.match(txt):
+            vx = int(it.get("cx", -1))
+            vy = int(it.get("cy", -1))
+            if vx >= 0 and vy >= 0:
+                video_boxes.append(
+                    (
+                        int(round(vx - 105 * scale_x)),
+                        int(round(vy - 105 * scale_y)),
+                        int(round(vx + 25 * scale_x)),
+                        int(round(vy + 105 * scale_y)),
+                    )
+                )
+
+    xs = list(range(roi_x0, max(roi_x0 + 1, roi_x1 - cell_w + 1), step_x))
+    last_x = roi_x1 - cell_w
+    if last_x >= roi_x0 and (not xs or xs[-1] != last_x):
+        xs.append(last_x)
+    ys = list(range(roi_y0, max(roi_y0 + 1, roi_y1 - cell_h + 1), step_y))
+    last_y = roi_y1 - cell_h
+    if last_y >= roi_y0 and (not ys or ys[-1] != last_y):
+        ys.append(last_y)
+
+    px_sx = max(1, cell_w // 18)
+    px_sy = max(1, cell_h // 18)
+    best_solid: tuple[float, float, float, float, int, int, list[int]] | None = None
+    best_any: tuple[float, float, float, float, int, int, list[int]] | None = None
+    candidates = 0
+
+    for y0 in ys:
+        y1 = min(h, y0 + cell_h)
+        cy = (y0 + y1) // 2
+        for x0 in xs:
+            x1 = min(w, x0 + cell_w)
+            cx = (x0 + x1) // 2
+            if any(vx0 <= cx <= vx1 and vy0 <= cy <= vy1 for vx0, vy0, vx1, vy1 in video_boxes):
+                continue
+            n = 0
+            luma_sum = 0.0
+            luma_sq = 0.0
+            nb = 0
+            blue_ui = 0
+            for y in range(y0, y1, px_sy):
+                row_base = y * w * 3
+                for x in range(x0, x1, px_sx):
+                    off = row_base + x * 3
+                    r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+                    lu = 0.299 * r + 0.587 * g + 0.114 * b
+                    luma_sum += lu
+                    luma_sq += lu * lu
+                    if lu >= 18.0:
+                        nb += 1
+                    if b >= 140 and b >= r + 50:
+                        blue_ui += 1
+                    n += 1
+            if n == 0:
+                continue
+            mean_l = luma_sum / n
+            contrast = max(0.0, (luma_sq / n) - (mean_l * mean_l)) ** 0.5
+            nb_ratio = nb / n
+            blue_ratio = blue_ui / n
+            if mean_l < min_mean_luma or nb_ratio < min_nonblack_ratio or blue_ratio >= 0.65:
+                continue
+            candidates += 1
+            score = contrast * nb_ratio + 0.25 * min(mean_l, 200.0)
+            rec = (score, contrast, mean_l, nb_ratio, cx, cy, [x0, y0, x1, y1])
+            if nb_ratio >= 0.80 and (best_solid is None or rec > best_solid):
+                best_solid = rec
+            if best_any is None or rec > best_any:
+                best_any = rec
+
+    winner = best_solid or best_any
+    if winner is None:
+        return {
+            "found": False,
+            "xy": [int(fallback[0]), int(fallback[1])],
+            "cx": int(fallback[0]),
+            "cy": int(fallback[1]),
+            "mean_luma": 0.0,
+            "contrast": 0.0,
+            "nonblack_ratio": 0.0,
+            "candidates": 0,
+        }
+    return {
+        "found": True,
+        "xy": [winner[4], winner[5]],
+        "cx": winner[4],
+        "cy": winner[5],
+        "score": round(winner[0], 2),
+        "contrast": round(winner[1], 2),
+        "mean_luma": round(winner[2], 2),
+        "nonblack_ratio": round(winner[3], 4),
+        "box": winner[6],
+        "candidates": candidates,
+    }
+
+
+def _scan_strip_clusters_y(
+    rgb: bytes,
+    w: int,
+    h: int,
+    x0: int,
+    x1: int,
+    y0: int,
+    y1: int,
+    predicate: Callable[[int, int, int], bool],
+    *,
+    min_px: int,
+    max_gap: int,
+) -> list[dict[str, Any]]:
+    clusters: list[dict[str, Any]] = []
+    cur_pts: list[tuple[int, int]] = []
+    gap = 0
+    for y in range(max(0, y0), min(h, y1)):
+        row_base = y * w * 3
+        row_hit = False
+        for x in range(max(0, x0), min(w, x1)):
+            off = row_base + x * 3
+            if predicate(rgb[off], rgb[off + 1], rgb[off + 2]):
+                cur_pts.append((x, y))
+                row_hit = True
+        if row_hit:
+            gap = 0
+        elif cur_pts:
+            gap += 1
+            if gap > max_gap:
+                if len(cur_pts) >= min_px:
+                    xs = [p[0] for p in cur_pts]
+                    ys = [p[1] for p in cur_pts]
+                    clusters.append(
+                        {
+                            "px": len(cur_pts),
+                            "cx": (min(xs) + max(xs)) // 2,
+                            "cy": (min(ys) + max(ys)) // 2,
+                            "bbox": [min(xs), min(ys), max(xs), max(ys)],
+                        }
+                    )
+                cur_pts = []
+                gap = 0
+    if len(cur_pts) >= min_px:
+        xs = [p[0] for p in cur_pts]
+        ys = [p[1] for p in cur_pts]
+        clusters.append(
+            {
+                "px": len(cur_pts),
+                "cx": (min(xs) + max(xs)) // 2,
+                "cy": (min(ys) + max(ys)) // 2,
+                "bbox": [min(xs), min(ys), max(xs), max(ys)],
+            }
+        )
+    return clusters
+
+
+def find_photo_single_bottom_controls(png_path: Path) -> dict[str, Any]:
+    """Locate single-photo bottom capsule controls (trash/edit/info/favorite/share) in wori=4.
+
+    Scans the dark bottom control strip (`x in [0.922*w .. 0.976*w]`, strictly below the
+    filmstrip and above the Home indicator) for iOS system-blue icon clusters. The central
+    3-icon pill always groups `(edit, info, favorite)` in ascending `y` with spacing ~50 px,
+    flanked by `trash` (smaller `y`) and `share` (larger `y`).
+    """
+    try:
+        w, h, rgb = decode_png_rgb(Path(png_path))
+    except Exception:
+        return {}
+    if w < 120 or h < 120:
+        return {}
+    scale = h / 958.0
+    x0 = int(round(w * 0.922))
+    x1 = int(round(w * 0.976))
+    y0 = int(round(h * 0.28))
+    y1 = int(round(h * 0.72))
+    clusters = _scan_strip_clusters_y(
+        rgb,
+        w,
+        h,
+        x0,
+        x1,
+        y0,
+        y1,
+        lambda r, _g, b: b >= 120 and b >= r + 40,
+        min_px=max(8, int(round(25 * scale * scale))),
+        max_gap=max(2, int(round(6 * scale))),
+    )
+    out: dict[str, Any] = {"clusters": clusters}
+    d_min = max(8, int(round(30 * scale)))
+    d_max = max(16, int(round(75 * scale)))
+    d_tol = max(4, int(round(20 * scale)))
+    outer_min = max(14, int(round(60 * scale)))
+
+    triplet: tuple[int, int, int] | None = None
+    for i in range(len(clusters) - 2):
+        d1 = clusters[i + 1]["cy"] - clusters[i]["cy"]
+        d2 = clusters[i + 2]["cy"] - clusters[i + 1]["cy"]
+        if d_min <= d1 <= d_max and d_min <= d2 <= d_max and abs(d1 - d2) <= d_tol:
+            triplet = (i, i + 1, i + 2)
+            break
+    if triplet is not None:
+        i0, i1, i2 = triplet
+        out["edit"] = (int(clusters[i0]["cx"]), int(clusters[i0]["cy"]))
+        out["info"] = (int(clusters[i1]["cx"]), int(clusters[i1]["cy"]))
+        out["favorite"] = (int(clusters[i2]["cx"]), int(clusters[i2]["cy"]))
+        if i0 > 0 and (clusters[i0]["cy"] - clusters[i0 - 1]["cy"]) >= outer_min:
+            out["trash"] = (int(clusters[i0 - 1]["cx"]), int(clusters[i0 - 1]["cy"]))
+        if i2 + 1 < len(clusters) and (clusters[i2 + 1]["cy"] - clusters[i2]["cy"]) >= outer_min:
+            out["share"] = (int(clusters[i2 + 1]["cx"]), int(clusters[i2 + 1]["cy"]))
+    return out
+
+
+def find_photo_single_top_controls(png_path: Path) -> dict[str, tuple[int, int]]:
+    """Locate single-photo top bar blue controls (`more` at top-right, `back` at top-left) in wori=4."""
+    try:
+        w, h, rgb = decode_png_rgb(Path(png_path))
+    except Exception:
+        return {}
+    if w < 120 or h < 120:
+        return {}
+    scale = h / 958.0
+    x0 = int(round(w * 0.020))
+    x1 = int(round(w * 0.068))
+    out: dict[str, tuple[int, int]] = {}
+    more_cl = _scan_strip_clusters_y(
+        rgb,
+        w,
+        h,
+        x0,
+        x1,
+        int(round(h * 0.005)),
+        int(round(h * 0.065)),
+        lambda r, _g, b: b >= 120 and b >= r + 40,
+        min_px=max(8, int(round(18 * scale * scale))),
+        max_gap=max(4, int(round(12 * scale))),
+    )
+    if more_cl:
+        best = max(more_cl, key=lambda c: c["px"])
+        out["more"] = (int(best["cx"]), int(best["cy"]))
+    back_cl = _scan_strip_clusters_y(
+        rgb,
+        w,
+        h,
+        x0,
+        x1,
+        int(round(h * 0.935)),
+        int(round(h * 0.995)),
+        lambda r, _g, b: b >= 120 and b >= r + 40,
+        min_px=max(8, int(round(20 * scale * scale))),
+        max_gap=max(2, int(round(8 * scale))),
+    )
+    if back_cl:
+        best = max(back_cl, key=lambda c: c["px"])
+        out["back"] = (int(best["cx"]), int(best["cy"]))
+    return out
+
+
+def find_photo_edit_crop_control(png_path: Path) -> tuple[int, int] | None:
+    """Locate the Crop mode tab icon in iPadOS 18 Edit mode (`wori=4`) via pixel clustering.
+
+    Handles both portrait bottom-bar mode strip (`Adjust / Filters / Crop` along `y`, picking
+    smallest `y` = visual right-most tab) and regular-width left rail (`x` stack along visual
+    left `y > 0.88*h`, picking largest `x` = visual bottom-most tab).
+    """
+    try:
+        w, h, rgb = decode_png_rgb(Path(png_path))
+    except Exception:
+        return None
+    if w < 120 or h < 120:
+        return None
+    scale = h / 958.0
+    min_px = max(10, int(round(30 * scale * scale)))
+    max_gap = max(3, int(round(8 * scale)))
+    # 1. Visual bottom bar (wori=4 portrait edit layout)
+    bot_cl = _scan_strip_clusters_y(
+        rgb,
+        w,
+        h,
+        int(round(w * 0.89)),
+        int(round(w * 0.97)),
+        int(round(h * 0.25)),
+        int(round(h * 0.75)),
+        lambda r, g, b: (0.299 * r + 0.587 * g + 0.114 * b) >= 145.0,
+        min_px=min_px,
+        max_gap=max_gap,
+    )
+    if len(bot_cl) >= 3:
+        d_min = max(12, int(round(45 * scale)))
+        d_max = max(30, int(round(180 * scale)))
+        for i in range(len(bot_cl) - 2):
+            d1 = bot_cl[i + 1]["cy"] - bot_cl[i]["cy"]
+            d2 = bot_cl[i + 2]["cy"] - bot_cl[i + 1]["cy"]
+            if d_min <= d1 <= d_max and d_min <= d2 <= d_max and abs(d1 - d2) <= int(round(45 * scale)):
+                return (int(bot_cl[i]["cx"]), int(bot_cl[i]["cy"]))
+    # 2. Visual left rail (wori=4 regular-width edit layout: Adjust / Filters / Crop stacked along +x)
+    rail_x0 = int(round(w * 0.25))
+    rail_x1 = int(round(w * 0.75))
+    rail_y0 = int(round(h * 0.88))
+    rail_y1 = int(round(h * 0.975))
+    rail_cl: list[dict[str, Any]] = []
+    cur_pts: list[tuple[int, int]] = []
+    gap = 0
+    for x in range(max(0, rail_x0), min(w, rail_x1)):
+        col_hit = False
+        for y in range(max(0, rail_y0), min(h, rail_y1)):
+            off = (y * w + x) * 3
+            lu = 0.299 * rgb[off] + 0.587 * rgb[off + 1] + 0.114 * rgb[off + 2]
+            if lu >= 145.0:
+                cur_pts.append((x, y))
+                col_hit = True
+        if col_hit:
+            gap = 0
+        elif cur_pts:
+            gap += 1
+            if gap > max_gap:
+                if len(cur_pts) >= min_px:
+                    xs_p = [p[0] for p in cur_pts]
+                    ys_p = [p[1] for p in cur_pts]
+                    rail_cl.append({"cx": (min(xs_p) + max(xs_p)) // 2, "cy": (min(ys_p) + max(ys_p)) // 2})
+                cur_pts = []
+                gap = 0
+    if len(cur_pts) >= min_px:
+        xs_p = [p[0] for p in cur_pts]
+        ys_p = [p[1] for p in cur_pts]
+        rail_cl.append({"cx": (min(xs_p) + max(xs_p)) // 2, "cy": (min(ys_p) + max(ys_p)) // 2})
+    if len(rail_cl) >= 3:
+        scale_x = w / 1080.0
+        d_min_x = max(12, int(round(45 * scale_x)))
+        d_max_x = max(30, int(round(180 * scale_x)))
+        for i in range(len(rail_cl) - 2):
+            d1 = rail_cl[i + 1]["cx"] - rail_cl[i]["cx"]
+            d2 = rail_cl[i + 2]["cx"] - rail_cl[i + 1]["cx"]
+            if d_min_x <= d1 <= d_max_x and d_min_x <= d2 <= d_max_x and abs(d1 - d2) <= int(round(45 * scale_x)):
+                return (int(rail_cl[i + 2]["cx"]), int(rail_cl[i + 2]["cy"]))
+    return None
+
+
+def find_photo_edit_rotate_control(png_path: Path) -> tuple[int, int] | None:
+    """Locate the 90-degree Rotate icon in visual top-left of Crop mode (`wori=4`)."""
+    try:
+        w, h, rgb = decode_png_rgb(Path(png_path))
+    except Exception:
+        return None
+    if w < 120 or h < 120:
+        return None
+    scale = h / 958.0
+    clusters = _scan_strip_clusters_y(
+        rgb,
+        w,
+        h,
+        int(round(w * 0.022)),
+        int(round(w * 0.082)),
+        int(round(h * 0.72)),
+        int(round(h * 0.96)),
+        lambda r, g, b: (0.299 * r + 0.587 * g + 0.114 * b) >= 150.0,
+        min_px=max(8, int(round(20 * scale * scale))),
+        max_gap=max(2, int(round(7 * scale))),
+    )
+    # Visual left-to-right is descending `y`: Flip is largest `y`, Rotate 90 deg is 2nd largest `y`.
+    if len(clusters) >= 2:
+        by_left = sorted(clusters, key=lambda c: c["cy"], reverse=True)
+        return (int(by_left[1]["cx"]), int(by_left[1]["cy"]))
+    return None
+
+
+def find_yellow_done_button(png_path: Path) -> tuple[int, int] | None:
+    """Locate the yellow `完成` / `Done` pill button in Edit mode (`wori=4` top-right or bottom-right)."""
+    try:
+        w, h, rgb = decode_png_rgb(Path(png_path))
+    except Exception:
+        return None
+    if w < 120 or h < 120:
+        return None
+    scale = h / 958.0
+    min_px = max(12, int(round(60 * scale * scale)))
+    max_gap = max(3, int(round(8 * scale)))
+    is_yellow = lambda r, g, b: r >= 200 and g >= 145 and b <= 90 and (r - b) >= 110
+    best: dict[str, Any] | None = None
+    for x0_f, x1_f in ((0.015, 0.095), (0.90, 0.98)):
+        cl = _scan_strip_clusters_y(
+            rgb,
+            w,
+            h,
+            int(round(w * x0_f)),
+            int(round(w * x1_f)),
+            int(round(h * 0.008)),
+            int(round(h * 0.22)),
+            is_yellow,
+            min_px=min_px,
+            max_gap=max_gap,
+        )
+        for c in cl:
+            if best is None or c["px"] > best["px"]:
+                best = c
+    if best is None:
+        return None
+    return (int(best["cx"]), int(best["cy"]))
+
+
 def find_ocr_target(
     items: list[dict[str, Any]],
     keywords: tuple[str, ...] | list[str],
@@ -428,11 +880,14 @@ def find_ocr_target(
     y_min: int = 0,
     y_max: int = 10000,
     exact: bool = False,
+    exclude_substrings: tuple[str, ...] = (),
 ) -> dict[str, Any] | None:
     """Locate the first OCR item matching any keyword within coordinate bounds."""
     for kw in keywords:
         for it in items:
             txt = str(it.get("text", "")).strip()
+            if exclude_substrings and any(ex in txt for ex in exclude_substrings):
+                continue
             cx = int(it.get("cx", -1))
             cy = int(it.get("cy", -1))
             if not (x_min <= cx <= x_max and y_min <= cy <= y_max):
@@ -707,23 +1162,23 @@ def run_photos_edit_session(
         )
         return _rc(r)
 
-    # Pre-step 0: Keepalive, unlock, and launch Photos.app
+    # Pre-step 0: Keepalive, wake + unlock (avoid stray wori=4 Today View swipe), and launch Photos.app
     zctl_fn(host, "keepalive", "480", timeout=15)
+    zctl_fn(host, "open", "wake", timeout=15)
+    _slp(0.6)
     zctl_fn(host, "open", "unlock", timeout=15)
     _slp(1.5)
-    _swipe(540, 900, 540, 220, ms=200)
-    _slp(1.2)
     r_open = zctl_fn(host, "open", "bundle:com.apple.mobileslideshow", timeout=25)
     _slp(3.5)
-    p_launch, sh_launch, _ocr_launch = _cap("00-photos-launch.png", run_ocr=True)
+    p_launch, sh_launch, ocr_launch = _cap("00-photos-launch.png", run_ocr=True)
 
-    # Step 1: Photos grid rapid vertical scroll (down x2, up x2)
+    # Step 1: Photos grid rapid vertical scroll along wori=4 vertical x-axis at y=320 (inside grid)
     s1_rcs = [
         _rc(r_open),
-        _swipe(540, 820, 540, 180, ms=130),
-        _swipe(540, 820, 540, 180, ms=130),
-        _swipe(540, 220, 540, 840, ms=140),
-        _swipe(540, 220, 540, 840, ms=140),
+        _swipe(820, 320, 220, 320, ms=180),
+        _swipe(220, 320, 820, 320, ms=140),
+        _swipe(220, 320, 820, 320, ms=140),
+        _swipe(760, 320, 260, 320, ms=160),
     ]
     _slp(1.5)
     p_scrolled, sh_scrolled, ocr_scrolled = _cap("01-photos-grid-scrolled.png", run_ocr=True)
@@ -735,9 +1190,15 @@ def run_photos_edit_session(
         "grid_diff": compare_png_diff(p_launch, p_scrolled),
     }
 
-    # Step 2: Open single photo -> double-tap zoom in -> pan -> double-tap restore 1x
+    # Step 2: Pick bright high-contrast still photo -> open -> double-tap zoom -> pan -> restore 1x
     s2_rcs: list[int] = []
-    s2_rcs.append(_tap(*PHOTOS_GRID_CELL_FALLBACK))
+    grid_pick = pick_bright_photo_grid_cell(p_scrolled, ocr_items=ocr_scrolled)
+    if not grid_pick.get("found") and sh_launch.get("valid_png"):
+        launch_pick = pick_bright_photo_grid_cell(p_launch, ocr_items=ocr_launch)
+        if launch_pick.get("found"):
+            grid_pick = launch_pick
+    grid_cell_xy = (int(grid_pick["cx"]), int(grid_pick["cy"]))
+    s2_rcs.append(_tap(*grid_cell_xy))
     _slp(1.8)
     p_single, sh_single, ocr_single = _cap("02a-photo-single.png", run_ocr=True)
 
@@ -765,6 +1226,8 @@ def run_photos_edit_session(
             and bool(sh_restored.get("ok"))
         ),
         "command_rcs": s2_rcs,
+        "grid_cell_xy": list(grid_cell_xy),
+        "grid_cell_pick": grid_pick,
         "single_vs_zoomed_diff": compare_png_diff(p_single, p_zoomed),
         "zoomed_vs_restored_diff": compare_png_diff(p_zoomed, p_restored),
     }
@@ -772,38 +1235,76 @@ def run_photos_edit_session(
     # Step 3: Enter Edit mode -> Crop + 90-degree Rotate -> Save
     zctl_fn(host, "keepalive", "480", timeout=15)
     s3_rcs: list[int] = []
-    edit_btn = find_ocr_target(ocr_restored, ("编辑", "Edit"), y_max=140)
-    if edit_btn is None and ocr_fn is not None:
-        # Tap once to reveal top toolbar if hidden
+    edit_btn = find_ocr_target(ocr_restored, ("编辑", "Edit"))
+    bottom_ctrls = find_photo_single_bottom_controls(p_restored) if sh_restored.get("valid_png") else {}
+    if edit_btn is None and not bottom_ctrls.get("edit") and ocr_fn is not None:
+        # Only tap center to reveal chrome when BOTH OCR text and bottom blue icon capsule are absent
         s3_rcs.append(_tap(*PHOTOS_CENTER_FALLBACK))
         _slp(0.8)
-        _, _, ocr_restored = _cap("03a0-photo-toolbar-reveal.png", run_ocr=True)
-        edit_btn = find_ocr_target(ocr_restored, ("编辑", "Edit"), y_max=140)
-    edit_xy = (int(edit_btn["cx"]), int(edit_btn["cy"])) if edit_btn else PHOTOS_BTN_EDIT_FALLBACK
+        p_reveal, sh_reveal, ocr_restored = _cap("03a0-photo-toolbar-reveal.png", run_ocr=True)
+        edit_btn = find_ocr_target(ocr_restored, ("编辑", "Edit"))
+        if sh_reveal.get("valid_png"):
+            bottom_ctrls = find_photo_single_bottom_controls(p_reveal)
+    if edit_btn is not None:
+        edit_xy = (int(edit_btn["cx"]), int(edit_btn["cy"]))
+        edit_source = "ocr"
+    elif bottom_ctrls.get("edit"):
+        edit_xy = tuple(bottom_ctrls["edit"])
+        edit_source = "pixel_capsule"
+    else:
+        edit_xy = PHOTOS_BTN_EDIT_FALLBACK
+        edit_source = "fallback"
     s3_rcs.append(_tap(*edit_xy))
-    _slp(2.0)
-    _, sh_edit, ocr_edit = _cap("03a-photo-edit-mode.png", run_ocr=True)
+    _slp(2.2)
+    p_edit, sh_edit, ocr_edit = _cap("03a-photo-edit-mode.png", run_ocr=True)
 
     crop_btn = find_ocr_target(ocr_edit, ("裁剪", "Crop"))
-    crop_xy = (int(crop_btn["cx"]), int(crop_btn["cy"])) if crop_btn else PHOTOS_BTN_CROP_FALLBACK
+    crop_px = find_photo_edit_crop_control(p_edit) if (crop_btn is None and sh_edit.get("valid_png")) else None
+    if crop_btn is not None:
+        crop_xy = (int(crop_btn["cx"]), int(crop_btn["cy"]))
+        crop_source = "ocr"
+    elif crop_px is not None:
+        crop_xy = crop_px
+        crop_source = "pixel"
+    else:
+        crop_xy = PHOTOS_BTN_CROP_FALLBACK
+        crop_source = "fallback"
     s3_rcs.append(_tap(*crop_xy))
-    _slp(1.4)
-    _, sh_crop, ocr_crop = _cap("03b-photo-edit-crop.png", run_ocr=True)
+    _slp(1.5)
+    p_crop, sh_crop, ocr_crop = _cap("03b-photo-edit-crop.png", run_ocr=True)
 
-    rot_btn = find_ocr_target(ocr_crop, ("旋转", "Rotate"), y_max=160)
-    rot_xy = (int(rot_btn["cx"]), int(rot_btn["cy"])) if rot_btn else PHOTOS_BTN_ROTATE_FALLBACK
+    rot_btn = find_ocr_target(ocr_crop, ("旋转", "Rotate"))
+    rot_px = find_photo_edit_rotate_control(p_crop) if (rot_btn is None and sh_crop.get("valid_png")) else None
+    if rot_btn is not None:
+        rot_xy = (int(rot_btn["cx"]), int(rot_btn["cy"]))
+        rot_source = "ocr"
+    elif rot_px is not None:
+        rot_xy = rot_px
+        rot_source = "pixel"
+    else:
+        rot_xy = PHOTOS_BTN_ROTATE_FALLBACK
+        rot_source = "fallback"
     s3_rcs.append(_tap(*rot_xy))
     _slp(1.2)
-    # Slight crop frame inward drag on right edge
-    s3_rcs.append(_swipe(860, 480, 800, 480, ms=220))
+    # Visual horizontal inward crop drag along wori=4 right crop edge (avoids triggering Info swipe-up)
+    s3_rcs.append(_swipe(480, 140, 480, 220, ms=220))
     _slp(1.0)
-    _, sh_rot, ocr_rot = _cap("03c-photo-edit-rotated.png", run_ocr=True)
+    p_rot, sh_rot, ocr_rot = _cap("03c-photo-edit-rotated.png", run_ocr=True)
 
-    done_btn = find_ocr_target(ocr_rot, ("完成", "Done"), y_max=140)
-    done_xy = (int(done_btn["cx"]), int(done_btn["cy"])) if done_btn else PHOTOS_BTN_DONE_FALLBACK
+    done_btn = find_ocr_target(ocr_rot, ("完成", "Done"))
+    done_px = find_yellow_done_button(p_rot) if (done_btn is None and sh_rot.get("valid_png")) else None
+    if done_btn is not None:
+        done_xy = (int(done_btn["cx"]), int(done_btn["cy"]))
+        done_source = "ocr"
+    elif done_px is not None:
+        done_xy = done_px
+        done_source = "pixel_yellow"
+    else:
+        done_xy = PHOTOS_BTN_DONE_FALLBACK
+        done_source = "fallback"
     s3_rcs.append(_tap(*done_xy))
-    _slp(2.4)
-    _, sh_saved, ocr_saved = _cap("03d-photo-edit-saved.png", run_ocr=True)
+    _slp(2.5)
+    p_saved, sh_saved, ocr_saved = _cap("03d-photo-edit-saved.png", run_ocr=True)
     steps["step3_edit_crop_rotate_save"] = {
         "ok": (
             all(rc == 0 for rc in s3_rcs)
@@ -814,66 +1315,98 @@ def run_photos_edit_session(
         ),
         "command_rcs": s3_rcs,
         "edit_xy": list(edit_xy),
+        "edit_source": edit_source,
         "crop_xy": list(crop_xy),
+        "crop_source": crop_source,
         "rotate_xy": list(rot_xy),
+        "rotate_source": rot_source,
         "done_xy": list(done_xy),
+        "done_source": done_source,
+        "single_vs_edit_diff": compare_png_diff(p_restored, p_edit),
+        "edit_vs_rotated_diff": compare_png_diff(p_edit, p_rot),
+        "rotated_vs_saved_diff": compare_png_diff(p_rot, p_saved),
     }
 
     # Step 4: Duplicate (when menu offers it) -> Delete test copy -> Recently Deleted -> Recover
     s4_rcs: list[int] = []
     duplicated = False
-    more_btn = find_ocr_target(ocr_saved, ("更多", "More", "..."), y_max=140)
+    p_cur_photo = p_saved
+    sh_cur_photo = sh_saved
+    more_btn = find_ocr_target(ocr_saved, ("更多", "More", "..."))
+    top_ctrls = find_photo_single_top_controls(p_saved) if (more_btn is None and sh_saved.get("valid_png")) else {}
+    more_xy: tuple[int, int] | None = None
     if more_btn is not None:
-        s4_rcs.append(_tap(int(more_btn["cx"]), int(more_btn["cy"])))
+        more_xy = (int(more_btn["cx"]), int(more_btn["cy"]))
+    elif top_ctrls.get("more"):
+        more_xy = tuple(top_ctrls["more"])
+    if more_xy is not None:
+        s4_rcs.append(_tap(*more_xy))
         _slp(1.0)
         _, _, ocr_more = _cap("04a0-photo-more-menu.png", run_ocr=True)
-        dup_btn = find_ocr_target(ocr_more, ("复制", "Duplicate"), y_min=80)
+        dup_btn = find_ocr_target(ocr_more, ("复制", "Duplicate"))
         if dup_btn is not None:
             s4_rcs.append(_tap(int(dup_btn["cx"]), int(dup_btn["cy"])))
             _slp(1.6)
             duplicated = True
-            _, _, ocr_saved = _cap("04a1-photo-duplicated.png", run_ocr=True)
+            p_cur_photo, sh_cur_photo, ocr_saved = _cap("04a1-photo-duplicated.png", run_ocr=True)
         else:
             s4_rcs.append(_tap(*PHOTOS_CENTER_FALLBACK))
             _slp(0.6)
 
     trash_btn = find_ocr_target(ocr_saved, ("删除", "Delete"))
-    trash_xy = (int(trash_btn["cx"]), int(trash_btn["cy"])) if trash_btn else PHOTOS_BTN_TRASH_FALLBACK
+    saved_bottom = find_photo_single_bottom_controls(p_cur_photo) if (trash_btn is None and sh_cur_photo.get("valid_png")) else {}
+    if trash_btn is not None:
+        trash_xy = (int(trash_btn["cx"]), int(trash_btn["cy"]))
+    elif saved_bottom.get("trash"):
+        trash_xy = tuple(saved_bottom["trash"])
+    else:
+        trash_xy = PHOTOS_BTN_TRASH_FALLBACK
     s4_rcs.append(_tap(*trash_xy))
     _slp(1.4)
     _, sh_del_sheet, ocr_del_sheet = _cap("04a-photo-delete-sheet.png", run_ocr=True)
 
-    del_confirm = find_ocr_target(ocr_del_sheet, ("删除照片", "删除", "Delete Photo", "Delete"), y_min=120)
-    del_confirm_xy = (int(del_confirm["cx"]), int(del_confirm["cy"])) if del_confirm else (540, 620)
+    del_confirm = find_ocr_target(
+        ocr_del_sheet,
+        ("删除照片", "删除1张照片", "Delete Photo", "删除", "Delete"),
+        exclude_substrings=("最近删除", "保留", "图库中", "will be", "30天", "30 day"),
+    )
+    del_confirm_xy = (int(del_confirm["cx"]), int(del_confirm["cy"])) if del_confirm else PHOTOS_BTN_DEL_CONFIRM_FALLBACK
     s4_rcs.append(_tap(*del_confirm_xy))
     _slp(2.0)
-    _, sh_after_del, ocr_after_del = _cap("04b-photo-after-delete.png", run_ocr=True)
+    p_after_del, sh_after_del, ocr_after_del = _cap("04b-photo-after-delete.png", run_ocr=True)
 
     # Return to library / sidebar and open Recently Deleted
-    back_btn = find_ocr_target(ocr_after_del, ("返回", "照片", "Library", "Back"), x_max=220, y_max=120)
-    back_xy = (int(back_btn["cx"]), int(back_btn["cy"])) if back_btn else PHOTOS_BTN_BACK_FALLBACK
+    back_btn = find_ocr_target(ocr_after_del, ("返回", "照片", "Library", "Back"), x_max=220)
+    after_top = find_photo_single_top_controls(p_after_del) if (back_btn is None and sh_after_del.get("valid_png")) else {}
+    if back_btn is not None:
+        back_xy = (int(back_btn["cx"]), int(back_btn["cy"]))
+    elif after_top.get("back"):
+        back_xy = tuple(after_top["back"])
+    else:
+        back_xy = PHOTOS_BTN_BACK_FALLBACK
     s4_rcs.append(_tap(*back_xy))
     _slp(1.6)
     _, _, ocr_grid_back = _cap("04b2-photos-grid-back.png", run_ocr=True)
 
-    rd_btn = find_ocr_target(ocr_grid_back, ("最近删除", "Recently Deleted"), x_max=480)
+    rd_btn = find_ocr_target(ocr_grid_back, ("最近删除", "Recently Deleted"))
     if rd_btn is None:
         s4_rcs.append(_tap(*PHOTOS_BTN_SIDEBAR_FALLBACK))
         _slp(1.4)
         _, _, ocr_sb = _cap("04b3-photos-sidebar.png", run_ocr=True)
-        rd_btn = find_ocr_target(ocr_sb, ("最近删除", "Recently Deleted"), x_max=480)
+        rd_btn = find_ocr_target(ocr_sb, ("最近删除", "Recently Deleted"))
         if rd_btn is None:
-            s4_rcs.append(_swipe(120, 760, 120, 240, ms=220))
+            # Scroll visual left sidebar down along wori=4 x-axis (y=820 is visual left)
+            s4_rcs.append(_swipe(760, 820, 220, 820, ms=220))
             _slp(1.2)
             _, _, ocr_sb = _cap("04b4-photos-sidebar-scroll.png", run_ocr=True)
-            rd_btn = find_ocr_target(ocr_sb, ("最近删除", "Recently Deleted"), x_max=480)
+            rd_btn = find_ocr_target(ocr_sb, ("最近删除", "Recently Deleted"))
 
-    rd_xy = (int(rd_btn["cx"]), int(rd_btn["cy"])) if rd_btn else (140, 760)
+    rd_xy = (int(rd_btn["cx"]), int(rd_btn["cy"])) if rd_btn else PHOTOS_RD_FALLBACK
     s4_rcs.append(_tap(*rd_xy))
     _slp(2.0)
     _, sh_rd, ocr_rd = _cap("04c-recently-deleted.png", run_ocr=True)
 
-    sel_btn = find_ocr_target(ocr_rd, ("选择", "Select"), x_min=480, y_max=120)
+    sel_btn = find_ocr_target(ocr_rd, ("选择", "Select"))
     sel_xy = (int(sel_btn["cx"]), int(sel_btn["cy"])) if sel_btn else PHOTOS_BTN_SELECT_FALLBACK
     s4_rcs.append(_tap(*sel_xy))
     _slp(1.2)
@@ -881,13 +1414,13 @@ def run_photos_edit_session(
     _slp(1.0)
     _, _, ocr_rd_sel = _cap("04c2-recently-deleted-selected.png", run_ocr=True)
 
-    rec_btn = find_ocr_target(ocr_rd_sel, ("恢复", "全部恢复", "Recover", "Recover All"), y_min=100)
-    rec_xy = (int(rec_btn["cx"]), int(rec_btn["cy"])) if rec_btn else (940, 912)
+    rec_btn = find_ocr_target(ocr_rd_sel, ("恢复", "全部恢复", "Recover", "Recover All"))
+    rec_xy = (int(rec_btn["cx"]), int(rec_btn["cy"])) if rec_btn else PHOTOS_RECOVER_FALLBACK
     s4_rcs.append(_tap(*rec_xy))
     _slp(1.4)
     _, _, ocr_rec_conf = _cap("04d-recover-confirm.png", run_ocr=True)
 
-    rec_conf = find_ocr_target(ocr_rec_conf, ("恢复照片", "恢复", "Recover Photo", "Recover"), y_min=100)
+    rec_conf = find_ocr_target(ocr_rec_conf, ("恢复照片", "恢复", "Recover Photo", "Recover"))
     if rec_conf is not None:
         s4_rcs.append(_tap(int(rec_conf["cx"]), int(rec_conf["cy"])))
         _slp(2.0)

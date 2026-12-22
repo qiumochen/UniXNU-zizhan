@@ -288,6 +288,199 @@ class TestRunWaveCc30Stress(unittest.TestCase):
             self.assertEqual(v["failed_rounds"], [2, 3])
             self.assertEqual(v["rounds_passed"], 2)
 
+    def test_6_transient_settle_polling_rotate_ready_and_no_today_view_swipe(self) -> None:
+        mod = _load_mod()
+        # 6a. Unit test poll helpers directly
+        open_seq = iter(
+            [
+                {"found": True, "pstate": 1, "whid": 0, "modules_ok": True},
+                {"found": True, "pstate": 1, "whid": 0, "modules_ok": True},
+                {"found": True, "pstate": 2, "whid": 0, "modules_ok": True},
+            ]
+        )
+        cc_res, open_polls = mod.poll_cc_open_settled(lambda: next(open_seq), max_attempts=5, poll_wait_s=0.0)
+        self.assertEqual(cc_res["pstate"], 2)
+        self.assertEqual(open_polls, 2)
+
+        dis_seq = iter([{"cc_state": 3}, {"cc_state": 3}, {"cc_state": 0}])
+        dis_res, dis_polls = mod.poll_cc_dismiss_settled(lambda: next(dis_seq), max_attempts=5, poll_wait_s=0.0)
+        self.assertEqual(dis_res["cc_state"], 0)
+        self.assertEqual(dis_polls, 2)
+
+        # Stuck at cc_state=2 stops immediately (does not spin)
+        stuck_calls = {"n": 0}
+        def _stuck_q():
+            stuck_calls["n"] += 1
+            return {"cc_state": 2}
+        stuck_res, stuck_polls = mod.poll_cc_dismiss_settled(_stuck_q, max_attempts=5, poll_wait_s=0.0)
+        self.assertEqual(stuck_res["cc_state"], 2)
+        self.assertEqual(stuck_polls, 0)
+        self.assertEqual(stuck_calls["n"], 1)
+
+        ori_seq = iter([{"active_ori": 4}, {"active_ori": 4}, {"active_ori": 1}])
+        ori_res, ori_polls = mod.poll_orient_settled(lambda: next(ori_seq), 1, max_attempts=5, poll_wait_s=0.0)
+        self.assertEqual(ori_res["active_ori"], 1)
+        self.assertEqual(ori_polls, 2)
+
+        # 6b. End-to-end 3-round session simulating live 22H374 transient states:
+        #   - Round 1 (fast_pull): pstate 1 -> 2, dismiss cc_state 3 -> 0
+        #   - Round 2 (slow_pull): pstate stays 1 across polls with whid=0 & 12/12 pop=1.0 anims=0 -> PASS
+        #   - Round 3 (rotate_pull, ori 4->1): orient-status lags 4 -> 1 before CC pull, then pstate 1 -> 2
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            zctl_log: list[tuple[str, ...]] = []
+            st = {
+                "last_open": "",
+                "ori_target": 4,
+                "ori_polls_after_accel": 0,
+                "cc_polls_in_round": 0,
+                "dis_polls_in_round": 0,
+                "round_idx": 0,
+            }
+
+            def _fake_accel(_h: str, params: dict[str, str]) -> tuple[int, str]:
+                if params.get("state") != "auto":
+                    st["ori_target"] = 1
+                    st["ori_polls_after_accel"] = 0
+                return 200, "OK"
+
+            def _fake_zctl(_h: str, *zargs: str, timeout: float = 30.0):
+                zctl_log.append(tuple(zargs))
+                cmd = zargs[0]
+                if cmd == "swipe" and zargs[1:] in (
+                    ("40", "180", "640", "180", "--ms", "110"),
+                    ("40", "180", "640", "180", "--ms", "320"),
+                    ("2000", "40", "2000", "640", "--ms", "180"),
+                ):
+                    st["round_idx"] += 1
+                    st["cc_polls_in_round"] = 0
+                    st["dis_polls_in_round"] = 0
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "open":
+                    st["last_open"] = zargs[1]
+                    if zargs[1] == "cc-status":
+                        st["cc_polls_in_round"] += 1
+                    elif zargs[1] == "orient-status":
+                        if st["round_idx"] == 2 and st["ori_target"] == 1:
+                            st["ori_polls_after_accel"] += 1
+                        else:
+                            st["dis_polls_in_round"] += 1
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 64, 64, (80, 130, 170))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "log":
+                    if "--since" in zargs and zargs[zargs.index("--since") + 1] == "0":
+                        return SimpleNamespace(returncode=0, stdout=_healthy_klog(), stderr="")
+                    if st["last_open"] == "cc-status":
+                        if st["round_idx"] == 2:
+                            # Stays pstate=1 across all 5 polls with whid=0 & 12/12 settled modules
+                            return SimpleNamespace(
+                                returncode=0,
+                                stdout=_make_cc_status_block(ori=4, pstate=1, count=12, pop=1.0, anims=0),
+                                stderr="",
+                            )
+                        ps = 1 if st["cc_polls_in_round"] == 1 else 2
+                        ori = 1 if st["round_idx"] == 3 else 4
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=_make_cc_status_block(ori=ori, pstate=ps, count=12, pop=1.0, anims=0),
+                            stderr="",
+                        )
+                    # orient-status: rotate wait (before round 3 pull) vs dismiss wait
+                    if st["round_idx"] == 2 and st["ori_target"] == 1:
+                        active_ori = 4 if st["ori_polls_after_accel"] == 1 else 1
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=f"Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori={active_ori} cc_state=0\n",
+                            stderr="",
+                        )
+                    cc_st = 3 if st["dis_polls_in_round"] == 1 else 0
+                    ori = 1 if st["round_idx"] == 3 else 4
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=f"Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori={ori} cc_state={cc_st}\n",
+                        stderr="",
+                    )
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep = mod.run_cc30_stress_session(
+                host="127.0.0.1",
+                src_root=out_dir,
+                out_dir=out_dir,
+                rounds_count=3,
+                zctl_fn=_fake_zctl,
+                accel_fn=_fake_accel,
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+            self.assertTrue(rep["cc30_verdict"]["ok"], rep["cc30_verdict"])
+            self.assertEqual(rep["cc30_verdict"]["rounds_passed"], 3)
+            # Startup uses wake + unlock without stray wori=4 Today-View swipe
+            self.assertIn(("open", "wake"), zctl_log[:4])
+            self.assertIn(("open", "unlock"), zctl_log[:4])
+            self.assertNotIn(("swipe", "1080", "1800", "1080", "440", "--ms", "200"), zctl_log)
+            # Round 1 settled pstate 1->2 and dismiss 3->0 in 1 extra poll each
+            self.assertEqual(rep["rounds"][0]["cc_pstate"], 2)
+            self.assertEqual(rep["rounds"][0]["cc_open_polls"], 1)
+            self.assertEqual(rep["rounds"][0]["dismiss_cc_state"], 0)
+            self.assertEqual(rep["rounds"][0]["dismiss_polls"], 1)
+            # Round 2 accepted settled pstate=1 with 12/12 pop=1.0 anims=0 after bounded polls
+            self.assertEqual(rep["rounds"][1]["cc_pstate"], 1)
+            self.assertEqual(rep["rounds"][1]["cc_open_polls"], 4)
+            # Round 3 waited for active_ori=1 before pulling Control Center
+            self.assertEqual(rep["rounds"][2]["rotate_polls"], 1)
+            self.assertEqual(rep["rounds"][2]["rotate_active_ori"], 1)
+            self.assertEqual(rep["rounds"][2]["cc_pstate"], 2)
+
+        # 6c. Negative control: pstate=1 with bad modules (pop=0.50) OR stuck dismiss cc_state=3 MUST FAIL
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            st2 = {"last_open": "", "r": 0}
+
+            def _bad_zctl(_h: str, *zargs: str, timeout: float = 30.0):
+                cmd = zargs[0]
+                if cmd == "swipe":
+                    st2["r"] += 1
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "open":
+                    st2["last_open"] = zargs[1]
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 64, 64, (80, 120, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "log":
+                    if "--since" in zargs and zargs[zargs.index("--since") + 1] == "0":
+                        return SimpleNamespace(returncode=0, stdout=_healthy_klog(), stderr="")
+                    if st2["last_open"] == "cc-status":
+                        if st2["r"] == 1:
+                            return SimpleNamespace(returncode=0, stdout=_make_cc_status_block(pstate=1, pop=0.50, anims=0), stderr="")
+                        return SimpleNamespace(returncode=0, stdout=_make_cc_status_block(pstate=2, pop=1.0, anims=0), stderr="")
+                    cc_st = 3 if st2["r"] == 2 else 0
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=f"Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori=4 cc_state={cc_st}\n",
+                        stderr="",
+                    )
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep_bad = mod.run_cc30_stress_session(
+                host="127.0.0.1",
+                src_root=out_dir,
+                out_dir=out_dir,
+                rounds_count=2,
+                zctl_fn=_bad_zctl,
+                accel_fn=lambda _h, _p: (200, "OK"),
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+            self.assertFalse(rep_bad["cc30_verdict"]["ok"])
+            self.assertEqual(rep_bad["cc30_verdict"]["failed_rounds"], [1, 2])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

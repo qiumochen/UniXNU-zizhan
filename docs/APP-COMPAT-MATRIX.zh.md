@@ -1,6 +1,6 @@
-# 第三方 App 实机兼容矩阵总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
+# 第三方 App 实机兼容总表（MIX Fold 2 / zizhan — iPadOS 18.7.10 / 22H374）
 
-本表汇总 `UniXNU-zizhan` 截至 **2026-12-22** 累计验证的 **100 款第三方 / 用户态应用**。已达成 `100/100` 款实机直装成功（`MIInstallerClient ok=1`），其中 **91 款实机首屏及交互目视截屏双核验 `DEVICE_RENDER_PASS`**（含 5/5 中文主流商业 App、3/3 自研设施 App 与 83 款纯原生开源应用）。其余 9 款均已定界为 Flutter 3.29+/Impeller 引擎边界（4 款）、越狱/防重签自检边界（`misaka`/`TrollApps`/`ControlConfig`/`ESign`）或非越狱黑屏等待（`TrollStoreRemoteHelper`）。
+本表汇总 `UniXNU-zizhan` 截至 **2026-12-23** 累计验证的 **130 款第三方 / 用户态应用**。已达成 `130/130` 款实机直装成功（`MIInstallerClient ok=1`，100%），其中 **118 款（90.8%）实机冷启渲染 `DEVICE_RENDER_PASS`**（含 5/5 中文主流商业 App、3/3 自研设施 App 与 110 款开源应用）。其余 12 款均已装通并定界：4 款属 Flutter 3.29+ / Impeller 引擎边界（`INSTALLED_IMPELLER_LIMIT`）、5 款属越狱 / 防重签自检 / 非越狱等待边界（`INSTALLED_*`）、3 款在 `UAT-56` 中自身进程触发崩溃（`INSTALLED_CRASH`）。
 
 - 相关侧载原理与排障流程见 [SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md](SIDELOAD-COMPAT-TROUBLESHOOTING.zh.md)。
 - 日常主力机就绪度总览见 [DAILY-USE-READINESS-SUMMARY.zh.md](DAILY-USE-READINESS-SUMMARY.zh.md)。
@@ -13,17 +13,47 @@
 
 ## 一、总览统计
 
+### 1.1 状态统计
+
 | 维度 | 数量 | 说明 |
 | --- | ---: | --- |
-| **总计** | **100 款** | 5 款中文商业 App + 3 款自研设施 App + 92 款开源日用/工具/影音/模拟器 App（第 8–20 批全量推进） |
-| **实机已安装（`MIInstallerClient ok=1`）** | **100 款（100%）** | 原 96 款 + `DU-473`（`wave-du458-100apps-v20`）以新版 `ZizhanInstaller` 一次直装最后 4 款嵌套 `.framework` 修复包（`Streamer-iOS` / `Asspp` / `AppStorePlus` / `TrollDecrypt`）全数 `ok=1`，达成 `100/100` 实机装通（剩余可用数据卷 `>34 GiB`） |
-| **实机冷启渲染 PASS（目视截屏双核验）** | **91 款** | 原 90 款 + Phase 105 `UAT-54`（`v71 + v104-64g`）为 **`SameBoy`** 注入 `/usr/lib/swift` `LC_RPATH` 后经 `:8088` 直装冷启进入主界面并点开菜单（`mean_abs_diff=58.05`，`0` 崩溃），突破 `91/100` |
-| **已知渲染引擎边界（Flutter 3.29+ / Impeller）** | **4 款** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（前 3 款已剥离 Skia；Phase 105 `UAT-55` 实测重打包 `kobi` 设 `FLTEnableImpeller=false` 后越过 Metal 初始化运行 `3.58 s` 触发 Flutter 运行时 `SIGABRT`，维持 4 款引擎边界） |
-| **已安装已知早退 / 越狱专用 / 非越狱暗屏（纯原生）** | **5 款** | `misaka`（KFD 自断言）；`TrollApps` / `ControlConfig`（0 崩溃存活，TrollStore/MDC 专用）；`ESign`（`ok=1` 启动 332 ms 主动 `exit(0)` 防重签自检）；`TrollStoreRemoteHelper`（`ok=1` 0 崩溃存活，无越狱 `posix_spawn EPERM` 后停留暗屏） |
+| **总计** | **130 款** | 5 款中文商业 App + 3 款自研设施 App + 122 款开源日用/工具/浏览器/影音/模拟器/游戏引擎 App（第 1–26 批） |
+| **实机已安装（`MIInstallerClient ok=1`）** | **130 款（100%）** | 原 100 款 + `UAT-56`（第 21–26 批）30 款新开源 4K IPA 经 `:8088` 一次直装 `30/30` 全部 `ok=1` |
+| **实机冷启渲染 PASS（`DEVICE_RENDER_PASS`）** | **118 款（90.8%）** | 原 91 款 + `UAT-56` 新增 27 款：25 款自身时间窗 0 崩溃且首屏/二级页非黑，外加 `Prisim Browser` 与 `Monal` 自身进程 0 崩溃且首屏/二级页目视渲染正常（已剥离前序 `Reynard Browser` 后台 Helper 延迟退出） |
+| **已知渲染引擎边界（`INSTALLED_IMPELLER_LIMIT`）** | **4 款（3.1%）** | `Anx-Reader` / `Kazumi` / `PiliPlus` / `kobi`（前 3 款已剥离 Skia；`UAT-55` 重打包 `kobi` 设 `FLTEnableImpeller=false` 后运行 `3.58 s` 仍触发 Flutter 运行时 `SIGABRT`） |
+| **已知越狱 / 防重签早退 / 非越狱等待（`INSTALLED_*`）** | **5 款（3.8%）** | `misaka`（`INSTALLED_KFD_ASSERT`）；`TrollApps` / `TrollStoreRemoteHelper`（`INSTALLED_TROLLSTORE_WAIT`）；`ControlConfig`（`INSTALLED_MDC_WAIT`）；`ESign`（`INSTALLED_SELF_EXIT`） |
+| **实机运行时自身进程崩溃（`INSTALLED_CRASH`）** | **3 款（2.3%）** | `UAT-56` 自身进程实测崩溃：`Reynard Browser`（Gecko Helper 子进程 `SIGSEGV`）、`Firebird Emu`（Qt OpenGL 上下文创建失败 `SIGABRT`）、`Flappy Bird`（SpriteKit/Metal `OutOfMemory(Device)` `SIGABRT`） |
+
+### 1.2 分类统计
+
+| 功能分类 | 总数 | 实机装通 | 渲染 PASS | 未达 PASS 明细 |
+| --- | ---: | ---: | ---: | --- |
+| 中文主流商业 App | 5 | 5 | 5（100.0%） | 全通 |
+| 自研日常基础设施 | 3 | 3 | 3（100.0%） | 全通 |
+| 影音与媒体播放 | 11 | 11 | 9（81.8%） | `Kazumi`、`PiliPlus`（`INSTALLED_IMPELLER_LIMIT`） |
+| 阅读、浏览与日常应用 | 14 | 14 | 11（78.6%） | `Anx-Reader`、`kobi`（`INSTALLED_IMPELLER_LIMIT`）；`Reynard Browser`（`INSTALLED_CRASH`） |
+| 模拟器与游戏引擎 | 19 | 19 | 17（89.5%） | `Firebird Emu`、`Flappy Bird`（`INSTALLED_CRASH`） |
+| 侧载、包管理与商店 | 25 | 25 | 23（92.0%） | `TrollApps`（`INSTALLED_TROLLSTORE_WAIT`）；`ESign`（`INSTALLED_SELF_EXIT`） |
+| 系统定制、网络与开发工具 | 53 | 53 | 50（94.3%） | `misaka`（`INSTALLED_KFD_ASSERT`）；`ControlConfig`（`INSTALLED_MDC_WAIT`）；`TrollStoreRemoteHelper`（`INSTALLED_TROLLSTORE_WAIT`） |
+| **合计** | **130** | **130** | **118（90.8%）** | **12 款已装定界** |
+
+### 1.3 批次汇总
+
+| 批次区间 | 编号范围 | 总数 | 实机装通 | 渲染 PASS |
+| --- | --- | ---: | ---: | ---: |
+| A. 首批中文主流商业 App | `#1`–`#5` | 5 | 5 | 5（100.0%） |
+| B. 自研日常基础设施 | `#6`–`#8` | 3 | 3 | 3（100.0%） |
+| C. 第 1–3 批开源工具与播放器 | `#9`–`#20` | 12 | 12 | 12（100.0%） |
+| D. 第 4 批开源 App（含 4 款 Flutter） | `#21`–`#25` | 5 | 5 | 1（20.0%） |
+| E. 第 5–7 批纯原生开源 App | `#26`–`#36` | 11 | 11 | 11（100.0%） |
+| F. 第 8–14 批纯原生开源 App | `#37`–`#70` | 34 | 34 | 31（91.2%） |
+| G–L. 第 15–20 批纯原生开源 App | `#71`–`#100` | 30 | 30 | 28（93.3%） |
+| M–R. 第 21–26 批开源 App（`UAT-56`） | `#101`–`#130` | 30 | 30 | 27（90.0%） |
+| **总计** | **`#1`–`#130`** | **130** | **130** | **118（90.8%）** |
 
 ---
 
-## 二、100 款应用兼容总表
+## 二、130 款应用兼容总表
 
 ### A. 中文主流商业 App（5 款 — 5/5 实机安装 + 5/5 渲染与深水交互 PASS）
 
@@ -86,7 +116,7 @@
 | 35 | **UTM-HV** | 虚拟机（143.7 MiB） | 原生 SwiftUI / QEMU | 第 7 批（`DU-151`） | `DEVICE_RENDER_PASS` | 百 MB 级大包流式直装 `ok=1`，首次冷启完整渲染原生界面 |
 | 36 | **SameBoy** | GB/GBC 模拟器 | 原生 C/ObjC + UIKit | 第 7 批（`DU-151`/`DU-275`/`UAT-54`） | `DEVICE_RENDER_PASS` | Phase 105 `UAT-54` 自动注入 `/usr/lib/swift` `LC_RPATH` 并 4K 重签后经 `:8088` 直装冷启，进入 Game Boy 主界面并点开菜单（`mean_abs_diff=58.05`，`0` 崩溃），推动实机渲染升至 `91/100` |
 
-### F. 第 8–14 批纯原生开源 App（34 款 — Wave C 实机 `30/34` 安装成功、`26` 款确认渲染 PASS、`4` 款已根治嵌套 `.framework` 签名待复测）
+### F. 第 8–14 批纯原生开源 App（34 款 — Wave C + `DU-473` 实机 `34/34` 直装成功、`31/34` 渲染 PASS）
 
 | # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与根因备注 |
 | ---: | --- | --- | --- | --- | --- | --- |
@@ -103,14 +133,14 @@
 | 47 | **KSign** | 签名/管理工具 | 原生 Swift / WKWebView | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏并入桌面/Dock |
 | 48 | **TrollBox16** | 多功能工具箱 | 原生 Swift / UIKit | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `12.5%`） |
 | 49 | **TrollInstallerX** (`1.0.3`) | 系统工具 | 原生 ObjC/Swift / UIKit | 第 10 批（`DU-216`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.8%`） |
-| 50 | **misaka** (`8.2.4`) | 定制工具 | 原生 Swift / Metal + WKWebView | 第 10 批（`DU-216`） | `INSTALLED_KFD_ASSERT` | Wave C 直装 `ok=1`；`DU-335` 实锤于 `6.14 s` 主动触发 iOS 16 KFD 利用链自断言 `assert(kfd->perf.dev.fd > 0)`（非系统兼容缺陷，见 [70 款语料复盘](research/2026-12-11-flutter-impeller-and-sdk27-gaps.md)） |
+| 50 | **misaka** (`8.2.4`) | 定制工具 | 原生 Swift / Metal + WKWebView | 第 10 批（`DU-216`） | `INSTALLED_KFD_ASSERT` | Wave C 直装 `ok=1`；`DU-335` 确认于 `6.14 s` 主动触发 iOS 16 KFD 利用链自断言 `assert(kfd->perf.dev.fd > 0)`（非系统兼容缺陷，见 [70 款语料复盘](research/2026-12-11-flutter-impeller-and-sdk27-gaps.md)） |
 | 51 | **EhPanda** (`2.7.8`) | 漫画/图册阅读器 | 原生 SwiftUI / WKWebView | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染 0 崩溃 |
 | 52 | **NineAnimator** (`1.2.7`) | 开源影音播放器 | 原生 Swift / WKWebView | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认紫色欢迎页与 Continue 按钮完整渲染 |
 | 53 | **Protokolle** (`1.2.0`) | 系统日志查看器 | 原生 SwiftUI / UIKit | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.4%`） |
 | 54 | **Helium** (`3.2.5`) | 系统状态悬浮窗 | 原生 SwiftUI / UIKit | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染 0 崩溃 |
 | 55 | **TrollSpeed** (`2.0.13`) | 实时网速悬浮窗 | 原生 ObjC/Swift / UIKit | 第 11 批（`DU-255`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染（外区覆盖 `8.9%`） |
 | 56 | **TrollFools** (`4.4-257`) | 插件管理工具 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认中英文免责声明页完整渲染 |
-| 57 | **TrollApps** (`2.3`) | 开源应用目录 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`/`DU-396`） | `INSTALLED_TROLLSTORE_WAIT` | 直装 `ok=1` 且 0 崩溃存活（拿 GPU `slot 21`）；`DU-396` 实锤启动检查 `/trollstorehelper`（`NOT_TROLLSTORE_MANAGED`）并阻塞等待外网源拉取，属 TrollStore 专用客户端预期行为 |
+| 57 | **TrollApps** (`2.3`) | 开源应用目录 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`/`DU-396`） | `INSTALLED_TROLLSTORE_WAIT` | 直装 `ok=1` 且 0 崩溃存活（拿 GPU `slot 21`）；`DU-396` 确认启动检查 `/trollstorehelper`（`NOT_TROLLSTORE_MANAGED`）并阻塞等待外网源拉取，属 TrollStore 专用客户端预期行为 |
 | 58 | **AirTroller** (`1.1.1`) | 局域网探索工具 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认 `AirTroller` 标题与搜索状态页完整渲染 |
 | 59 | **TrollTools** (`3.0`) | 系统定制工具箱 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `16.3%`） |
 | 60 | **DynamicCowTS** (`2.0`) | 界面定制工具 | 原生 SwiftUI / UIKit | 第 12 批（`DU-271`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `26.6%`） |
@@ -119,7 +149,7 @@
 | 63 | **iosdm** (`1.0`) | 下载管理器 | 原生 Swift / UIKit | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机首屏正常渲染（外区覆盖 `5.0%`） |
 | 64 | **AppStorePlus** (`2.3.15`) | 版本/商店查询工具 | 原生 ObjC / UIKit | 第 13 批（`DU-291`/`DU-473`） | `DEVICE_RENDER_PASS` | `DU-473` 修复嵌套 `ASPUL13.framework` `cd_ident` 后一次直装 `ok=1`，目视确认 iPad 双栏 `AppStore++ 2.3.15-7`（`Search Installed Apps`）完整渲染 0 崩溃 |
 | 65 | **Evyrest** (`0.1`) | 开发者/图标工具 | 原生 SwiftUI / UIKit | 第 13 批（`DU-291`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `67.0%`） |
-| 66 | **ControlConfig** (`0.1.0`) | 控制中心定制工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`/`DU-396`） | `INSTALLED_MDC_WAIT` | 直装 `ok=1` 且 0 崩溃存活（输出 `ControlConfig version 0.1.0 (Alpha)`）；`DU-396` 实锤启动尝试 iOS 16.1.2 MacDirtyCow `grant_full_disk_access` 与 GitHub API 更新检查，非系统缺陷 |
+| 66 | **ControlConfig** (`0.1.0`) | 控制中心定制工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`/`DU-396`） | `INSTALLED_MDC_WAIT` | 直装 `ok=1` 且 0 崩溃存活（输出 `ControlConfig version 0.1.0 (Alpha)`）；`DU-396` 确认启动尝试 iOS 16.1.2 MacDirtyCow `grant_full_disk_access` 与 GitHub API 更新检查，非系统缺陷 |
 | 67 | **Dopamine** (`3.0.13`) | 开源系统工具 | 原生 ObjC/Swift / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认 `Dopamine iOS 15.0-18.7.1 (arm64)` 中文主界面完整渲染 |
 | 68 | **Picasso** (`3.1`) | 主题/美化工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，目视确认暗色绿主题 `Welcome Version 3.1` 登录/导航页完整渲染 |
 | 69 | **Serotonin** (`1.2.1`) | 开源系统工具 | 原生 SwiftUI / UIKit | 第 14 批（`DU-311`） | `DEVICE_RENDER_PASS` | Wave C 直装 `ok=1`，实机完整渲染首屏（外区覆盖 `57.4%`） |
@@ -185,6 +215,66 @@
 | 99 | **ExtractApp** (`com.developlab.ExtractApp`, `1.2.3`) | IPA 提取工具 | 原生 Swift / UIKit（iOS 12.2，`.tipa`） | 第 20 批（`DU-437`/`DU-456`） | `DEVICE_RENDER_PASS` | `DU-456` 直装 `ok=1`，目视确认中文 `App列表` 成功枚举机内已装应用（小红书/B 站/Kumone/SenPlayer/微信等）与图标 0 崩溃 |
 | 100 | **TrollStoreRemoteHelper** (`chaoge.TrollStoreRemoteHelper`, `1.4.1`) | 局域网远程管理工具 | 原生 ObjC/Swift / UIKit（iOS 10.0，`.tipa`） | 第 20 批（`DU-437`/`DU-456`/`DU-557`） | `INSTALLED_TROLLSTORE_WAIT` | `DU-456` 直装 `ok=1`；`DU-557` 复核 0 崩溃存活（完成 `native-metal` 初始化后受非越狱 `posix_spawn EPERM` 限制停留暗屏，属 TrollStore 专用工具边界） |
 
+### M. 第 21 批开源浏览与通讯 App（5 款 — `UAT-56` 实机 `5/5` 直装成功、`4/5` 渲染 PASS、`1/5` 子进程崩溃）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 101 | **Legado（小浣熊阅读）** (`com.epiboly.legado`, `0.1.26`) | 电子书/小说阅读器 | 原生 SwiftUI / Metal + WKWebView（iOS 15.0） | 第 21 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 102 | **Onion Browser** (`com.miketigas.OnionBrowser`, `3.5.0`) | 隐私浏览器 | 原生 Swift / WKWebView（iOS 15.0） | 第 21 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 103 | **Reynard Browser** (`com.minh-ton.Reynard`, `0.25.1`) | Gecko 引擎浏览器 | 原生 Swift / Gecko + Metal（iOS 13.0） | 第 21 批（`UAT-56`） | `INSTALLED_CRASH` | 注入 `/usr/lib/swift` `LC_RPATH` 后 `:8088` 直装 `ok=1`，首屏与二级页非黑，但后台子进程 `com.minh-ton.Reynard.Helper.*` 连续触发 `SIGSEGV`（本窗 4 次 + 后台延迟退出 3 次，`FAIL_CRASH`） |
+| 104 | **Prisim Browser** (`com.alzaden.prisim`, `1.0.5`) | 隐私广告拦截浏览器 | 原生 Swift / WKWebView（iOS 15.0） | 第 21 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，首屏与二级页实机渲染正常、自身进程 0 崩溃（同波前序 Reynard 后台 Helper 延迟退出已剥离） |
+| 105 | **Monal** (`G7YU7X7KRJ.SworIM`, `6.4.24`) | 开源 XMPP 即时通讯 | 原生 ObjC/Swift / UIKit + WKWebView（iOS 14.0） | 第 21 批（`UAT-56`） | `DEVICE_RENDER_PASS` | 注入 `/usr/lib/swift` `LC_RPATH` 后 `:8088` 直装 `ok=1`，首屏与二级页实机渲染正常、自身进程 0 崩溃（同波前序 Reynard 后台 Helper 延迟退出已剥离） |
+
+### N. 第 22 批开源影音与远程桌面 App（5 款 — `UAT-56` 实机 `5/5` 直装成功、`5/5` 渲染 PASS）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 106 | **Audion** (`com.audionplayer.audion`, `1.6.3`) | 本地音乐播放器 | 原生 Rust / WKWebView + Metal（iOS 14.0） | 第 22 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 107 | **OpenSpot** (`com.devx.openspot`, `3.1.5`) | 开源音乐播放器 | ReactNative / WKWebView（iOS 15.1） | 第 22 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 108 | **Moonlight** (`com.moonlight-stream.Moonlight`, `0.9.2`) | 局域网串流客户端 | 原生 ObjC / UIKit（iOS 8.0） | 第 22 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 109 | **OpenParsec** (`com.aigch.OpenParsec`, `2.0.0`) | 开源远程桌面客户端 | 原生 Swift / Metal（iOS 15.0） | 第 22 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 110 | **TwinDesk** (`com.twindesk.ios`, `3.3.5`) | 跨设备桌面协同 | WKWebView / Swift（iOS 16.0） | 第 22 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+
+### O. 第 23 批开源效率与系统工具 App（5 款 — `UAT-56` 实机 `5/5` 直装成功、`4/5` 渲染 PASS、`1/5` 启动崩溃）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 111 | **Firebird Emu** (`com.adriweb.firebird-emu`, `1.5`) | TI-Nspire 科学计算器 | 原生 C++ / Qt + Metal（iOS 12.0） | 第 23 批（`UAT-56`） | `INSTALLED_CRASH` | `:8088` 直装 `ok=1`；冷启运行 `2.64 s` 时 Qt 报 OpenGL 2.0 上下文创建失败后主进程触发 `SIGABRT`（`FAIL_CRASH`） |
+| 112 | **LegacyPadDisplay** (`com.example.legacypaddisplay`, `0.1.0`) | iPad 无线副屏工具 | 原生 Swift / Metal（iOS 12.0） | 第 23 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 113 | **OldOS** (`com.zurac.BudgetBuddy`, `1.0`) | 经典多合一工具套件 | 原生 SwiftUI / WKWebView（iOS 16.0） | 第 23 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 114 | **XPatcher** (`com.wh0ba.xpatcher`, `2.2`) | 二进制文件补丁工具 | 原生 C/ObjC / UIKit（iOS 9.0） | 第 23 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 115 | **OpenUU** (`ren.onekb.openuu`, `0.13.0`) | 开源网络辅助工具 | 原生 Swift / UIKit（iOS 17.0） | 第 23 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+
+### P. 第 24 批开源复古电脑与街机模拟器 App（5 款 — `UAT-56` 实机 `5/5` 直装成功、`5/5` 渲染 PASS）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 116 | **MAME4iOS** (`com.example.mame4ios`, `2022.5`) | 街机模拟器 | 原生 C/ObjC / Metal（iOS 13.4） | 第 24 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 117 | **iDOS 2** (`com.litchie.idosgames`, `2.1`) | DOSBox 模拟器 | 原生 C/ObjC / UIKit（iOS 9.0） | 第 24 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 118 | **Mini vMac** (`net.namedfork.minivmac`, `2.6`) | 经典 Mac 模拟器 | 原生 C/ObjC / UIKit（iOS 13.4） | 第 24 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 119 | **Ready** (`at.spiderlab.c64`, `1.6.1`) | C64 复古电脑模拟器 | 原生 C/ObjC / UIKit（iOS 13.4） | 第 24 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 120 | **ActiveGS** (`com.yoshisuga.activeGS`, `2021.9`) | Apple II/IIgs 模拟器 | 原生 C++/ObjC / UIKit（iOS 13.0） | 第 24 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+
+### Q. 第 25 批开源游戏与 3D 引擎 App（5 款 — `UAT-56` 实机 `5/5` 直装成功、`4/5` 渲染 PASS、`1/5` 启动崩溃）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 121 | **DevilutionX** (`com.diasurgical.devilutionx`, `1.5.5`) | 开源动作 RPG 引擎 | 原生 C++ / SDL + Metal | 第 25 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 122 | **VCMI** (`eu.vcmi.vcmiclient`, `1.7.5`) | 开源策略游戏引擎 | 原生 C++ / SDL + Metal（iOS 12.0） | 第 25 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`（含 26 个嵌套 4K 重签对象），冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 123 | **Xash3D FWGS** (`su.xash.engine`, `1.0`) | 开源 FPS 游戏引擎 | 原生 C / SDL（iOS 11.0） | 第 25 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 124 | **Flappy Bird** (`org.brandonplank.flappybird`, `4.5`) | 开源 Swift 休闲游戏 | 原生 Swift / SpriteKit（iOS 16.0） | 第 25 批（`UAT-56`） | `INSTALLED_CRASH` | `:8088` 直装 `ok=1`；冷启运行 `2.85 s` 时 SpriteKit/Metal 报 `surface import refused: no-copy buffer: OutOfMemory(Device)` 后主进程触发 `SIGABRT`（`FAIL_CRASH`） |
+| 125 | **JSRF Unleashed** (`com.jumatt.jsrf-unleashed`, `0.6.10`) | 开源 3D 动作游戏引擎 | 原生 C / Metal（iOS 15.0） | 第 25 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+
+### R. 第 26 批开源模拟器与软件源商店 App（5 款 — `UAT-56` 实机 `5/5` 直装成功、`5/5` 渲染 PASS）
+
+| # | 应用名称 | 分类 | 技术栈 / 架构 | 批次 | 当前状态 | 实机验证结论与备注 |
+| ---: | --- | --- | --- | --- | --- | --- |
+| 126 | **DukeX** (`com.mafty.dukex`, `1.0.2`) | 开源主机模拟器 | 原生 C/Swift / Metal（iOS 16.0） | 第 26 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 127 | **AltLoad** (`com.mirazbakis.altload`, `2.9.0`) | 开源安装助手 | 原生 Swift / UIKit（iOS 17.4） | 第 26 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 128 | **iPadn** (`app.local.iPadn`, `2.3.5`) | 开源 IPA 下载工具 | 原生 Swift / WKWebView（iOS 16.0） | 第 26 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 129 | **ryP0** (`com.ry0.ryP0`, `2.3.2`) | 开源应用软件源目录 | 原生 SwiftUI / UIKit（iOS 17.0） | 第 26 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+| 130 | **spanani Store** (`de.spanani.store`, `0.15.0`) | 开源应用商店客户端 | 原生 Swift / UIKit（iOS 17.0） | 第 26 批（`UAT-56`） | `DEVICE_RENDER_PASS` | `:8088` 直装 `ok=1`，冷启首屏与二级页非黑渲染正常（0 崩溃） |
+
 ---
 
 ## 三、预检自动拦截示例与避坑建议
@@ -204,10 +294,11 @@
 
 ## 四、近期修复与实机复测进展
 
-以下汇总近期三项侧载与兼容改进的实机/主机验证状态：
+以下汇总近期四项侧载与兼容验证进展：
 
-| 任务 | 修复内容 | 验证范围 | 证据状态 | 下一步 |
+| 任务 | 修复 / 验证内容 | 验证范围 | 证据状态 | 下一步 |
 | --- | --- | --- | --- | --- |
-| `UAT-54` | `sdk 27.1` 缺 `@rpath/libswift*.dylib` 时自动原地注入 `/usr/lib/swift` `LC_RPATH` 并 4K 重签 | `SameBoy` 经 `:8088` 实机直装进入主界面并点开菜单（`mean_abs_diff=58.05`，`0` 崩溃），已计入 `91/100` | `DEVICE_VERIFIED` | 已结项 |
+| `UAT-54` | `sdk 27.1` 缺 `@rpath/libswift*.dylib` 时自动原地注入 `/usr/lib/swift` `LC_RPATH` 并 4K 重签 | `SameBoy` 经 `:8088` 实机直装进入主界面并点开菜单（`mean_abs_diff=58.05`，`0` 崩溃），计入原 `91/100` | `DEVICE_VERIFIED` | 已结项 |
 | `UAT-55` | 剖析 4 款 Flutter 应用并新增 `repack --disable-impeller` 写入 `FLTEnableImpeller=false` | `kobi` 实机直装越过 Metal 初始化运行 `3.58 s` 触发 Flutter 运行时 `SIGABRT` | `DEVICE_VERIFIED` | 维持 4 款引擎边界 |
+| `UAT-56` | 第 21–26 批 30 款新开源 4K IPA 实机批量直装、首屏/二级页截屏与崩溃归因 | `30/30` 装通、`60/60` 截屏非黑、`27/30` 渲染 `DEVICE_RENDER_PASS`、`3/30` 自身进程崩溃（`INSTALLED_CRASH`）；内核红线 `0/13`、GPU BO 池峰值 `693/1536 MiB`（`0` 回退 / `0` 槽拒绝 / `0` SMMU 故障）；累计升至 `130/130` 装通、`118/130`（`90.8%`）渲染 PASS | `DEVICE_VERIFIED` | 跟踪 3 款崩溃原因（Gecko Helper / Qt GL / SpriteKit OOM） |
 | `UAT-58` | `ZizhanInstaller` v2 加固：解包前 ZIP64 EOCD 与 `2.5x + 128 MiB` 余量预检、跳过 `Watch/`、嵌套包递归重签与畸形包防护 | `ipa-install18.py`（含 2048 轮 ASan+UBSan 模糊测试 0 崩溃）与 `zizhan-ipa-compat.py` | `HOST_VERIFIED` | 随下次安装器发版上机复验 |

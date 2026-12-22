@@ -1882,6 +1882,11 @@ def _load_dbg_token(src: Path) -> str:
     return ""
 
 
+def _resolve_boot_via_default() -> str:
+    raw = os.environ.get("ZIZHAN_BOOT_VIA", "usb-attach").strip().lower()
+    return raw if raw in ("usb-attach", "boot-sh", "esp-boot") else "usb-attach"
+
+
 def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     src = src or DEFAULT_SRC
     default_stock = src.parent / "backup/2026-11-21-m3/boot_b.stock.img"
@@ -1891,7 +1896,8 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--image", default="", help="Silent unattended 8-core pong-xnu-initial.img")
     ap.add_argument("--out", default="", help="Output directory for logs, reports, and summary.json")
     ap.add_argument("--stock-boot", default=str(default_stock), help="Stock Android boot_b return image")
-    ap.add_argument("--boot-via", choices=("usb-attach", "boot-sh"), default="usb-attach")
+    ap.add_argument("--boot-via", choices=("usb-attach", "boot-sh", "esp-boot"), default=_resolve_boot_via_default())
+    ap.add_argument("--return-via", choices=("fastboot", "reboot-android"), default=None)
     ap.add_argument("--boot-sh", default=str(REPO_ROOT / "tools/zizhan/mac/boot.sh"))
     ap.add_argument("--host", default="", help="Optional explicit debugd host")
     ap.add_argument("--debugd-port", type=int, default=DEFAULT_DEBUGD_PORT)
@@ -1903,6 +1909,7 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--max-thermal-lvl", type=int, default=DEFAULT_MAX_THERMAL_LVL)
     ap.add_argument("--min-batt-mv", type=int, default=DEFAULT_MIN_BATT_MV)
     ap.add_argument("--skip-post-reboot", action="store_true", help="Skip default 1x clean lan-rescue.py reboot after Android return")
+    ap.add_argument("--force-post-reboot", action="store_true", help="Force 1x clean lan-rescue.py reboot even under esp-boot mode")
     ap.add_argument("--settle-scale", type=float, default=1.0)
     ap.add_argument("--dry-run", action="store_true", help="Zero-device silent image preflight only")
 
@@ -1952,6 +1959,21 @@ def run_wave_main(
     env["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = str(MAX_LONGSOAK_AUTORESET_S)
     env["PATH"] = f"{src}/venv/bin:{os.path.expanduser('~/.local/bin')}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
+    daily_mod = _load_sibling_module("daily-use-regression.py")
+    effective_return_via = daily_mod.resolve_default_return_via(args.boot_via, args.return_via, env=env)
+    pf_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"),
+        "--mode",
+        "smoke",
+        "--require-silent-bootargs",
+        "--image",
+        str(img),
+        "--dry-run",
+    ]
+    if args.boot_via == "esp-boot":
+        pf_cmd.extend(["--boot-via", "esp-boot"])
+
     ok_silent, why_silent, img_meta = verify_wave_image(
         img,
         mode=args.mode,
@@ -1962,20 +1984,7 @@ def run_wave_main(
         if not ok_silent:
             print(f"DRY_RUN REFUSED: {why_silent}", file=sys.stderr)
             return 2
-        pf = run_cmd_fn(
-            [
-                sys.executable,
-                str(REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"),
-                "--mode",
-                "smoke",
-                "--require-silent-bootargs",
-                "--image",
-                str(img),
-                "--dry-run",
-            ],
-            env=env,
-            timeout=30.0,
-        )
+        pf = run_cmd_fn(pf_cmd, env=env, timeout=30.0)
         if int(getattr(pf, "returncode", 1)) != 0:
             print(
                 f"DRY_RUN REFUSED: daily-use-regression preflight rc={getattr(pf, 'returncode', 1)}: "
@@ -1984,7 +1993,7 @@ def run_wave_main(
             )
             return 2
         print(
-            f"DRY_RUN OK: wave-{args.mode} image={img.name} check={why_silent} "
+            f"DRY_RUN OK: wave-{args.mode} image={img.name} boot_via={args.boot_via} check={why_silent} "
             f"out={out_dir}"
         )
         return 0
@@ -2002,6 +2011,7 @@ def run_wave_main(
         "img_meta": img_meta,
         "out": str(out_dir),
         "boot_via": args.boot_via,
+        "return_via": effective_return_via,
         "boot_no_retry": True,
         "status": "INIT",
     }
@@ -2028,20 +2038,7 @@ def run_wave_main(
     active_discover = discover_fn or _default_discover
 
     try:
-        pf = run_cmd_fn(
-            [
-                sys.executable,
-                str(REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"),
-                "--mode",
-                "smoke",
-                "--require-silent-bootargs",
-                "--image",
-                str(img),
-                "--dry-run",
-            ],
-            env=env,
-            timeout=30.0,
-        )
+        pf = run_cmd_fn(pf_cmd, env=env, timeout=30.0)
         summary["preflight_rc"] = int(getattr(pf, "returncode", 1))
         if summary["preflight_rc"] != 0:
             summary["status"] = "PREFLIGHT_REFUSED"
@@ -2063,16 +2060,29 @@ def run_wave_main(
         batt_temp_c = _normalize_temp_c(st_obj.get("batt_temp_dc"))
         summary["pre_android_uptime_s"] = uptime_s
         summary["pre_android_batt_temp_c"] = batt_temp_c
-        if uptime_s < args.min_cooldown_s:
+        if args.boot_via == "esp-boot":
+            summary["cooldown_skipped_for_esp_boot"] = True
+        elif uptime_s < args.min_cooldown_s:
             summary["status"] = "COOLDOWN_BLOCKED"
             raise RuntimeError(f"Cooldown violation: uptime_s={uptime_s} < {args.min_cooldown_s}s")
         if batt_temp_c is not None and batt_temp_c > args.max_batt_temp_c:
             summary["status"] = "THERMAL_BLOCKED"
             raise RuntimeError(f"Battery temp violation: {batt_temp_c:.1f}C > {args.max_batt_temp_c:.1f}C")
 
-        run_cmd_fn(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15.0)
-
-        if args.boot_via == "boot-sh":
+        if args.boot_via == "esp-boot":
+            eb = daily_mod.boot_via_esp_boot(img, out_dir, env=env, run_cmd_fn=run_cmd_fn, timeout_s=420.0)
+            summary["esp_boot_rc"] = eb["rc"]
+            summary["esp_boot_dir"] = eb["esp_boot_dir"]
+            summary["esp_boot_out"] = eb["out"]
+            if not eb["ok"]:
+                summary["status"] = "ESP_BOOT_FAILED"
+                summary["no_retry_aborted"] = True
+                return 1
+            booted_ios = True
+            if discover_fn is None and eb.get("debugd_host"):
+                host = str(eb["debugd_host"])
+        elif args.boot_via == "boot-sh":
+            run_cmd_fn(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15.0)
             b_res = run_cmd_fn(["bash", str(args.boot_sh), str(img)], env=env, timeout=240.0)
             b_rc = int(getattr(b_res, "returncode", 1))
             b_out = (getattr(b_res, "stdout", "") + getattr(b_res, "stderr", "")).strip()
@@ -2084,6 +2094,7 @@ def run_wave_main(
                 return 1
             booted_ios = True
         else:
+            run_cmd_fn(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15.0)
             ua = run_cmd_fn(
                 [
                     sys.executable,
@@ -2118,7 +2129,8 @@ def run_wave_main(
         boot_started = clock_fn()
         budget_deadline = boot_started + max(60.0, float(autoreset_s) - float(args.return_margin_s))
 
-        host = active_discover(130.0)
+        if not host:
+            host = active_discover(130.0)
         summary["debugd_host_ready"] = bool(host)
         if args.settle_scale > 0.0:
             sleep_fn(4.0 * args.settle_scale)
@@ -2173,6 +2185,16 @@ def run_wave_main(
             try:
                 if return_android_fn is not None:
                     ret = return_android_fn(src_root=src, stock_boot=stock_boot, host=host, env=env)
+                elif args.boot_via == "esp-boot" or effective_return_via == "reboot-android":
+                    has_klog = any(p.is_file() and p.stat().st_size > 0 for p in out_dir.glob("klog*.txt"))
+                    ret = daily_mod.return_to_android_via_esp_boot(
+                        out_dir,
+                        host=host,
+                        env=env,
+                        run_cmd_fn=run_cmd_fn,
+                        klog_backup_path=None if has_klog else (out_dir / f"klog-{args.mode}.txt"),
+                        health_backup_path=None if summary.get("health") else (out_dir / "health-pre-return.txt"),
+                    )
                 else:
                     ret = _default_return_to_android(
                         src_root=src,
@@ -2183,7 +2205,12 @@ def run_wave_main(
                         run_cmd_fn=run_cmd_fn,
                     )
                 summary.update(ret)
-                if ret.get("return_android_ok") and not args.skip_post_reboot:
+                want_post_reboot = (
+                    bool(args.force_post_reboot)
+                    if args.boot_via == "esp-boot"
+                    else (not args.skip_post_reboot)
+                )
+                if ret.get("return_android_ok") and want_post_reboot:
                     rb = run_cmd_fn(
                         [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "reboot"],
                         env=env,

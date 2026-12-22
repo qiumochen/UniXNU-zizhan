@@ -1015,6 +1015,16 @@ def run_preflight(
     return RC_OK, summary
 
 
+def _resolve_evidence_path(args: argparse.Namespace, src_root: Path, run_id: str, default_name: str) -> Path:
+    explicit = getattr(args, "evidence_out", None)
+    if explicit is not None:
+        return Path(explicit)
+    out_dir = getattr(args, "out", None)
+    if out_dir is not None:
+        return Path(out_dir) / default_name
+    return _default_evidence_path(src_root, run_id)
+
+
 def run_boot(
     args: argparse.Namespace,
     *,
@@ -1024,7 +1034,7 @@ def run_boot(
 ) -> tuple[int, dict[str, Any], Path]:
     src_root = Path(args.zizhan_src) if getattr(args, "zizhan_src", None) else DEFAULT_SRC
     run_id = secrets.token_hex(4)
-    evidence_path = args.evidence_out or _default_evidence_path(src_root, run_id)
+    evidence_path = _resolve_evidence_path(args, src_root, run_id, "esp-boot.json")
     started_at = _now_utc_iso()
     attended_ok = is_attended_authorized(args.allow_attended, env=env)
 
@@ -1274,7 +1284,7 @@ def run_return_android(
 ) -> tuple[int, dict[str, Any], Path]:
     src_root = Path(args.zizhan_src) if getattr(args, "zizhan_src", None) else DEFAULT_SRC
     run_id = secrets.token_hex(4)
-    evidence_path = args.evidence_out or _default_evidence_path(src_root, run_id)
+    evidence_path = _resolve_evidence_path(args, src_root, run_id, "esp-return.json")
     started_at = _now_utc_iso()
 
     evidence: dict[str, Any] = {
@@ -1372,7 +1382,7 @@ def run_clear_oneshot(
     """Zero out [4096, 8192) inside pinned /data/hackios/esp.img via pinned-raw and verify read-back."""
     src_root = Path(args.zizhan_src) if getattr(args, "zizhan_src", None) else DEFAULT_SRC
     run_id = secrets.token_hex(4)
-    evidence_path = args.evidence_out or _default_evidence_path(src_root, run_id)
+    evidence_path = _resolve_evidence_path(args, src_root, run_id, "esp-clear-oneshot.json")
     started_at = _now_utc_iso()
     sync_mod = _esp_sync()
 
@@ -1544,6 +1554,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--trigger-timeout-s", type=float, default=30.0)
     p_boot.add_argument("--wait-boot-timeout-s", type=float, default=90.0)
     p_boot.add_argument("--save-esp-img", type=Path, default=None, help="Optional path to keep packed esp.img")
+    p_boot.add_argument("--out", type=Path, default=None, help="Output directory for esp-boot.json evidence")
     p_boot.add_argument("--evidence-out", type=Path, default=None, help="Override esp-boot-*.json output path")
     p_boot.add_argument("--allow-small-adt", action="store_true", help="Test-only: allow synthetic small ADT")
 
@@ -1559,6 +1570,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--probe-host", default=None, help="Optional Android LAN IP to verify :8090 recovery")
     p_ret.add_argument("--lan-rescue-port", type=int, default=8090)
     p_ret.add_argument("--lan-wait-timeout-s", type=float, default=30.0)
+    p_ret.add_argument("--out", type=Path, default=None, help="Output directory for esp-return.json evidence")
     p_ret.add_argument("--evidence-out", type=Path, default=None)
 
     p_clr = sub.add_parser("clear-oneshot", help="Zero out esp.img offset [4096, 8192) via pinned-raw and read-back verify")
@@ -1572,6 +1584,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_clr.add_argument("--no-su", action="store_true")
     p_clr.add_argument("--timeout-s", type=float, default=30.0)
     p_clr.add_argument("--zizhan-src", type=Path, default=None)
+    p_clr.add_argument("--out", type=Path, default=None, help="Output directory for esp-clear-oneshot.json evidence")
     p_clr.add_argument("--evidence-out", type=Path, default=None)
 
     return ap

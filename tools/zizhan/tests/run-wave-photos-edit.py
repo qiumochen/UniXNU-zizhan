@@ -450,6 +450,73 @@ class TestRunWavePhotosEdit(unittest.TestCase):
             leftovers_after = [p.name for p in dest.parent.iterdir() if p.name.endswith(".tmp")]
             self.assertEqual(leftovers_after, [])
 
+    def test_9_esp_boot_skips_cooldown_keeps_thermal_and_returns_zero_abl(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = _make_fake_boot_image(root)
+            out_dir = root / "photos-esp"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *, env=None, timeout=60.0):
+                self.assertGreater(timeout, 0)
+                calls.append(list(cmd))
+                joined = " ".join(cmd)
+                if "daily-use-regression.py" in joined:
+                    self.assertIn("--boot-via", cmd)
+                    self.assertEqual(cmd[cmd.index("--boot-via") + 1], "esp-boot")
+                    return SimpleNamespace(returncode=0, stdout="DRY_RUN OK\n", stderr="")
+                if "lan-rescue.py" in joined and "status" in joined:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"ok": True, "status": {"uptime_s": 60, "batt_temp_dc": 305}}),
+                        stderr="",
+                    )
+                if "esp-boot.py" in joined and " boot " in joined:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"status": "PASS", "debugd_host": "10.0.0.2"}),
+                        stderr="",
+                    )
+                if "esp-boot.py" in joined and "return-android" in joined:
+                    self.assertTrue((out_dir / "klog-photos-edit.txt").is_file())
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"status": "PASS"}), stderr="")
+                raise AssertionError(f"unexpected ABL command under esp-boot: {cmd}")
+
+            def fake_zctl(host: str, *zargs: str, timeout: float = 30.0):
+                c = zargs[0]
+                if c == "shot":
+                    out_p = Path(zargs[zargs.index("-o") + 1])
+                    _make_png(out_p, 64, 64, (90, 120, 150))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if c == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                if c == "log":
+                    return SimpleNamespace(returncode=0, stdout=_healthy_photos_klog(), stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            rc = mod.run_wave_main(
+                [
+                    "--image", str(img),
+                    "--out", str(out_dir),
+                    "--boot-via", "esp-boot",
+                    "--no-ocr",
+                    "--settle-scale", "0",
+                ],
+                run_cmd_fn=fake_run,
+                zctl_fn=fake_zctl,
+                ocr_fn=_mock_ocr_for_shot,
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rc, 0)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["status"], "PASS")
+            self.assertEqual(summary["boot_via"], "esp-boot")
+            self.assertTrue(summary["cooldown_skipped_for_esp_boot"])
+            self.assertTrue(summary["return_android_ok"])
+            self.assertEqual(summary["return_via"], "esp-boot:return-android")
+            self.assertFalse(any("usb-attach.py" in " ".join(c) or "usbkick.sh" in " ".join(c) for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

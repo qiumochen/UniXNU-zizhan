@@ -1242,6 +1242,11 @@ def run_tier2_apps15_session(
     return host, rep
 
 
+def _resolve_boot_via_default() -> str:
+    raw = os.environ.get("ZIZHAN_BOOT_VIA", "usb-attach").strip().lower()
+    return raw if raw in ("usb-attach", "boot-sh", "esp-boot") else "usb-attach"
+
+
 def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     src = src or DEFAULT_SRC
     default_img = src / "out/phase74-v59-tier2-silent/pong-xnu-initial.img"
@@ -1252,6 +1257,18 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--image", default=str(default_img))
     ap.add_argument("--out", default=str(default_out))
     ap.add_argument("--stock-boot", default=str(default_stock))
+    ap.add_argument(
+        "--boot-via",
+        choices=("usb-attach", "boot-sh", "esp-boot"),
+        default=_resolve_boot_via_default(),
+        help="Boot transport: usb-attach (default), boot-sh, or esp-boot (zero-ABL, also via ZIZHAN_BOOT_VIA=esp-boot)",
+    )
+    ap.add_argument(
+        "--return-via",
+        choices=("fastboot", "reboot-android"),
+        default=None,
+        help="Android return transport (defaults to reboot-android under esp-boot or ZIZHAN_RETURN_VIA)",
+    )
     ap.add_argument("--dwell-s", type=float, default=2.5)
     ap.add_argument("--heavy-dwell-s", type=float, default=5.5)
     ap.add_argument("--revisit-dwell-s", type=float, default=2.0)
@@ -1279,8 +1296,16 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     return ap
 
 
-def main(argv: list[str] | None = None) -> int:
-    src = DEFAULT_SRC
+def main(
+    argv: list[str] | None = None,
+    *,
+    run_cmd_fn: Callable[..., Any] | None = None,
+    discover_fn: Callable[[float], str] | None = None,
+    zctl_fn: Callable[..., Any] | None = None,
+    return_android_fn: Callable[..., dict[str, Any]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> int:
+    src = Path(os.environ.get("ZIZHAN_SRC", str(DEFAULT_SRC)))
     args = build_parser(src).parse_args(argv)
 
     img = Path(args.image)
@@ -1289,20 +1314,30 @@ def main(argv: list[str] | None = None) -> int:
 
     env = dict(os.environ)
     env["ZIZHAN_SRC"] = str(src)
+    env["ZIZHAN_BOOT_NO_RETRY"] = "1"
     env["PATH"] = f"{src}/venv/bin:{os.path.expanduser('~/.local/bin')}:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     os.environ["PATH"] = env["PATH"]
+
+    active_run_cmd = run_cmd_fn or _default_run_cmd
+    daily_mod = _load_sibling_module("daily-use-regression.py")
+    effective_return_via = daily_mod.resolve_default_return_via(args.boot_via, args.return_via, env=env)
+    daily_boot_via = "esp-boot" if args.boot_via == "esp-boot" else "boot-sh"
 
     ok_t2, why_t2 = verify_tier2_silent_image(img)
     if args.dry_run:
         if not ok_t2:
             raise SystemExit(f"tier2 image gate failed: {why_t2}")
-        pf = _default_run_cmd(
+        pf = active_run_cmd(
             [
                 sys.executable,
                 str(REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"),
                 "--mode",
                 "daily",
                 "--require-silent-bootargs",
+                "--boot-via",
+                daily_boot_via,
+                "--return-via",
+                effective_return_via,
                 "--image",
                 str(img),
                 "--dry-run",
@@ -1310,10 +1345,14 @@ def main(argv: list[str] | None = None) -> int:
             env=env,
             timeout=30,
         )
-        if pf.returncode != 0:
-            raise SystemExit(f"preflight failed rc={pf.returncode}: {pf.stdout}\n{pf.stderr}")
+        if int(getattr(pf, "returncode", 1)) != 0:
+            raise SystemExit(
+                f"preflight failed rc={getattr(pf, 'returncode', 1)}: "
+                f"{getattr(pf, 'stdout', '')}\n{getattr(pf, 'stderr', '')}"
+            )
         print(
             f"DRY_RUN OK: phase74-tier2-apps15 (DU-176 zizhan_mem_tier=2 + 15 apps, dwell={args.dwell_s:.1f}s) "
+            f"boot_via={args.boot_via} return_via={effective_return_via} "
             f"image={img.name} out={out_dir} require_maps_384={bool(args.require_maps_384)} "
             f"require_maps_512={bool(args.require_maps_512)} "
             f"strict_compositor_stall={bool(args.strict_compositor_stall)}"
@@ -1325,22 +1364,26 @@ def main(argv: list[str] | None = None) -> int:
         "started_at": now_cst(),
         "img": str(img),
         "out": str(out_dir),
+        "boot_via": args.boot_via,
+        "return_via": effective_return_via,
         "require_maps_384": bool(args.require_maps_384),
         "require_maps_512": bool(args.require_maps_512),
         "strict_compositor_stall": bool(args.strict_compositor_stall),
     }
-    zctl_mod = _load_sibling_module("zctl.py")
     host: str | None = None
     booted_ios = False
 
-    def _zctl(h: str, *zargs: str, timeout: float = 30.0):
+    def _default_zctl(h: str, *zargs: str, timeout: float = 30.0):
         cmd = [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/zctl.py")]
         if h:
             cmd += ["--host", h]
         cmd += list(zargs)
-        return _default_run_cmd(cmd, env=env, timeout=timeout)
+        return active_run_cmd(cmd, env=env, timeout=timeout)
 
-    def _discover(deadline_s: float = 130.0) -> str:
+    active_zctl = zctl_fn or _default_zctl
+
+    def _default_discover(deadline_s: float = 130.0) -> str:
+        zctl_mod = _load_sibling_module("zctl.py")
         t0 = time.monotonic()
         while time.monotonic() - t0 < deadline_s:
             try:
@@ -1349,22 +1392,28 @@ def main(argv: list[str] | None = None) -> int:
                     return found
             except Exception:
                 pass
-            time.sleep(2.0)
+            sleep_fn(2.0)
         raise RuntimeError("Timed out waiting for debugd :8089")
+
+    active_discover = discover_fn or _default_discover
 
     try:
         if not ok_t2:
             raise RuntimeError(f"tier2 image gate failed: {why_t2}")
-        if not stock_boot.is_file():
+        if effective_return_via == "fastboot" and not stock_boot.is_file():
             raise RuntimeError(f"missing stock boot: {stock_boot}")
 
-        pf = _default_run_cmd(
+        pf = active_run_cmd(
             [
                 sys.executable,
                 str(REPO_ROOT / "tools/zizhan/mac/daily-use-regression.py"),
                 "--mode",
                 "daily",
                 "--require-silent-bootargs",
+                "--boot-via",
+                daily_boot_via,
+                "--return-via",
+                effective_return_via,
                 "--image",
                 str(img),
                 "--dry-run",
@@ -1372,67 +1421,109 @@ def main(argv: list[str] | None = None) -> int:
             env=env,
             timeout=30,
         )
-        summary["preflight_rc"] = pf.returncode
-        if pf.returncode != 0:
-            raise RuntimeError(f"preflight FAILED rc={pf.returncode}: {(pf.stdout + pf.stderr)[-400:]}")
+        summary["preflight_rc"] = int(getattr(pf, "returncode", 1))
+        if summary["preflight_rc"] != 0:
+            raise RuntimeError(
+                f"preflight FAILED rc={summary['preflight_rc']}: "
+                f"{(getattr(pf, 'stdout', '') + getattr(pf, 'stderr', ''))[-400:]}"
+            )
 
         # Cooldown & thermal gate via read-only LAN :8090 BEFORE touching ADB/USB
-        st = _default_run_cmd(
+        st = active_run_cmd(
             [sys.executable, str(REPO_ROOT / "tools/zizhan/mac/lan-rescue.py"), "status"],
             env=env,
             timeout=15,
         )
-        summary["pre_android_status"] = st.stdout.strip()
-        if st.returncode != 0 or not st.stdout.strip():
-            raise RuntimeError(f"lan-rescue status failed rc={st.returncode}: {st.stderr.strip()}")
-        st_j = json.loads(st.stdout)
+        st_stdout = (getattr(st, "stdout", "") or "").strip()
+        summary["pre_android_status"] = st_stdout
+        if int(getattr(st, "returncode", 1)) != 0 or not st_stdout:
+            raise RuntimeError(
+                f"lan-rescue status failed rc={getattr(st, 'returncode', 1)}: {(getattr(st, 'stderr', '') or '').strip()}"
+            )
+        st_j = json.loads(st_stdout)
         st_obj = st_j.get("status") or {}
         uptime_s = int(st_obj.get("uptime_s", 0))
         batt_temp_c = float(st_obj.get("batt_temp_dc", 0)) / 10.0 if st_obj.get("batt_temp_dc") is not None else None
-        if uptime_s < args.min_cooldown_s:
+        summary["pre_android_uptime_s"] = uptime_s
+        summary["pre_android_batt_temp_c"] = batt_temp_c
+        if args.boot_via == "esp-boot":
+            summary["cooldown_skipped_for_esp_boot"] = True
+        elif uptime_s < args.min_cooldown_s:
             raise RuntimeError(f"Cooldown violation: uptime_s={uptime_s} < {args.min_cooldown_s}s")
         if batt_temp_c is not None and batt_temp_c > args.max_batt_temp_c:
             raise RuntimeError(f"Battery temp violation: {batt_temp_c:.1f}C > {args.max_batt_temp_c:.1f}C")
 
-        _default_run_cmd(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15)
+        if args.boot_via == "esp-boot":
+            eb = daily_mod.boot_via_esp_boot(
+                img,
+                out_dir,
+                env=env,
+                run_cmd_fn=active_run_cmd,
+                timeout_s=420.0,
+            )
+            summary["esp_boot_rc"] = eb["rc"]
+            summary["esp_boot_dir"] = eb["esp_boot_dir"]
+            summary["esp_boot_out"] = eb["out"]
+            if not eb["ok"]:
+                raise RuntimeError(f"esp-boot.py boot failed rc={eb['rc']}: {eb['out'][-300:]}")
+            booted_ios = True
+            if eb.get("debugd_host"):
+                host = str(eb["debugd_host"])
+        elif args.boot_via == "boot-sh":
+            active_run_cmd(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15)
+            b_res = active_run_cmd(["bash", str(REPO_ROOT / "tools/zizhan/mac/boot.sh"), str(img)], env=env, timeout=240)
+            b_rc = int(getattr(b_res, "returncode", 1))
+            b_out = ((getattr(b_res, "stdout", "") or "") + (getattr(b_res, "stderr", "") or "")).strip()
+            summary["boot_sh_rc"] = b_rc
+            summary["boot_sh_out"] = b_out[-800:]
+            if b_rc != 0:
+                return 1
+            booted_ios = True
+        else:
+            active_run_cmd(["bash", str(REPO_ROOT / "tools/zizhan/mac/usbkick.sh"), "remember"], env=env, timeout=15)
 
-        ua = _default_run_cmd(
-            [
-                sys.executable,
-                str(REPO_ROOT / "tools/zizhan/mac/usb-attach.py"),
-                "--enter",
-                "--pre-reset-dwc3",
-                "--require-usb-adb",
-            ],
-            env=env,
-            timeout=240,
-        )
-        summary["usb_attach_rc"] = ua.returncode
-        summary["usb_attach_out"] = (ua.stdout + ua.stderr).strip()
-        print("[usb-attach]", ua.returncode, summary["usb_attach_out"], flush=True)
-        if ua.returncode != 0:
-            # Hard-stop with zero blind retries on NO_FASTBOOT
-            return 1
+            ua = active_run_cmd(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools/zizhan/mac/usb-attach.py"),
+                    "--enter",
+                    "--pre-reset-dwc3",
+                    "--require-usb-adb",
+                ],
+                env=env,
+                timeout=240,
+            )
+            summary["usb_attach_rc"] = int(getattr(ua, "returncode", 1))
+            summary["usb_attach_out"] = ((getattr(ua, "stdout", "") or "") + (getattr(ua, "stderr", "") or "")).strip()
+            print("[usb-attach]", summary["usb_attach_rc"], summary["usb_attach_out"], flush=True)
+            if summary["usb_attach_rc"] != 0:
+                # Hard-stop with zero blind retries on NO_FASTBOOT
+                return 1
 
-        fb = _default_run_cmd(["fastboot", "boot", str(img)], env=env, timeout=45)
-        summary["fastboot_boot"] = (fb.stdout + fb.stderr).strip()
-        if fb.returncode != 0:
-            raise RuntimeError(f"fastboot boot failed rc={fb.returncode}: {summary['fastboot_boot']}")
-        booted_ios = True
-        print("[fastboot boot]", summary["fastboot_boot"], flush=True)
+            fb = active_run_cmd(["fastboot", "boot", str(img)], env=env, timeout=45)
+            summary["fastboot_boot"] = ((getattr(fb, "stdout", "") or "") + (getattr(fb, "stderr", "") or "")).strip()
+            if int(getattr(fb, "returncode", 1)) != 0:
+                raise RuntimeError(
+                    f"fastboot boot failed rc={getattr(fb, 'returncode', 1)}: {summary['fastboot_boot']}"
+                )
+            booted_ios = True
+            print("[fastboot boot]", summary["fastboot_boot"], flush=True)
 
-        host = _discover(130.0)
+        if not host:
+            host = active_discover(130.0)
         summary["debugd_host"] = host
         print("[debugd]", host, flush=True)
-        time.sleep(4.0)
+        if args.dwell_s > 0:
+            sleep_fn(4.0)
 
         host, session_rep = run_tier2_apps15_session(
             host=host,
             out_dir=out_dir,
-            zctl_fn=_zctl,
+            zctl_fn=active_zctl,
             dwell_s=args.dwell_s,
             heavy_dwell_s=args.heavy_dwell_s,
             revisit_dwell_s=args.revisit_dwell_s,
+            sleep_fn=sleep_fn,
             require_maps_384=args.require_maps_384,
             require_maps_512=args.require_maps_512,
             strict_compositor_stall=args.strict_compositor_stall,
@@ -1444,15 +1535,35 @@ def main(argv: list[str] | None = None) -> int:
         print("[error]", summary["error"], flush=True)
     finally:
         if booted_ios:
-            print("[return] Returning to fastboot -> stock Android (pure-RAM boot_b.stock.img)...", flush=True)
-            try:
-                orch_mod = _load_sibling_module("post-replug-orchestrator.py")
-                ret = orch_mod.return_to_android_from_ios(
-                    src_root=src,
-                    stock_boot=stock_boot,
-                    host=host,
+            klog_file = out_dir / "klog-tier2-apps15.txt"
+            if not klog_file.is_file() or klog_file.stat().st_size == 0:
+                summary["pre_return_klog"] = daily_mod.save_debugd_klog_snapshot(
+                    host,
+                    klog_file,
                     env=env,
+                    run_cmd_fn=active_run_cmd,
                 )
+            try:
+                if return_android_fn is not None:
+                    ret = return_android_fn(src_root=src, stock_boot=stock_boot, host=host, env=env)
+                elif effective_return_via == "reboot-android":
+                    print("[return] Returning to stock Android via esp-boot return-android (zero-ABL)...", flush=True)
+                    ret = daily_mod.return_to_android_via_esp_boot(
+                        out_dir,
+                        host=host,
+                        env=env,
+                        run_cmd_fn=active_run_cmd,
+                        klog_backup_path=klog_file,
+                    )
+                else:
+                    print("[return] Returning to fastboot -> stock Android (pure-RAM boot_b.stock.img)...", flush=True)
+                    orch_mod = _load_sibling_module("post-replug-orchestrator.py")
+                    ret = orch_mod.return_to_android_from_ios(
+                        src_root=src,
+                        stock_boot=stock_boot,
+                        host=host,
+                        env=env,
+                    )
                 summary.update(ret)
                 print(
                     f"[WAIT_ANDROID] ok={ret.get('return_android_ok')} "

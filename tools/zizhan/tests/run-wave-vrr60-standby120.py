@@ -554,6 +554,72 @@ class TestWaveVrr60Standby120(unittest.TestCase):
             summ_hot = json.loads((out_pre_hot / "summary.json").read_text(encoding="utf-8"))
             self.assertEqual(summ_hot["status"], "THERMAL_BLOCKED")
 
+    def test_esp_boot_skips_cooldown_and_extra_post_reboot(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = _make_fake_boot_image(
+                root,
+                name="unattended-v71-vrr60-silent",
+                toml_args="-v cpus=8 pong_vrr=1 pong_autoreset=3600",
+            )
+            out_dir = root / "vrr60-esp"
+            dev = _MockLongSoakDevice(mode="vrr60")
+            dev.start()
+            calls: list[list[str]] = []
+            try:
+                def fake_cmd(cmd, *, env, timeout=60.0):
+                    self.assertGreater(timeout, 0)
+                    calls.append(list(cmd))
+                    joined = " ".join(cmd)
+                    if "daily-use-regression.py" in joined:
+                        self.assertIn("--boot-via", cmd)
+                        self.assertEqual(cmd[cmd.index("--boot-via") + 1], "esp-boot")
+                        return SimpleNamespace(returncode=0, stdout="DRY_RUN OK", stderr="")
+                    if "lan-rescue.py" in joined and "status" in joined:
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps({"status": {"uptime_s": 45, "batt_temp_dc": 300}}),
+                            stderr="",
+                        )
+                    if "esp-boot.py" in joined and " boot " in joined:
+                        return SimpleNamespace(
+                            returncode=0,
+                            stdout=json.dumps({"status": "PASS", "debugd_host": "127.0.0.1"}),
+                            stderr="",
+                        )
+                    if "esp-boot.py" in joined and "return-android" in joined:
+                        return SimpleNamespace(returncode=0, stdout=json.dumps({"status": "PASS"}), stderr="")
+                    raise AssertionError(f"unexpected ABL or extra reboot command under esp-boot: {cmd}")
+
+                rc = self.mod.run_wave_main(
+                    [
+                        "--mode", "vrr60",
+                        "--image", str(img),
+                        "--out", str(out_dir),
+                        "--boot-via", "esp-boot",
+                        "--debugd-port", str(dev.port),
+                        "--rounds-per-band", "1",
+                        "--round-s", "0",
+                        "--active-swipes", "1",
+                        "--idle-dwell-s", "0",
+                        "--settle-scale", "0",
+                    ],
+                    run_cmd_fn=fake_cmd,
+                    sleep_fn=lambda _s: None,
+                )
+            finally:
+                dev.stop()
+
+            self.assertEqual(rc, 0)
+            summ = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summ["boot_via"], "esp-boot")
+            self.assertTrue(summ["cooldown_skipped_for_esp_boot"])
+            self.assertTrue(summ["return_android_ok"])
+            self.assertEqual(summ["return_via"], "esp-boot:return-android")
+            self.assertNotIn("post_clean_reboot", summ)
+            self.assertFalse(any("lan-rescue.py" in " ".join(c) and "reboot" in c for c in calls))
+            self.assertFalse(any("usb-attach.py" in " ".join(c) or "usbkick.sh" in " ".join(c) for c in calls))
+
 
 if __name__ == "__main__":
     unittest.main()

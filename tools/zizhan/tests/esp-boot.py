@@ -849,6 +849,40 @@ class EspBootTests(unittest.TestCase):
             self.assertIn("SHA-256 mismatch", err_b)
             self.assertFalse(json.loads(ev_bad.read_text(encoding="utf-8"))["verified_zero"])
 
+    def test_14_out_dir_option_writes_evidence_json(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esp-boot-t14-") as td:
+            base = Path(td)
+            img = _make_synthetic_candidate(
+                base,
+                "v71-outdir-silent",
+                toml_args=GOOD_TOML_ARGS,
+                chosen_file_args=GOOD_CHOSEN_ARGS,
+            )
+            boot_out = base / "boot-ev"
+            ret_out = base / "ret-ev"
+            clr_out = base / "clr-ev"
+
+            def fake_dry_sync(cmd, *, timeout=120.0, env=None):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"ok": True, "writes_performed": False}), stderr=""
+                )
+
+            rc1, _, err1 = self._run_cli(
+                ["boot", "--dry-run", "--image", str(img), "--allow-small-adt", "--out", str(boot_out)],
+                run_cmd=fake_dry_sync,
+                env={},
+            )
+            self.assertEqual(rc1, 0, err1)
+            self.assertTrue((boot_out / "esp-boot.json").is_file())
+
+            rc2, _, err2 = self._run_cli(["return-android", "--dry-run", "--out", str(ret_out)], env={})
+            self.assertEqual(rc2, 0, err2)
+            self.assertTrue((ret_out / "esp-return.json").is_file())
+
+            rc3, _, err3 = self._run_cli(["clear-oneshot", "--dry-run", "--out", str(clr_out)], env={})
+            self.assertEqual(rc3, 0, err3)
+            self.assertTrue((clr_out / "esp-clear-oneshot.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

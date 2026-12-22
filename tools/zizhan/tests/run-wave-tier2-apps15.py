@@ -947,6 +947,104 @@ class TestTask24Du176Guards(unittest.TestCase):
             self.assertEqual(len(taps), 0)
             self.assertEqual(rep_clean["alert_dismissals"], [])
 
+    def test_esp_boot_and_reboot_android_zero_abl_transport(self) -> None:
+        import os
+
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            img = _make_fake_tier2_image(root)
+            out_dir = root / "out-esp"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, *, env=None, timeout=60.0):
+                self.assertGreater(timeout, 0)
+                calls.append(list(cmd))
+                joined = " ".join(cmd)
+                if "daily-use-regression.py" in joined:
+                    self.assertIn("--boot-via", cmd)
+                    self.assertEqual(cmd[cmd.index("--boot-via") + 1], "esp-boot")
+                    return SimpleNamespace(returncode=0, stdout="DRY_RUN OK\n", stderr="")
+                if "lan-rescue.py" in joined and "status" in joined:
+                    # Short uptime (90s << 2460s cooldown) MUST be allowed under esp-boot; battery temp 31.0C OK
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"ok": True, "status": {"uptime_s": 90, "batt_temp_dc": 310}}),
+                        stderr="",
+                    )
+                if "esp-boot.py" in joined and " boot " in joined:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"status": "PASS", "debugd_host": "10.0.0.2"}),
+                        stderr="",
+                    )
+                if "esp-boot.py" in joined and "return-android" in joined:
+                    # klog MUST already be saved before return-android is invoked!
+                    self.assertTrue((out_dir / "klog-tier2-apps15.txt").is_file())
+                    self.assertGreater((out_dir / "klog-tier2-apps15.txt").stat().st_size, 0)
+                    return SimpleNamespace(returncode=0, stdout=json.dumps({"status": "PASS"}), stderr="")
+                raise AssertionError(f"unexpected ABL or unknown command under esp-boot: {cmd}")
+
+            def fake_zctl(host: str, *zargs: str, timeout: float = 30.0):
+                c = zargs[0]
+                if c == "shot":
+                    out_p = Path(zargs[zargs.index("-o") + 1])
+                    _make_png(out_p, 64, 64, (48, 96, 140))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if c == "status":
+                    return SimpleNamespace(returncode=0, stdout='{"batt_mv":4200,"cpu_thermal_lvl":0}', stderr="")
+                if c == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                if c == "log":
+                    return SimpleNamespace(returncode=0, stdout=_healthy_tier2_klog(), stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            rc = mod.main(
+                [
+                    "--image", str(img),
+                    "--out", str(out_dir),
+                    "--boot-via", "esp-boot",
+                    "--dwell-s", "0",
+                    "--heavy-dwell-s", "0",
+                    "--revisit-dwell-s", "0",
+                ],
+                run_cmd_fn=fake_run,
+                zctl_fn=fake_zctl,
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rc, 0)
+            summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(summary["boot_via"], "esp-boot")
+            self.assertTrue(summary["cooldown_skipped_for_esp_boot"])
+            self.assertTrue(summary["return_android_ok"])
+            self.assertEqual(summary["return_via"], "esp-boot:return-android")
+            self.assertFalse(any("usb-attach.py" in " ".join(c) or c[0] == "fastboot" for c in calls))
+
+            # Thermal gate MUST STILL block under esp-boot when batt_temp_c > max_batt_temp_c
+            out_hot = root / "out-hot"
+
+            def fake_run_hot(cmd, *, env=None, timeout=60.0):
+                joined = " ".join(cmd)
+                if "daily-use-regression.py" in joined:
+                    return SimpleNamespace(returncode=0, stdout="DRY_RUN OK\n", stderr="")
+                if "lan-rescue.py" in joined and "status" in joined:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=json.dumps({"ok": True, "status": {"uptime_s": 90, "batt_temp_dc": 395}}),
+                        stderr="",
+                    )
+                raise AssertionError(f"must stop on thermal violation before booting: {cmd}")
+
+            rc_hot = mod.main(
+                ["--image", str(img), "--out", str(out_hot), "--boot-via", "esp-boot", "--dwell-s", "0"],
+                run_cmd_fn=fake_run_hot,
+                zctl_fn=fake_zctl,
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(rc_hot, 1)
+            hot_sum = json.loads((out_hot / "summary.json").read_text(encoding="utf-8"))
+            self.assertIn("Battery temp violation", hot_sum.get("error", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

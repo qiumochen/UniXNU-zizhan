@@ -853,6 +853,157 @@ class DailyUseRegressionTests(unittest.TestCase):
                 self.assertEqual(res_bad.returncode, 2, f"expected rc=2 for {bad_prewarm}")
                 self.assertIn("zizhan_audio_prewarm", res_bad.stderr)
 
+    def test_esp_boot_transport_gates_coldboot_and_wave_defaults(self) -> None:
+        import os
+
+        # 1. Default & env resolution
+        self.assertEqual(mod.resolve_default_boot_via(env={}), "usb-attach")
+        self.assertEqual(mod.resolve_default_boot_via(env={"ZIZHAN_BOOT_VIA": "esp-boot"}), "esp-boot")
+        self.assertEqual(mod.resolve_default_boot_via(env={"ZIZHAN_BOOT_VIA": "bogus"}), "usb-attach")
+        self.assertEqual(mod.resolve_default_return_via("usb-attach", env={}), "fastboot")
+        self.assertEqual(mod.resolve_default_return_via("esp-boot", env={}), "reboot-android")
+        self.assertEqual(
+            mod.resolve_default_return_via("usb-attach", env={"ZIZHAN_RETURN_VIA": "reboot-android"}),
+            "reboot-android",
+        )
+        self.assertEqual(mod.resolve_default_return_via("esp-boot", explicit="fastboot", env={}), "fastboot")
+
+        # 2. --boot-via esp-boot MUST enforce cpus=8, dry=1, debugd=1, strict pong_autoreset, no *-attended
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sil = root / "unattended-v71-esp-silent"
+            stage = sil / "stage/EFI/UniXNU"
+            stage.mkdir(parents=True)
+            img = sil / "pong-xnu-initial.img"
+            img.write_bytes(b"img")
+            (stage / "kernel.macho.adt").write_bytes(b"\x00" * 640000 + b"zizhan-dbg-token\x00")
+            (stage / "unixnu.toml").write_text(
+                '[[entry]]\nargs = "-v keepsyms=1 cpus=8 serial=0 pong_autoreset=420"\n',
+                encoding="utf-8",
+            )
+            chosen = root / "unattended-v71-esp-silent.chosen-bootargs.txt"
+            chosen.write_bytes(b"zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_debugd=1\x00")
+
+            res_ok = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT),
+                    "--mode", "daily", "--boot-via", "esp-boot",
+                    "--require-silent-bootargs", "--image", str(img), "--dry-run", "--json",
+                ],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            plan_doc = json.loads(res_ok.stdout)["plan"]
+            self.assertEqual(plan_doc["boot_via"], "esp-boot")
+            self.assertEqual(plan_doc["return_via"], "reboot-android")
+            self.assertTrue(plan_doc["guards"]["zero_abl_fastboot"])
+
+            # Missing cpus=8 -> MUST refuse with rc=2
+            (stage / "unixnu.toml").write_text(
+                '[[entry]]\nargs = "-v keepsyms=1 cpus=4 serial=0 pong_autoreset=420"\n',
+                encoding="utf-8",
+            )
+            res_cpu4 = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT),
+                    "--mode", "daily", "--boot-via", "esp-boot",
+                    "--require-silent-bootargs", "--image", str(img), "--dry-run",
+                ],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(res_cpu4.returncode, 2)
+
+            # Invalid pong_autoreset=0 -> MUST refuse with rc=2
+            (stage / "unixnu.toml").write_text(
+                '[[entry]]\nargs = "-v keepsyms=1 cpus=8 serial=0 pong_autoreset=0"\n',
+                encoding="utf-8",
+            )
+            res_ar0 = subprocess.run(
+                [
+                    sys.executable, str(SCRIPT),
+                    "--mode", "daily", "--boot-via", "esp-boot",
+                    "--require-silent-bootargs", "--image", str(img), "--dry-run",
+                ],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            self.assertEqual(res_ar0.returncode, 2)
+
+            # 3. run_coldboot_repeat with boot_via="esp-boot" saves :8089 klog before esp-boot return-android (zero ABL)
+            calls: list[list[str]] = []
+
+            def fake_cmd(cmd, *, env=None, timeout=60.0):
+                self.assertGreater(timeout, 0)
+                calls.append(list(cmd))
+                joined = " ".join(cmd)
+                if "esp-boot.py" in joined and " boot " in joined:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"status": "PASS", "debugd_host": "10.0.0.2"}), stderr=""
+                    )
+                if "zctl.py" in joined and "status" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Uptime: 25s\n", stderr="")
+                if "zctl.py" in joined and "log" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="0001.000 SpringBoard ready\n", stderr="")
+                if "esp-boot.py" in joined and "return-android" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"status": "PASS"}), stderr="")
+                if "zizhan-klog-doctor.py" in joined:
+                    j_idx = cmd.index("--json") + 1
+                    Path(cmd[j_idx]).write_text(json.dumps({"redlines": {"total_redline_hits": 0}}), encoding="utf-8")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"unexpected cmd in esp-boot coldboot: {cmd}")
+
+            cb_out = root / "cb-esp"
+            rep = mod.run_coldboot_repeat(
+                REPO, img, cb_out, runs=1, boot_via="esp-boot", run_cmd_fn=fake_cmd, sleep_fn=lambda _: None
+            )
+            self.assertEqual(rep["runs_passed"], 1)
+            self.assertEqual(rep["boot_via"], "esp-boot")
+            self.assertEqual(rep["return_via"], "reboot-android")
+            self.assertTrue((cb_out / "run-1-klog.txt").is_file())
+            self.assertFalse(any("boot.sh" in " ".join(c) or "klog.py" in " ".join(c) for c in calls))
+            log_idx = next(i for i, c in enumerate(calls) if "zctl.py" in " ".join(c) and "log" in c)
+            ret_idx = next(i for i, c in enumerate(calls) if "esp-boot.py" in " ".join(c) and "return-android" in c)
+            self.assertLess(log_idx, ret_idx, "klog must be saved from :8089 BEFORE return-android")
+
+        # 4. Verify all 11 wave runners expose --boot-via esp-boot and respect ZIZHAN_BOOT_VIA
+        wave_scripts = [
+            "run-wave-tier2-apps15.py",
+            "run-wave-photos-edit.py",
+            "run-wave-cc30-stress.py",
+            "run-wave-audio30-safari12.py",
+            "run-wave-apps-deep-net10.py",
+            "run-wave-cam-orient4-avmux3m.py",
+            "run-wave-ipad-multitask-pip-kb-fold25.py",
+            "run-wave-vpu-mic-bt-thermal.py",
+            "run-wave-core5-perf-bench.py",
+            "run-wave-ipa-batch-sideload.py",
+            "run-wave-vrr60-standby120.py",
+        ]
+        prev_env = os.environ.get("ZIZHAN_BOOT_VIA")
+        try:
+            for wname in wave_scripts:
+                wspec = importlib.util.spec_from_file_location(f"wave_chk_{wname.replace('-', '_')}", REPO / "tools/zizhan/mac" / wname)
+                assert wspec and wspec.loader
+                wmod = importlib.util.module_from_spec(wspec)
+                wspec.loader.exec_module(wmod)
+                base_argv = ["--mode", "vrr60"] if "vrr60" in wname else []
+
+                os.environ.pop("ZIZHAN_BOOT_VIA", None)
+                ns_def = wmod.build_parser().parse_args(base_argv)
+                self.assertEqual(ns_def.boot_via, "usb-attach", wname)
+
+                os.environ["ZIZHAN_BOOT_VIA"] = "esp-boot"
+                ns_env = wmod.build_parser().parse_args(base_argv)
+                self.assertEqual(ns_env.boot_via, "esp-boot", wname)
+
+                ns_cli = wmod.build_parser().parse_args([*base_argv, "--boot-via", "esp-boot", "--return-via", "reboot-android"])
+                self.assertEqual(ns_cli.boot_via, "esp-boot", wname)
+                self.assertEqual(ns_cli.return_via, "reboot-android", wname)
+        finally:
+            if prev_env is None:
+                os.environ.pop("ZIZHAN_BOOT_VIA", None)
+            else:
+                os.environ["ZIZHAN_BOOT_VIA"] = prev_env
+
 
 if __name__ == "__main__":
     unittest.main()

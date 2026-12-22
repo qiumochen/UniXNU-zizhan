@@ -1,0 +1,123 @@
+diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
+index 56322fb..a1b392e 100644
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -171,6 +171,8 @@ dw_status_to_vk(struct tu_device *dev, kern_return_t kr, const char *what)
+    return vk_device_set_lost(&dev->vk, "%s failed: 0x%x", what, kr);
+ }
+ 
++static void darwin_pop_inflight_locked(uint32_t completed_fence);
++
+ /* Waits for a fence in short kernel waits so the connection lock is never held for long. */
+ static VkResult
+ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns)
+@@ -184,8 +186,12 @@ dw_wait_fence_raw(struct tu_device *dev, uint32_t fence, uint64_t abs_timeout_ns
+          slice = abs_timeout_ns > now ? MIN2(abs_timeout_ns - now, slice) : 0;
+       NativeAdrenoAbiWaitFence req = {.fence = fence, .timeout_ns = slice};
+       kern_return_t kr = dw_call(NativeAdrenoMethodWaitFence, &req, sizeof(req), NULL, 0);
+-      if (kr == KERN_SUCCESS)
++      if (kr == KERN_SUCCESS) {
++         pthread_mutex_lock(&dw.lock);
++         darwin_pop_inflight_locked(fence);
++         pthread_mutex_unlock(&dw.lock);
+          return VK_SUCCESS;
++      }
+       if (kr != kIOReturnTimeout)
+          return dw_status_to_vk(dev, kr, "wait fence");
+       if (slice == 0)
+@@ -894,6 +900,49 @@ darwin_note_fence(uint32_t fence)
+    dw.last_fence = fence;
+ }
+ 
++/* ---- submit busy retire pop & cross-process backoff (0007) ----
++ * The kernel NativeAdrenoSubmit::jobs_[8] table is shared across all Metal processes while
++ * dw.inflight[] only tracks this process's own submissions. Pop completed fences from the
++ * head of dw.inflight[] (using 32-bit wrap-safe signed difference) so a retired local fence
++ * never causes kIOReturnBusy retries to spin without sleeping when another process holds the
++ * kernel job slots. Once no local fence remains in flight, back off with bounded sleeps so
++ * subsequent Submit/SubmitBatch calls let the kernel's retireCompleted() reclaim slots. */
++enum {
++   DARWIN_SUBMIT_BUSY_ATTEMPTS = 512,
++   DARWIN_SUBMIT_FAST_BACKOFF_ATTEMPTS = 32,
++   DARWIN_SUBMIT_FAST_BACKOFF_US = 200,
++   DARWIN_SUBMIT_SLOW_BACKOFF_US = 500,
++};
++
++static void
++darwin_pop_inflight_locked(uint32_t completed_fence)
++{
++   if (completed_fence == 0) {
++      return;
++   }
++   unsigned pop = 0;
++   while (pop < dw.inflight_count && dw.inflight[pop] != 0 &&
++          (int32_t)(completed_fence - dw.inflight[pop]) >= 0) {
++      ++pop;
++   }
++   if (pop > 0) {
++      unsigned remaining = dw.inflight_count - pop;
++      if (remaining > 0) {
++         memmove(dw.inflight, dw.inflight + pop, remaining * sizeof(dw.inflight[0]));
++      }
++      dw.inflight_count = remaining;
++   }
++}
++
++static unsigned
++darwin_submit_busy_backoff_us(unsigned idle_waits)
++{
++   if (idle_waits < DARWIN_SUBMIT_FAST_BACKOFF_ATTEMPTS) {
++      return DARWIN_SUBMIT_FAST_BACKOFF_US;
++   }
++   return DARWIN_SUBMIT_SLOW_BACKOFF_US;
++}
++
+ /* One kernel submission of up to NativeAdrenoAbiMaxBuffers indirect buffers; waits for the oldest job when all eight kernel job slots
+  * are taken. */
+ static VkResult
+@@ -910,7 +959,8 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+    for (unsigned i = 0; i < count; i++)
+       req.buffers[i] = entries[i];
+ 
+-   for (unsigned attempt = 0; attempt < 64; attempt++) {
++   unsigned idle_waits = 0;
++   for (unsigned attempt = 0; attempt < DARWIN_SUBMIT_BUSY_ATTEMPTS; attempt++) {
+       NativeAdrenoAbiSubmitReply reply = {};
+       kern_return_t kr = dw_call(batch ? NativeAdrenoMethodSubmitBatch : NativeAdrenoMethodSubmit, &req,
+                                  batch ? sizeof(req) : sizeof(NativeAdrenoAbiSubmit), &reply, sizeof(reply));
+@@ -918,18 +968,29 @@ darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *e
+          *fence = (uint32_t)reply.fence;
+          return VK_SUCCESS;
+       }
+-      if (kr != kIOReturnBusy)
++      if (kr != kIOReturnBusy) {
+          return vk_device_set_lost(&dev->vk, "submit failed: 0x%x", kr);
++      }
++      if (attempt + 1 == DARWIN_SUBMIT_BUSY_ATTEMPTS) {
++         break;
++      }
+ 
+       pthread_mutex_lock(&dw.lock);
+       uint32_t oldest = dw.inflight_count ? dw.inflight[0] : 0;
+       pthread_mutex_unlock(&dw.lock);
+-      if (!oldest)
+-         usleep(100);
+-      else if (dw_wait_fence_locked_free(dev, oldest, os_time_get_nano() + 5000000000ull) != VK_SUCCESS)
+-         return vk_device_set_lost(&dev->vk, "submit: GPU did not retire a job");
++      if (!oldest) {
++         usleep(darwin_submit_busy_backoff_us(idle_waits++));
++      } else {
++         if (dw_wait_fence_locked_free(dev, oldest, os_time_get_nano() + 5000000000ull) != VK_SUCCESS) {
++            return vk_device_set_lost(&dev->vk, "submit: GPU did not retire a job");
++         }
++         pthread_mutex_lock(&dw.lock);
++         darwin_pop_inflight_locked(oldest);
++         pthread_mutex_unlock(&dw.lock);
++      }
+    }
+-   return vk_device_set_lost(&dev->vk, "submit: no free job slot");
++   return vk_device_set_lost(&dev->vk, "submit: no free job slot after %u busy retries (idle_waits=%u)",
++                             DARWIN_SUBMIT_BUSY_ATTEMPTS, idle_waits);
+ }
+ 
+ static VkResult

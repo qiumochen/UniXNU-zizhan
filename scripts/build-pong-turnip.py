@@ -87,6 +87,9 @@ def main():
     if 'darwin_drain_for_pressure' not in backend.read_text():
         subprocess.run(['git', 'apply', str(ROOT / 'patches/mesa/0006-zizhan-darwin-bo-pressure-drain.patch')],
                        cwd=a.mesa, check=True)
+    if 'darwin_pop_inflight_locked' not in backend.read_text():
+        subprocess.run(['git', 'apply', str(ROOT / 'patches/mesa/0007-zizhan-darwin-submit-busy-retire-pop.patch')],
+                       cwd=a.mesa, check=True)
     abi=a.abi_directory/'NativeAdrenoABI.h'
     if 'NativeAdrenoMethodSubmitBatch' not in abi.read_text():
         raise SystemExit('Use the Pong ABI header with negotiated 128-IB submissions: '+str(abi))

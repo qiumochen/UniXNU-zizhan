@@ -70,6 +70,7 @@ def check_u01_mesa_sysctl() -> None:
     assert "MIN2(fallback, info->va_size)" in t05
     assert "0005-zizhan-darwin-os-misc-sysctl.patch" in turnip_py
     assert "0006-zizhan-darwin-bo-pressure-drain.patch" in turnip_py
+    assert "0007-zizhan-darwin-submit-busy-retire-pop.patch" in turnip_py
     assert "HAVE_SYSCONF && !DETECT_OS_APPLE" in turnip_py
 
     # build-pong-turnip.py: ninja parallelism is bounded by PONG_NINJA_JOBS (<= 4) and
@@ -1098,6 +1099,392 @@ int main(void) {
         subprocess.run([str(td_p / "retry")], check=True, timeout=10)
 
 
+# ---------------------------------------------------------------- 0007 submit busy retire pop
+
+P0007 = "patches/mesa/0007-zizhan-darwin-submit-busy-retire-pop.patch"
+
+SUBMIT_BUSY_HARNESS = r"""
+#include <assert.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef int kern_return_t;
+typedef int VkResult;
+enum {
+   KERN_SUCCESS = 0,
+   kIOReturnBusy = 0x2d5,
+   kIOReturnBadArgument = 0x2c2,
+};
+enum {
+   VK_SUCCESS = 0,
+   VK_TIMEOUT = 2,
+   VK_ERROR_DEVICE_LOST = -4,
+};
+enum {
+   NativeAdrenoParamsSubmitBatch = 1u << 0,
+   NativeAdrenoAbiMaxBuffers = 16,
+   NativeAdrenoAbiMaxBatchBuffers = 128,
+   NativeAdrenoMethodSubmit = 10,
+   NativeAdrenoMethodSubmitBatch = 11,
+};
+
+struct NativeAdrenoAbiSubmitBuffer { uint64_t handle, iova, bytes; };
+struct NativeAdrenoAbiSubmit {
+   uint32_t buffer_count, queue;
+   NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBuffers];
+};
+struct NativeAdrenoAbiSubmitBatch {
+   uint32_t buffer_count, queue;
+   NativeAdrenoAbiSubmitBuffer buffers[NativeAdrenoAbiMaxBatchBuffers];
+};
+struct NativeAdrenoAbiSubmitReply { uint64_t fence; };
+struct NativeAdrenoAbiParams { uint32_t flags; };
+
+struct vk_device { int dummy; };
+struct tu_device { struct vk_device vk; };
+struct tu_queue { struct tu_device *device; };
+
+static struct {
+   pthread_mutex_t lock;
+   uint32_t inflight[8];
+   unsigned inflight_count;
+   uint32_t last_fence;
+   NativeAdrenoAbiParams params;
+} dw = { PTHREAD_MUTEX_INITIALIZER, {}, 0u, 0u, { 0u } };
+
+static uint64_t g_now_us;
+static uint64_t g_busy_until_us;
+static kern_return_t g_force_kr;
+static VkResult g_wait_result;
+static uint32_t g_next_fence;
+static unsigned g_submit_calls;
+static unsigned g_wait_calls;
+static unsigned g_sleep_calls;
+static uint64_t g_total_sleep_us;
+static char g_last_lost[256];
+
+static uint64_t os_time_get_nano(void) {
+   return g_now_us * 1000ull;
+}
+
+static int mock_usleep(unsigned usec) {
+   assert(pthread_mutex_trylock(&dw.lock) == 0);
+   pthread_mutex_unlock(&dw.lock);
+   ++g_sleep_calls;
+   g_total_sleep_us += usec;
+   g_now_us += usec;
+   return 0;
+}
+#define usleep mock_usleep
+
+static VkResult vk_device_set_lost(struct vk_device *, const char *fmt, ...) {
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(g_last_lost, sizeof(g_last_lost), fmt, ap);
+   va_end(ap);
+   return VK_ERROR_DEVICE_LOST;
+}
+
+static kern_return_t dw_call(uint32_t, const void *, size_t, void *out, size_t) {
+   assert(pthread_mutex_trylock(&dw.lock) == 0);
+   pthread_mutex_unlock(&dw.lock);
+   ++g_submit_calls;
+   if (g_force_kr != KERN_SUCCESS) {
+      return g_force_kr;
+   }
+   if (g_now_us < g_busy_until_us) {
+      return kIOReturnBusy;
+   }
+   if (out) {
+      ((NativeAdrenoAbiSubmitReply *)out)->fence = ++g_next_fence;
+   }
+   return KERN_SUCCESS;
+}
+
+static VkResult dw_wait_fence_locked_free(struct tu_device *, uint32_t, uint64_t) {
+   /* dw.lock must never be held across a blocking fence wait. */
+   assert(pthread_mutex_trylock(&dw.lock) == 0);
+   pthread_mutex_unlock(&dw.lock);
+   ++g_wait_calls;
+   /* Already-retired local fence returns in ~3 us without blocking. */
+   g_now_us += 3;
+   return g_wait_result;
+}
+
+//@@BLOCK@@
+
+/* Pre-0007 buggy submit loop: never pops completed dw.inflight[0], spins 64 times with 0 sleep. */
+static VkResult
+submit_chunk_pre_0007(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *entries,
+                      unsigned count, uint32_t *fence)
+{
+   struct tu_device *dev = queue->device;
+   NativeAdrenoAbiSubmitBatch req = {};
+   const bool batch = dw.params.flags & NativeAdrenoParamsSubmitBatch;
+   req.buffer_count = count;
+   for (unsigned i = 0; i < count; i++) {
+      req.buffers[i] = entries[i];
+   }
+   for (unsigned attempt = 0; attempt < 64; attempt++) {
+      NativeAdrenoAbiSubmitReply reply = {};
+      kern_return_t kr = dw_call(batch ? NativeAdrenoMethodSubmitBatch : NativeAdrenoMethodSubmit, &req,
+                                 batch ? sizeof(req) : sizeof(NativeAdrenoAbiSubmit), &reply, sizeof(reply));
+      if (kr == KERN_SUCCESS) {
+         *fence = (uint32_t)reply.fence;
+         return VK_SUCCESS;
+      }
+      if (kr != kIOReturnBusy) {
+         return vk_device_set_lost(&dev->vk, "submit failed: 0x%x", kr);
+      }
+      pthread_mutex_lock(&dw.lock);
+      uint32_t oldest = dw.inflight_count ? dw.inflight[0] : 0;
+      pthread_mutex_unlock(&dw.lock);
+      if (!oldest) {
+         usleep(100);
+      } else if (dw_wait_fence_locked_free(dev, oldest, os_time_get_nano() + 5000000000ull) != VK_SUCCESS) {
+         return vk_device_set_lost(&dev->vk, "submit: GPU did not retire a job");
+      }
+   }
+   return vk_device_set_lost(&dev->vk, "submit: no free job slot");
+}
+
+static void reset_state(const uint32_t *fences, unsigned count, uint64_t busy_until_us) {
+   memset(dw.inflight, 0, sizeof(dw.inflight));
+   for (unsigned i = 0; i < count; i++) {
+      dw.inflight[i] = fences[i];
+   }
+   dw.inflight_count = count;
+   dw.last_fence = count ? fences[count - 1] : 0;
+   dw.params.flags = NativeAdrenoParamsSubmitBatch;
+   g_now_us = 0;
+   g_busy_until_us = busy_until_us;
+   g_force_kr = KERN_SUCCESS;
+   g_wait_result = VK_SUCCESS;
+   g_next_fence = 100;
+   g_submit_calls = 0;
+   g_wait_calls = 0;
+   g_sleep_calls = 0;
+   g_total_sleep_us = 0;
+   g_last_lost[0] = '\0';
+}
+
+int main(void) {
+   struct tu_device dev = {};
+   struct tu_queue queue = { &dev };
+   NativeAdrenoAbiSubmitBuffer ib = { 1, 0x1000, 64 };
+   uint32_t out_fence = 0;
+
+   /* 1. Pre-0007 failure reproduction: local dw.inflight[0] = 10 already finished while
+    * external processes occupy all 8 kernel job slots for 3 ms -> spins 64x (~192 us, 0 sleep)
+    * and falsely trips DeviceLost! */
+   const uint32_t f_maps[] = { 10u };
+   reset_state(f_maps, 1, 3000ull);
+   assert(submit_chunk_pre_0007(&queue, &ib, 1, &out_fence) == VK_ERROR_DEVICE_LOST);
+   assert(g_submit_calls == 64 && g_wait_calls == 64 && g_sleep_calls == 0 && g_total_sleep_us == 0);
+   assert(g_now_us < 300ull && dw.inflight_count == 1 && dw.inflight[0] == 10u);
+   assert(strstr(g_last_lost, "no free job slot") != NULL);
+
+   /* 2. Post-0007 fix on the exact same Maps[363] 3 ms cross-process contention:
+    * pops completed fence 10 on attempt 0, enters bounded usleep(200) backoff, succeeds at 3 ms! */
+   reset_state(f_maps, 1, 3000ull);
+   out_fence = 0;
+   assert(darwin_submit_chunk(&queue, &ib, 1, &out_fence) == VK_SUCCESS);
+   assert(out_fence == 101u);
+   assert(dw.inflight_count == 0);
+   assert(g_wait_calls == 1);
+   assert(g_sleep_calls == 15 && g_total_sleep_us == 3000ull);
+   assert(g_submit_calls == 17); /* 1st busy + pop, 15 busy + sleep, 17th succeeds */
+
+   /* 3. Multiple stale local fences + 8 ms contention crossing fast (200 us) -> slow (500 us) backoff. */
+   const uint32_t f_multi[] = { 10u, 11u, 12u };
+   reset_state(f_multi, 3, 8000ull);
+   out_fence = 0;
+   assert(darwin_submit_chunk(&queue, &ib, 1, &out_fence) == VK_SUCCESS);
+   assert(out_fence == 101u && dw.inflight_count == 0 && g_wait_calls == 3);
+   /* 32 * 200 us = 6400 us, + 4 * 500 us = 8400 us >= 8000 us */
+   assert(g_sleep_calls == 36 && g_total_sleep_us == 32ull * 200ull + 4ull * 500ull);
+
+   /* 4. 32-bit unsigned fence wrap-around (0xfffffffe -> 0x00000002) and zero guard. */
+   const uint32_t f_wrap[] = { 0xfffffffeu, 0xffffffffu, 0x00000001u, 0x00000002u, 0x00000003u };
+   reset_state(f_wrap, 5, 0);
+   pthread_mutex_lock(&dw.lock);
+   darwin_pop_inflight_locked(0u);
+   assert(dw.inflight_count == 5);
+   darwin_pop_inflight_locked(0xfffffffdu);
+   assert(dw.inflight_count == 5);
+   darwin_pop_inflight_locked(0xffffffffu);
+   assert(dw.inflight_count == 3 && dw.inflight[0] == 1u && dw.inflight[1] == 2u && dw.inflight[2] == 3u);
+   darwin_pop_inflight_locked(0x00000002u);
+   assert(dw.inflight_count == 1 && dw.inflight[0] == 3u);
+   darwin_pop_inflight_locked(0x00000003u);
+   assert(dw.inflight_count == 0);
+   pthread_mutex_unlock(&dw.lock);
+
+   /* Direct single-call pop across wrap boundary 0xfffffffe..0x00000002 leaves 0x00000003. */
+   reset_state(f_wrap, 5, 0);
+   pthread_mutex_lock(&dw.lock);
+   darwin_pop_inflight_locked(0x00000002u);
+   assert(dw.inflight_count == 1 && dw.inflight[0] == 3u);
+   pthread_mutex_unlock(&dw.lock);
+
+   /* Zero-entry guard: dw.inflight[0] == 0 is never popped as a real fence. */
+   const uint32_t f_zero[] = { 0u, 5u };
+   reset_state(f_zero, 2, 0);
+   pthread_mutex_lock(&dw.lock);
+   darwin_pop_inflight_locked(10u);
+   assert(dw.inflight_count == 2 && dw.inflight[0] == 0u && dw.inflight[1] == 5u);
+   pthread_mutex_unlock(&dw.lock);
+
+   /* 5. Real GPU timeout (VK_TIMEOUT -> DeviceLost) aborts immediately and does not pop. */
+   const uint32_t f_hang[] = { 42u };
+   reset_state(f_hang, 1, 1000000ull);
+   g_wait_result = VK_TIMEOUT;
+   assert(darwin_submit_chunk(&queue, &ib, 1, &out_fence) == VK_ERROR_DEVICE_LOST);
+   assert(g_submit_calls == 1 && g_wait_calls == 1 && g_sleep_calls == 0);
+   assert(dw.inflight_count == 1 && dw.inflight[0] == 42u);
+   assert(strstr(g_last_lost, "GPU did not retire a job") != NULL);
+
+   /* 6. Bounded 512-attempt exhaustion protection when external process never releases slots. */
+   reset_state(f_maps, 1, UINT64_MAX);
+   assert(darwin_submit_chunk(&queue, &ib, 1, &out_fence) == VK_ERROR_DEVICE_LOST);
+   assert(dw.inflight_count == 0);
+   assert(g_submit_calls == DARWIN_SUBMIT_BUSY_ATTEMPTS);
+   assert(g_wait_calls == 1);
+   assert(g_sleep_calls == DARWIN_SUBMIT_BUSY_ATTEMPTS - 2);
+   assert(g_total_sleep_us == 32ull * 200ull + (uint64_t)(DARWIN_SUBMIT_BUSY_ATTEMPTS - 2 - 32) * 500ull);
+   assert(strstr(g_last_lost, "no free job slot") != NULL);
+
+   /* 7. Non-busy kernel error propagates immediately without waiting or sleeping. */
+   reset_state(f_maps, 1, 0);
+   g_force_kr = kIOReturnBadArgument;
+   assert(darwin_submit_chunk(&queue, &ib, 1, &out_fence) == VK_ERROR_DEVICE_LOST);
+   assert(g_submit_calls == 1 && g_wait_calls == 0 && g_sleep_calls == 0);
+   assert(strstr(g_last_lost, "submit failed") != NULL);
+
+   /* Backoff helper boundary check. */
+   assert(darwin_submit_busy_backoff_us(0) == 200u);
+   assert(darwin_submit_busy_backoff_us(31) == 200u);
+   assert(darwin_submit_busy_backoff_us(32) == 500u);
+   assert(darwin_submit_busy_backoff_us(511) == 500u);
+
+   /* Lock is unlocked after every path. */
+   assert(pthread_mutex_trylock(&dw.lock) == 0);
+   pthread_mutex_unlock(&dw.lock);
+   return 0;
+}
+"""
+
+
+def run_0007_asan_harness(block: str, label: str) -> None:
+    cc = shutil.which("clang++") or shutil.which("g++")
+    if cc is None:
+        print(f"p0-upstream-gpu 0007 ({label}): no C++ compiler, skipping ASan/UBSan harness")
+        return
+    src = SUBMIT_BUSY_HARNESS.replace("//@@BLOCK@@", block)
+    with tempfile.TemporaryDirectory(prefix=f"zizhan-mesa-0007-{label}-") as td:
+        td_p = Path(td)
+        (td_p / "submit_busy.cc").write_text(src, encoding="utf-8")
+        san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+        subprocess.run(
+            [cc, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror", "-Wmisleading-indentation",
+             *san, str(td_p / "submit_busy.cc"), "-o", str(td_p / "submit_busy"), "-lpthread"],
+            check=True,
+            timeout=60,
+        )
+        subprocess.run(
+            [str(td_p / "submit_busy")],
+            check=True,
+            env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"),
+            timeout=20,
+        )
+
+
+def check_u04_mesa_submit_busy_retire_pop() -> None:
+    patch = REPO / P0007
+    text = verify_unified_diff_structure(patch)
+    turnip_py = (REPO / "scripts/build-pong-turnip.py").read_text(encoding="utf-8")
+    assert "0007-zizhan-darwin-submit-busy-retire-pop.patch" in turnip_py
+    assert "'darwin_pop_inflight_locked' not in backend.read_text()" in turnip_py
+    assert turnip_py.index("0006-zizhan-darwin-bo-pressure-drain.patch") < turnip_py.index(
+        "0007-zizhan-darwin-submit-busy-retire-pop.patch"), "0007 must be applied after 0006"
+
+    assert [ln for ln in text.splitlines() if ln.startswith("diff --git")] == [
+        "diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc"]
+
+    added = [ln[1:] for ln in text.splitlines() if ln.startswith("+") and not ln.startswith("+++")]
+    # Every newly added single-line if must be braced (-Werror=misleading-indentation under GCC 14).
+    for ln in added:
+        stripped = ln.strip()
+        if re.match(r"(?:\} else )?if \(.*\)$", stripped) and not stripped.endswith("{"):
+            raise AssertionError(f"0007: unbraced single-line if: {ln!r}")
+
+    body = "\n".join(added)
+    assert "DARWIN_SUBMIT_BUSY_ATTEMPTS = 512," in body
+    assert "darwin_pop_inflight_locked(fence);" in body
+    assert (
+        "pthread_mutex_lock(&dw.lock);\n"
+        "         darwin_pop_inflight_locked(fence);\n"
+        "         pthread_mutex_unlock(&dw.lock);"
+    ) in body
+    assert "darwin_pop_inflight_locked(oldest);" in body
+    assert "darwin_submit_busy_backoff_us(idle_waits++)" in body
+    assert "(int32_t)(completed_fence - dw.inflight[pop]) >= 0" in body
+    assert "submit: no free job slot after %u busy retries" in body
+
+    # Extract the exact helpers + reconstruct darwin_submit_chunk from 0007's hunks and run ASan+UBSan.
+    start = body.index("enum {")
+    fn_b = body.index("darwin_submit_busy_backoff_us(unsigned idle_waits)\n{")
+    end = body.index("\n}\n", fn_b) + 3
+    helpers_block = body[start:end]
+
+    # Reconstruct darwin_submit_chunk from the two 0007 hunks touching it (separated by the
+    # single unchanged `if (kr == KERN_SUCCESS) {` line).
+    hunks: list[list[str]] = []
+    cur: list[str] | None = None
+    for ln in text.splitlines():
+        if ln.startswith("@@ "):
+            if "darwin_submit_chunk" in ln:
+                cur = []
+                hunks.append(cur)
+            else:
+                cur = None
+            continue
+        if cur is not None:
+            if ln.startswith("diff --git "):
+                cur = None
+                continue
+            if ln.startswith("-"):
+                continue
+            cur.append(ln[1:] if ln.startswith((" ", "+")) else ln)
+    assert len(hunks) == 2, f"expected 2 darwin_submit_chunk hunks in 0007, got {len(hunks)}"
+    loop_idx = next(i for i, l in enumerate(hunks[0]) if "for (unsigned i = 0; i < count; i++)" in l)
+    end_idx = next(i for i, l in enumerate(hunks[1]) if l == "}")
+    submit_fn = (
+        "static VkResult\n"
+        "darwin_submit_chunk(struct tu_queue *queue, const NativeAdrenoAbiSubmitBuffer *entries,\n"
+        "                    unsigned count, uint32_t *fence)\n"
+        "{\n"
+        "   struct tu_device *dev = queue->device;\n"
+        "   NativeAdrenoAbiSubmitBatch req = {};\n"
+        "   const bool batch = dw.params.flags & NativeAdrenoParamsSubmitBatch;\n"
+        "   if (count > (batch ? NativeAdrenoAbiMaxBatchBuffers : NativeAdrenoAbiMaxBuffers)) {\n"
+        "      return vk_device_set_lost(&dev->vk, \"submit: unsupported batch length\");\n"
+        "   }\n"
+        "   req.buffer_count = count;\n"
+        "   req.queue = 0;\n"
+        + "\n".join(hunks[0][loop_idx:])
+        + "\n      if (kr == KERN_SUCCESS) {\n"
+        + "\n".join(hunks[1][: end_idx + 1])
+        + "\n"
+    )
+    run_0007_asan_harness(helpers_block + "\n" + submit_fn, "patch")
+
+
 # ---------------------------------------------------------------- real-tree apply gate
 
 M2V_BASELINE = "migration/ipados18/baseline/metal2vulkan-local.patch"
@@ -1196,6 +1583,16 @@ def check_real_mesa_tree(tree: Path) -> None:
         assert "darwin_wait_idle_for(dev, DARWIN_PRESSURE_DRAIN_NS)" in backend
         assert "return darwin_wait_idle_for(dev, 5000000000ull);" in backend
         assert "pressure_waits, pressure_drains;" in backend
+        # 0007 landed on top of 0006: inflight pop on fence completion + bounded cross-process busy backoff.
+        assert "darwin_pop_inflight_locked(fence);" in backend
+        assert "darwin_pop_inflight_locked(oldest);" in backend
+        assert "DARWIN_SUBMIT_BUSY_ATTEMPTS = 512," in backend
+        assert "darwin_submit_busy_backoff_us(idle_waits++)" in backend
+        # Extract the literal patched helpers + darwin_submit_chunk from tu_knl_darwin.cc and run ASan+UBSan.
+        b_start = backend.index("/* ---- submit busy retire pop & cross-process backoff (0007) ----")
+        b_fn = backend.index("darwin_submit_chunk(struct tu_queue *queue,", b_start)
+        b_end = backend.index("\n}\n", b_fn) + 3
+        run_0007_asan_harness(backend[b_start:b_end], "realtree")
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     print("p0-upstream-gpu real mesa tree gate: PASS")
@@ -1212,6 +1609,7 @@ def main(argv: list[str] | None = None) -> None:
     check_u01_mesa_sysctl()
     check_u02_m2v_and_frontend_portable()
     check_u03_mesa_pressure_drain()
+    check_u04_mesa_submit_busy_retire_pop()
     if args.m2v_tree is not None:
         check_real_m2v_tree(args.m2v_tree)
     if args.mesa_tree is not None:

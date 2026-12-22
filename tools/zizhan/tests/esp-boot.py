@@ -977,6 +977,90 @@ class EspBootTests(unittest.TestCase):
             self.assertEqual(cmd_gr[cmd_gr.index("--menu-grace-s") + 1], "15.0")
             self.assertEqual(to_gr, 320.0)
 
+    def test_17_extended_max_autoreset_7800_end_to_end_dry_run_and_8100_hard_cap(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esp-boot-t17-") as td:
+            base = Path(td)
+            img_7800 = _make_synthetic_candidate(
+                base,
+                "v71-standby120-silent",
+                toml_args="-v keepsyms=1 cpus=8 serial=0 pong_autoreset=7800",
+                chosen_file_args=GOOD_CHOSEN_ARGS,
+            )
+            img_8200 = _make_synthetic_candidate(
+                base,
+                "v71-standby-overcap-silent",
+                toml_args="-v keepsyms=1 cpus=8 serial=0 pong_autoreset=8200",
+                chosen_file_args=GOOD_CHOSEN_ARGS,
+            )
+
+            # 1. Default env (unset ZIZHAN_MAX_UNATTENDED_AUTORESET): 7800 refused with rc=2
+            ev_def = base / "ev-default-refuse.json"
+            rc_def, _out_def, err_def = self._run_cli(
+                [
+                    "boot",
+                    "--dry-run",
+                    "--image", str(img_7800),
+                    "--fat-size-mib", "36",
+                    "--allow-small-adt",
+                    "--evidence-out", str(ev_def),
+                ],
+                env={},
+            )
+            self.assertEqual(rc_def, self.mod.RC_GUARD_REFUSED, err_def)
+            self.assertIn("3600", err_def)
+            self.assertEqual(json.loads(ev_def.read_text(encoding="utf-8"))["status"], "REFUSED_GUARD")
+
+            # 2. ZIZHAN_MAX_UNATTENDED_AUTORESET=8100: full boot --dry-run (stage + pack + verify-fat + esp-sync dry-run) PASS
+            ev_ok = base / "ev-8100-ok.json"
+            rc_ok, out_ok, err_ok = self._run_cli(
+                [
+                    "boot",
+                    "--dry-run",
+                    "--image", str(img_7800),
+                    "--fat-size-mib", "36",
+                    "--allow-small-adt",
+                    "--evidence-out", str(ev_ok),
+                ],
+                env={"ZIZHAN_MAX_UNATTENDED_AUTORESET": "8100"},
+            )
+            self.assertEqual(rc_ok, 0, err_ok)
+            self.assertIn("DRY_RUN OK", out_ok)
+            doc_ok = json.loads(ev_ok.read_text(encoding="utf-8"))
+            self.assertEqual(doc_ok["status"], "DRY_RUN_OK")
+            self.assertEqual(doc_ok["candidate_gate"]["pong_autoreset_s"], 7800)
+
+            # 3. pong_autoreset=8200 or ZIZHAN_MAX_UNATTENDED_AUTORESET=8200 refused by hard cap 8100 (rc=2)
+            ev_arg_over = base / "ev-arg-8200.json"
+            rc_arg_over, _out1, err1 = self._run_cli(
+                [
+                    "boot",
+                    "--dry-run",
+                    "--image", str(img_8200),
+                    "--fat-size-mib", "36",
+                    "--allow-small-adt",
+                    "--evidence-out", str(ev_arg_over),
+                ],
+                env={"ZIZHAN_MAX_UNATTENDED_AUTORESET": "8100"},
+            )
+            self.assertEqual(rc_arg_over, self.mod.RC_GUARD_REFUSED, err1)
+            self.assertEqual(json.loads(ev_arg_over.read_text(encoding="utf-8"))["status"], "REFUSED_GUARD")
+
+            ev_env_over = base / "ev-env-8200.json"
+            rc_env_over, _out2, err2 = self._run_cli(
+                [
+                    "boot",
+                    "--dry-run",
+                    "--image", str(img_7800),
+                    "--fat-size-mib", "36",
+                    "--allow-small-adt",
+                    "--evidence-out", str(ev_env_over),
+                ],
+                env={"ZIZHAN_MAX_UNATTENDED_AUTORESET": "8200"},
+            )
+            self.assertEqual(rc_env_over, self.mod.RC_GUARD_REFUSED, err2)
+            self.assertIn("8100", err2)
+            self.assertEqual(json.loads(ev_env_over.read_text(encoding="utf-8"))["status"], "REFUSED_GUARD")
+
 
 if __name__ == "__main__":
     unittest.main()

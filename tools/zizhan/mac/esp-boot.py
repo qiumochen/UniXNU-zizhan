@@ -589,7 +589,7 @@ def validate_candidate_gate(
 
     # 3. Resolve max autoreset and validate unattended invariants via zizhan_boot_guards.
     try:
-        max_autoreset = guards.resolve_max_unattended_autoreset()
+        max_autoreset = guards.resolve_max_unattended_autoreset(env=env)
     except ValueError as exc:
         raise GuardRefusedError(f"invalid ZIZHAN_MAX_UNATTENDED_AUTORESET: {exc}") from None
 
@@ -705,6 +705,7 @@ def stage_and_pack_esp(
     fat_size_mib: int = DEFAULT_FAT_SIZE_MIB,
     timeout_s: int = DEFAULT_STAGE2_TIMEOUT_S,
     allow_small_adt: bool = False,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Stage Stage-2 self-booting ESP via zizhan-esp-stage.py, pack 256 MiB FAT32, and verify-fat."""
     stage = _esp_stage()
@@ -726,6 +727,7 @@ def stage_and_pack_esp(
         "entry_id": DEFAULT_CANDIDATE_SLOT_ID,
         "default_entry": DEFAULT_CANDIDATE_SLOT_ID,
         "require_explicit_dry_flags": not attended_ok,
+        "env": env,
     }
     if known_good is not None and kg_gate is not None:
         kwargs["known_good_kernel"] = known_good["kernel_path"]
@@ -747,6 +749,7 @@ def stage_and_pack_esp(
         check_unattended=not attended_ok,
         require_explicit_dry_flags=not attended_ok,
         allow_attended=attended_ok,
+        env=env,
     )
     return {
         "ok": True,
@@ -1136,6 +1139,7 @@ def run_boot(
                 fat_size_mib=args.fat_size_mib,
                 timeout_s=args.timeout_s,
                 allow_small_adt=bool(getattr(args, "allow_small_adt", False)),
+                env=env,
             )
             if args.trigger_mode == "esp-oneshot":
                 oneshot_info = inject_esp_oneshot_block(
@@ -1149,6 +1153,7 @@ def run_boot(
                     check_unattended=not attended_ok,
                     require_explicit_dry_flags=not attended_ok,
                     allow_attended=attended_ok,
+                    env=env,
                 )
                 if vfat_after["sha256"] != oneshot_info["esp_sha256"]:
                     raise RuntimeError("ESP SHA-256 changed unexpectedly during post-oneshot verify-fat")

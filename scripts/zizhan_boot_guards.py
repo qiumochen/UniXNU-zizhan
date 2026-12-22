@@ -17,6 +17,7 @@ Gate B merge 2-line hook points for parallel-locked files:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import os
 from pathlib import Path
@@ -76,14 +77,19 @@ DEFAULT_MAX_UNATTENDED_AUTORESET = 3600
 HARD_CAP_UNATTENDED_AUTORESET = 8100
 
 
-def resolve_max_unattended_autoreset(default: int = DEFAULT_MAX_UNATTENDED_AUTORESET) -> int:
+def resolve_max_unattended_autoreset(
+    default: int = DEFAULT_MAX_UNATTENDED_AUTORESET,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> int:
     """Resolve optional ZIZHAN_MAX_UNATTENDED_AUTORESET override within [60, 8100].
 
     Defaults to 3600 s when unset/empty so all existing unattended packaging and
     unit tests keep identical behavior. Raises ValueError for non-decimal values
     or values outside [60, HARD_CAP_UNATTENDED_AUTORESET].
     """
-    raw = os.environ.get("ZIZHAN_MAX_UNATTENDED_AUTORESET")
+    environ = env if env is not None else os.environ
+    raw = environ.get("ZIZHAN_MAX_UNATTENDED_AUTORESET")
     if raw is None or raw == "":
         return int(default)
     stripped = raw.strip()

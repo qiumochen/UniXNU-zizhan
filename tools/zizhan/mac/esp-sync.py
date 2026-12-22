@@ -493,6 +493,7 @@ def preflight_local_esp_image(
         check_unattended=True,
         require_explicit_dry_flags=False,
         allow_attended=attended_ok,
+        env=env,
     )
     if not attended_ok:
         # Extra defense-in-depth: inspect embedded unixnu.toml args explicitly for forbidden flags.
@@ -504,7 +505,11 @@ def preflight_local_esp_image(
                 continue
             args_str = str(ent.get("args") or "")
             tokens = [t for t in args_str.split() if t]
-            guards.validate_unattended_args(tokens, attended=False)
+            guards.validate_unattended_args(
+                tokens,
+                attended=False,
+                max_autoreset=guards.resolve_max_unattended_autoreset(env=env),
+            )
             autoreset = guards.parse_strict_darwinboot_autoreset(tokens)
             if autoreset is None or autoreset == 0:
                 raise ValueError(f"refusing slot[{idx}] with pong_autoreset={autoreset!r}")

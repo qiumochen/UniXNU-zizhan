@@ -9,6 +9,7 @@ import pong_paths
 from zizhan_boot_guards import (
  MAX_PRELINK_CMDLINE_UTF8_BYTES,
  dedupe_boot_args,
+ resolve_max_unattended_autoreset,
  validate_boot_args_bounds,
  validate_chosen_boot_args_bytes,
  validate_output_dir,
@@ -120,7 +121,11 @@ def main():
   if os.environ.get('ZIZHAN_REQUIRE_AUTORESET')=='1':
    attended=os.environ.get('ZIZHAN_USER_PRESENT')=='yes' or os.environ.get('ATTENDED')=='1'
    combined_tokens=opts+_chosen_boot_args_tokens(a.chosen_blob)
-   validate_unattended_args(combined_tokens,attended=attended)
+   validate_unattended_args(
+    combined_tokens,
+    attended=attended,
+    max_autoreset=resolve_max_unattended_autoreset(),
+   )
  except ValueError as exc:
   raise SystemExit(str(exc)) from None
  native=(a.artifact_dir/'mach.development.pong').read_bytes()

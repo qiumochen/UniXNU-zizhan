@@ -25,7 +25,7 @@ try:
     import tomllib
 except ImportError:  # pragma: no cover - Python < 3.11 fallback
     tomllib = None  # type: ignore[assignment]
-from typing import Sequence
+from typing import Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -181,6 +181,7 @@ def _validate_slot_boot_args(
     slot_label: str,
     attended: bool = False,
     require_explicit_dry_flags: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Validate cmdline <= 1020 B, TOML safety, and unattended silent invariants for one slot."""
     _validate_toml_basic_string(boot_args, f"{slot_label}.boot_args")
@@ -188,7 +189,11 @@ def _validate_slot_boot_args(
     if not tokens:
         raise ValueError(f"{slot_label} boot_args must not be empty")
     guards.validate_boot_args_bounds(boot_args, [], max_cmdline=1020)
-    guards.validate_unattended_args(tokens, attended=attended)
+    guards.validate_unattended_args(
+        tokens,
+        attended=attended,
+        max_autoreset=guards.resolve_max_unattended_autoreset(env=env),
+    )
     if not attended and require_explicit_dry_flags:
         pulse_vals = guards.lookup_all_uint_bootargs(tokens, "zizhan_pulse_dry")
         if not pulse_vals or any(val != 1 for _tok, val in pulse_vals):
@@ -256,6 +261,7 @@ def validate_unixnu_toml_unattended(
     *,
     attended: bool = False,
     require_explicit_dry_flags: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> list[dict]:
     """Validate every [[entry]] in unixnu.toml against cmdline bounds and unattended silent rules."""
     doc = parse_unixnu_toml_entries(toml_text)
@@ -278,6 +284,7 @@ def validate_unixnu_toml_unattended(
             slot_label=slot_id,
             attended=attended,
             require_explicit_dry_flags=require_explicit_dry_flags,
+            env=env,
         )
         checked.append({
             "id": slot_id,
@@ -550,6 +557,7 @@ def stage_esp_tree(
     known_good_args: str | None = None,
     known_good_title: str = DEFAULT_KNOWN_GOOD_TITLE,
     require_explicit_dry_flags: bool | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """Validate inputs and stage an isolated EFI/UniXNU tree with a SHA-256 manifest.
 
@@ -616,6 +624,7 @@ def stage_esp_tree(
             slot_label=KNOWN_GOOD_SLOT_ID,
             attended=attended,
             require_explicit_dry_flags=eff_explicit_dry,
+            env=env,
         )
         extra_entries.append({
             "id": KNOWN_GOOD_SLOT_ID,
@@ -676,6 +685,7 @@ def stage_esp_tree(
         slot_label=cand_slot_id,
         attended=attended,
         require_explicit_dry_flags=eff_explicit_dry,
+        env=env,
     )
 
     eff_default = default_entry if default_entry is not None else (cand_slot_id if dual_slot else None)
@@ -859,6 +869,7 @@ def verify_esp_tree(
     require_delivery_unlock: bool = False,
     check_unattended: bool = False,
     require_explicit_dry_flags: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """Verify staged EFI/UniXNU files match esp-manifest.json SHA-256 digests and size limits."""
     if esp_dir.is_symlink() or not esp_dir.is_dir():
@@ -948,6 +959,7 @@ def verify_esp_tree(
             toml_text,
             attended=False,
             require_explicit_dry_flags=require_explicit_dry_flags or dual_slot,
+            env=env,
         )
     if strict_no_extra:
         efi_root = esp_dir / "EFI"
@@ -1590,6 +1602,7 @@ def verify_fat32_esp_image(
     check_unattended: bool = False,
     require_explicit_dry_flags: bool = False,
     allow_attended: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict:
     """Read-only verification of a FAT32 esp.img against its embedded esp-manifest.json."""
     hdr, files_meta, small_blobs = inspect_fat32_esp_image(img_path)
@@ -1668,6 +1681,7 @@ def verify_fat32_esp_image(
             toml_text,
             attended=False,
             require_explicit_dry_flags=require_explicit_dry_flags or dual_slot,
+            env=env,
         )
 
     clean_files = {

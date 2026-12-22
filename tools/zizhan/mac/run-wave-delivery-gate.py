@@ -3647,7 +3647,7 @@ def main(
             time.sleep(1.5)
             _zctl(host, "key", "power", "--repeat-after-ms", "2500", timeout=15.0)
             time.sleep(5.5)
-        host = _discover(45.0)
+        host = active_discover(45.0)
         _refresh_cli(host)
         _zctl(host, "keepalive", "360", timeout=15.0)
         _zctl(host, "open", "unlock", timeout=15.0)

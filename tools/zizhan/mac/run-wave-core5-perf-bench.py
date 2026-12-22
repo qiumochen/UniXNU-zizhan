@@ -51,6 +51,8 @@ MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 RETURN_MARGIN_S = 85.0
 AUTO_LOCK_WAKE_INTERVAL_S = 25.0
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
 MIN_REDLINE_CATEGORIES = 13
 DEFAULT_COLD_RUNS = 3
 DEFAULT_SCROLL_SWIPES = 6
@@ -600,6 +602,8 @@ def run_core5_perf_bench_session(
     shots: list[dict[str, Any]] = []
     app_results: dict[str, dict[str, Any]] = {}
     last_wake_t = clock_fn()
+    last_open_ts: float | None = None
+    last_open_target = ""
 
     def _slp(sec: float) -> None:
         if settle_scale > 0.0 and sec > 0.0:
@@ -608,11 +612,31 @@ def run_core5_perf_bench_session(
     def _rc(res: Any) -> int:
         return int(getattr(res, "returncode", 1))
 
+    def _pace_open_slot() -> None:
+        if settle_scale > 0.0 and last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * settle_scale
+            elapsed = clock_fn() - last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                sleep_fn(req_gap - elapsed)
+
+    def _open_target(target: str, *, timeout: float = 15.0) -> Any:
+        nonlocal last_open_ts, last_open_target
+        _pace_open_slot()
+        res = zctl_fn(host, "open", target, timeout=timeout)
+        last_open_ts = clock_fn()
+        last_open_target = str(target or "")
+        return res
+
     def _ensure_wake(*, force: bool = False) -> None:
         nonlocal last_wake_t
         now = clock_fn()
         if force or (now - last_wake_t) >= AUTO_LOCK_WAKE_INTERVAL_S:
-            zctl_fn(host, "open", "wake", timeout=15)
+            _open_target("wake", timeout=15)
             last_wake_t = clock_fn()
 
     def _cap(name: str) -> dict[str, Any]:
@@ -633,7 +657,7 @@ def run_core5_perf_bench_session(
     # Pre-step: keepalive + wake + unlock to Home (avoid blind swipe across Today View under wori=4)
     zctl_fn(host, "keepalive", "600", timeout=15)
     _ensure_wake(force=True)
-    zctl_fn(host, "open", "unlock", timeout=15)
+    _open_target("unlock", timeout=15)
     _slp(1.2)
     _cap("00-home-baseline.png")
 
@@ -677,8 +701,9 @@ def run_core5_perf_bench_session(
             _ensure_wake(force=False)
             cmd_rcs.append(_rc(zctl_fn(host, "key", "home", "--ms", "60", timeout=15)))
             _slp(0.8)
+            _pace_open_slot()
             t0 = clock_fn()
-            cmd_rcs.append(_rc(zctl_fn(host, "open", bundle, timeout=25)))
+            cmd_rcs.append(_rc(_open_target(bundle, timeout=25)))
             _slp(0.6)
             sh = _cap(f"{app_idx:02d}-{key}-cold{run_i}.png")
             t1 = clock_fn()

@@ -671,8 +671,35 @@ class TestWaveVrr60Standby120(unittest.TestCase):
                 self.assertLessEqual(max(sleep_chunks), self.mod.VRR_MAX_IDLE_SLICE_S)
                 self.assertTrue(any(c >= 8.0 for c in sleep_chunks), "must preserve >=8s idle dwell for 120->60Hz VRR")
                 self.assertGreaterEqual(rep["wake_pulses"], 10)
+                self.assertGreaterEqual(rep["hid_keepalive_taps"], 10)
+                edge_taps = [
+                    c for c in dev.input_calls
+                    if c.get("op") == "tap"
+                    and int(c.get("x", "0")) == self.mod.HID_KEEPALIVE_TAP_XY[0] * 2
+                    and int(c.get("y", "0")) == self.mod.HID_KEEPALIVE_TAP_XY[1] * 2
+                ]
+                self.assertGreaterEqual(len(edge_taps), 10)
                 max_wake_gap = max(b - a for a, b in zip(wake_times, wake_times[1:]))
                 self.assertLessEqual(max_wake_gap, 35.0)
+
+                # Verify single-slot `/api/open` pacing on LongSoakClient
+                t_p = [0.0]
+                cli_p = self.mod.LongSoakClient(
+                    "127.0.0.1",
+                    debugd_port=dev.port,
+                    timeout=5.0,
+                    settle_scale=1.0,
+                    sleep_fn=lambda s: t_p.__setitem__(0, t_p[0] + float(s)),
+                    clock_fn=lambda: t_p[0],
+                )
+                cli_p.open_target("wake")
+                t_a = t_p[0]
+                cli_p.open_target("unlock")
+                self.assertGreaterEqual(t_p[0] - t_a, self.mod.OPEN_TARGET_MIN_GAP_S - 1e-6)
+                cli_p.open_target("bundle:com.apple.Preferences")
+                t_b = t_p[0]
+                cli_p.open_target("wake")
+                self.assertGreaterEqual(t_p[0] - t_b, self.mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S - 1e-6)
         finally:
             dev.stop()
 
@@ -786,6 +813,11 @@ class TestWaveVrr60Standby120(unittest.TestCase):
                 self.assertTrue(rep_c["stopped_for_return_margin"])
                 self.assertTrue(all(w["planned_sleep_s"] == 900.0 for w in rep_c["windows"]))
                 self.assertLessEqual(t_now[0], 100.0 + 2100.0)
+                # standby120 tests genuine <1W deep sleep and MUST NOT send HID keepalive edge taps
+                self.assertFalse(
+                    any(c.get("op") == "tap" for c in dev_cntv.input_calls),
+                    f"standby120 must never send HID keepalive taps: {dev_cntv.input_calls}",
+                )
             finally:
                 dev_cntv.stop()
 

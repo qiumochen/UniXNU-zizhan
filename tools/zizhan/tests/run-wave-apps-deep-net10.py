@@ -233,6 +233,7 @@ class _MockDeviceCluster:
         bo_fell_back: int = 0,
         inject_ufs_timeout: bool = False,
         inject_ui_core_crash: bool = False,
+        power_key_409_plan: dict[int, int] | None = None,
     ) -> None:
         self.kobi_impeller_boundary = kobi_impeller_boundary
         self.kobi_runtime_sigabrt = kobi_runtime_sigabrt
@@ -247,6 +248,7 @@ class _MockDeviceCluster:
         self.bo_fell_back = bo_fell_back
         self.inject_ufs_timeout = inject_ufs_timeout
         self.inject_ui_core_crash = inject_ui_core_crash
+        self.power_key_409_remaining: dict[int, int] = dict(power_key_409_plan or {})
 
         self.lock = threading.Lock()
         self.uploaded: dict[str, bytes] = {}
@@ -512,6 +514,16 @@ class _MockDeviceCluster:
                             inp = {k: v[0] for k, v in qs.items()}
                             cluster.inputs.append(inp)
                             if inp.get("op") == "key" and inp.get("name") == "power":
+                                next_round = cluster.sleep_wake_round + 1
+                                rem_409 = cluster.power_key_409_remaining.get(next_round, 0)
+                                if rem_409 > 0:
+                                    cluster.power_key_409_remaining[next_round] = rem_409 - 1
+                                    body = b'{"ok":false,"error":"busy"}'
+                                    self.send_response(409)
+                                    self.send_header("Content-Length", str(len(body)))
+                                    self.end_headers()
+                                    self.wfile.write(body)
+                                    return
                                 cluster.sleep_wake_round += 1
                                 cluster.round_status_polls = 0
                                 cluster.current_app = ""
@@ -1309,6 +1321,91 @@ class TestRunWaveAppsDeepNet10(unittest.TestCase):
                 self.assertEqual(rep_segv["stages"]["uat57_heavy_apps"]["status"], "FAIL")
         finally:
             cluster_segv.stop()
+
+    def test_14_uat48_power_key_409_bounded_retry_and_open_pacing(self) -> None:
+        mod = _load_mod()
+        # 14a. Transient HTTP 409 (1x on round 2, 2x on round 3) recovers cleanly within bounded retries
+        cluster_ok = _MockDeviceCluster(power_key_409_plan={2: 1, 3: 2})
+        cluster_ok.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                t_now = [0.0]
+
+                def _vsleep(sec: float) -> None:
+                    t_now[0] += float(sec)
+
+                client = mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=cluster_ok.debugd_port,
+                    installer_port=cluster_ok.installer_port,
+                    timeout=10.0,
+                )
+                # Direct single-slot pacing verification
+                client.configure_open_pacing(settle_scale=1.0, sleep_fn=_vsleep, clock_fn=lambda: t_now[0])
+                client.open_target("wake")
+                t1 = t_now[0]
+                client.open_target("unlock")
+                self.assertGreaterEqual(t_now[0] - t1, mod.OPEN_TARGET_MIN_GAP_S - 1e-6)
+                client.open_target("bundle:com.apple.DocumentsApp")
+                t2 = t_now[0]
+                client.open_target("wake")
+                self.assertGreaterEqual(t_now[0] - t2, mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S - 1e-6)
+
+                t_now[0] = 0.0
+                rep = mod.run_wave_session(
+                    client=client,
+                    out_dir=Path(td) / "out-409-retry-ok",
+                    sameboy_ipa=None,
+                    kobi_ipa=None,
+                    skip_uat54=True,
+                    skip_uat55=True,
+                    skip_uat57=True,
+                    skip_uat46=True,
+                    wake_rounds=3,
+                    wake_sleep_s=2.0,
+                    settle_scale=1.0,
+                    sleep_fn=_vsleep,
+                    clock_fn=lambda: t_now[0],
+                )
+                self.assertTrue(rep["wave_verdict"]["ok"], rep["wave_verdict"])
+                st48 = rep["stages"]["uat48_wifi_wake10"]
+                self.assertEqual(st48["status"], "PASS")
+                self.assertEqual([r["sleep_key_http"] for r in st48["rounds"]], [200, 200, 200])
+                self.assertEqual([r["sleep_key_retries"] for r in st48["rounds"]], [0, 1, 2])
+        finally:
+            cluster_ok.stop()
+
+        # 14b. Persistent 409 (> 2 retries) still honestly fails UAT-48
+        cluster_fail = _MockDeviceCluster(power_key_409_plan={2: 3})
+        cluster_fail.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                client = mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=cluster_fail.debugd_port,
+                    installer_port=cluster_fail.installer_port,
+                    timeout=10.0,
+                )
+                rep_bad = mod.run_wave_session(
+                    client=client,
+                    out_dir=Path(td) / "out-409-retry-fail",
+                    sameboy_ipa=None,
+                    kobi_ipa=None,
+                    skip_uat54=True,
+                    skip_uat55=True,
+                    skip_uat57=True,
+                    skip_uat46=True,
+                    wake_rounds=2,
+                    settle_scale=0.0,
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertFalse(rep_bad["wave_verdict"]["ok"])
+                st48_bad = rep_bad["stages"]["uat48_wifi_wake10"]
+                self.assertEqual(st48_bad["status"], "FAIL")
+                self.assertEqual(st48_bad["rounds"][1]["sleep_key_http"], 409)
+                self.assertEqual(st48_bad["rounds"][1]["sleep_key_retries"], 2)
+        finally:
+            cluster_fail.stop()
 
 
 if __name__ == "__main__":

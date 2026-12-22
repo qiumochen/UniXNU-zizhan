@@ -40,16 +40,23 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
+EDIT_MODE_MIN_MEAN_ABS_DIFF = 0.8
 MIN_REDLINE_CATEGORIES = 13
 
 # Fallback coordinates in `--scale 2` (1080x958) raw inner display space under wori=4
 # (90 deg CCW upright unfolded panel: +x = visual down, -x = visual up, +y = visual left, -y = visual right).
-# Measured directly against live 22H374 Photos.app captures:
+# Measured directly against live 22H374 Photos.app captures (15 shots across R0 & R1):
 #   - 00-photos-launch.png: bright grid tiles at x=[543..647], y=[213..424]; sidebar=(40,918), select=(39,89).
-#   - 02a-photo-single.png: bottom bar x=1024 -> trash=(1023,336), edit=(1025,428), info=(1024,478),
-#     favorite=(1024,528), share=(1024,620); top bar x=43 -> more=(43,21), back=(43,936).
+#   - 02a/02b single photo: bottom bar x=1024 -> trash=(1023,336), edit=(1025,428) [sliders y=418..439],
+#     info=(1024,478) [solid blue circle y=468..489 when open], favorite=(1024,528), share=(1024,620);
+#     top bar x=43 -> more=(43,21), back=(43,936);
+#     Info popover close 'x' circle (when popover open): center=(96,50) [x=82..110, y=36..65].
 PHOTOS_GRID_CELL_FALLBACK = (595, 370)
 PHOTOS_CENTER_FALLBACK = (540, 480)
+PHOTOS_INFO_CLOSE_FALLBACK = (96, 50)
+PHOTOS_BTN_INFO_FALLBACK = (1024, 478)
 PHOTOS_BTN_EDIT_FALLBACK = (1025, 428)
 PHOTOS_BTN_CROP_FALLBACK = (992, 368)
 PHOTOS_BTN_ROTATE_FALLBACK = (48, 855)
@@ -677,11 +684,153 @@ def find_photo_single_bottom_controls(png_path: Path) -> dict[str, Any]:
         out["edit"] = (int(clusters[i0]["cx"]), int(clusters[i0]["cy"]))
         out["info"] = (int(clusters[i1]["cx"]), int(clusters[i1]["cy"]))
         out["favorite"] = (int(clusters[i2]["cx"]), int(clusters[i2]["cy"]))
+        out["edit_px"] = int(clusters[i0]["px"])
+        out["info_px"] = int(clusters[i1]["px"])
+        out["favorite_px"] = int(clusters[i2]["px"])
         if i0 > 0 and (clusters[i0]["cy"] - clusters[i0 - 1]["cy"]) >= outer_min:
             out["trash"] = (int(clusters[i0 - 1]["cx"]), int(clusters[i0 - 1]["cy"]))
         if i2 + 1 < len(clusters) and (clusters[i2 + 1]["cy"] - clusters[i2]["cy"]) >= outer_min:
             out["share"] = (int(clusters[i2 + 1]["cx"]), int(clusters[i2 + 1]["cy"]))
     return out
+
+
+def detect_photo_info_popover(
+    png_path: Path,
+    *,
+    ocr_items: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Detect whether the Photos.app Info (`信息`) popover is open and locate its close/toggle controls.
+
+    Uses three complementary signals:
+      1. OCR items in the top-left popover area (`x <= 480, y <= 480`) matching `信息` / `添加说明` /
+         `无相机信息` / `无镜头信息` / `Add a Caption`.
+      2. Pixel detection of the dark-gray popover card + light-gray circular close (`x`) button
+         near `(96, 50)` in `1080x958` `wori=4` space.
+      3. Solid-blue highlighted bottom-bar `i` (`info`) button at `(1024, 478)` (filled blue disc
+         `px >= 250` and high center blue fill compared to outlined neighbor icons).
+    """
+    reasons: list[str] = []
+    close_xy: tuple[int, int] | None = None
+    info_btn_xy: tuple[int, int] | None = None
+
+    info_ocr_keywords = ("信息", "添加说明", "无相机信息", "无镜头信息", "Add a Caption")
+    if ocr_items:
+        hit = find_ocr_target(
+            ocr_items,
+            info_ocr_keywords,
+            x_min=0,
+            x_max=480,
+            y_min=0,
+            y_max=480,
+        )
+        if hit is not None:
+            reasons.append(f"ocr:{str(hit.get('text', '')).strip()}")
+
+    try:
+        w, h, rgb = decode_png_rgb(Path(png_path))
+    except Exception:
+        return {
+            "open": bool(reasons),
+            "reasons": reasons,
+            "close_xy": PHOTOS_INFO_CLOSE_FALLBACK if reasons else None,
+            "info_btn_xy": None,
+        }
+
+    if w >= 240 and h >= 240:
+        scale_x = w / 1080.0
+        scale_y = h / 958.0
+        scale = min(scale_x, scale_y)
+
+        # Signal 2: Dark-gray Info popover card in top-left + circular 'x' close icon near (96, 50)
+        card_total = 0
+        card_gray = 0
+        out_total = 0
+        out_dark = 0
+        cx0, cx1 = int(round(w * 0.045)), int(round(w * 0.36))
+        cy0, cy1 = int(round(h * 0.025)), int(round(h * 0.40))
+        step = max(2, int(round(8 * scale)))
+        for y in range(cy0, cy1, step):
+            row_base = y * w * 3
+            for x in range(cx0, cx1, step):
+                off = row_base + x * 3
+                r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+                if 16 <= r <= 58 and 16 <= g <= 58 and 16 <= b <= 62 and (max(r, g, b) - min(r, g, b)) <= 12:
+                    card_gray += 1
+                card_total += 1
+        ox0, ox1 = int(round(w * 0.45)), int(round(w * 0.85))
+        for y in range(cy0, cy1, step):
+            row_base = y * w * 3
+            for x in range(ox0, ox1, step):
+                off = row_base + x * 3
+                r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+                if r <= 12 and g <= 12 and b <= 12:
+                    out_dark += 1
+                out_total += 1
+        card_gray_ratio = card_gray / max(1, card_total)
+        out_dark_ratio = out_dark / max(1, out_total)
+        # Also verify the 'x' close button bright pixels inside x=[0.055..0.125]*w, y=[0.025..0.095]*h
+        bx0, bx1 = int(round(w * 0.055)), int(round(w * 0.125))
+        by0, by1 = int(round(h * 0.025)), int(round(h * 0.095))
+        x_pts: list[tuple[int, int]] = []
+        ring_pts = 0
+        for y in range(by0, by1):
+            row_base = y * w * 3
+            for x in range(bx0, bx1):
+                off = row_base + x * 3
+                r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
+                if r >= 100 and g >= 100 and b >= 100 and abs(r - b) <= 20:
+                    x_pts.append((x, y))
+                elif 42 <= r <= 95 and 42 <= g <= 95 and 42 <= b <= 98 and abs(r - b) <= 15:
+                    ring_pts += 1
+        min_x_px = max(6, int(round(18 * scale * scale)))
+        min_ring_px = max(20, int(round(140 * scale * scale)))
+        if (
+            card_gray_ratio >= 0.45
+            and (out_dark_ratio >= 0.35 or bool(reasons))
+            and len(x_pts) >= min_x_px
+            and ring_pts >= min_ring_px
+        ):
+            xs = [p[0] for p in x_pts]
+            ys = [p[1] for p in x_pts]
+            span_x = max(xs) - min(xs)
+            span_y = max(ys) - min(ys)
+            if span_x <= int(round(36 * scale_x)) and span_y <= int(round(36 * scale_y)):
+                close_xy = ((min(xs) + max(xs)) // 2, (min(ys) + max(ys)) // 2)
+                reasons.append("pixel_info_close_x")
+
+        # Signal 3: Bottom-bar `info` (i) solid-blue active highlight
+        bot = find_photo_single_bottom_controls(png_path)
+        if bot.get("info"):
+            ix, iy = int(bot["info"][0]), int(bot["info"][1])
+            info_px = int(bot.get("info_px", 0))
+            neighbor_px = max(1, int(bot.get("edit_px", 0)), int(bot.get("favorite_px", 0)))
+            rad = max(2, int(round(4 * scale)))
+            b_sum = 0
+            r_sum = 0
+            cnt = 0
+            for y in range(max(0, iy - rad), min(h, iy + rad + 1)):
+                row_base = y * w * 3
+                for x in range(max(0, ix - rad), min(w, ix + rad + 1)):
+                    off = row_base + x * 3
+                    r_sum += rgb[off]
+                    b_sum += rgb[off + 2]
+                    cnt += 1
+            mean_b = b_sum / max(1, cnt)
+            mean_r = r_sum / max(1, cnt)
+            min_filled_px = max(30, int(round(250 * scale * scale)))
+            if info_px >= min_filled_px and info_px >= int(neighbor_px * 1.5) and mean_b >= 150.0 and (mean_b - mean_r) >= 90.0:
+                info_btn_xy = (ix, iy)
+                reasons.append("pixel_info_btn_active_blue")
+
+    is_open = bool(reasons)
+    if is_open and close_xy is None:
+        close_xy = PHOTOS_INFO_CLOSE_FALLBACK
+    return {
+        "open": is_open,
+        "reasons": reasons,
+        "close_xy": close_xy,
+        "info_btn_xy": info_btn_xy,
+    }
 
 
 def find_photo_single_top_controls(png_path: Path) -> dict[str, tuple[int, int]]:
@@ -1111,6 +1260,7 @@ def run_photos_edit_session(
     zctl_fn: Callable[..., Any],
     ocr_fn: Callable[[Path], list[dict[str, Any]]] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
     settle_scale: float = 1.0,
 ) -> tuple[str, dict[str, Any]]:
     """Run the 5-step Photos.app interactive & editing stress suite against live `:8089`."""
@@ -1119,6 +1269,8 @@ def run_photos_edit_session(
     shots: list[dict[str, Any]] = []
     ocr_snapshots: dict[str, list[dict[str, Any]]] = {}
     steps: dict[str, dict[str, Any]] = {}
+    last_open_ts: float | None = None
+    last_open_target = ""
 
     def _slp(sec: float) -> None:
         if settle_scale > 0.0 and sec > 0.0:
@@ -1126,6 +1278,23 @@ def run_photos_edit_session(
 
     def _rc(res: Any) -> int:
         return int(getattr(res, "returncode", 1))
+
+    def _open_target(target: str, *, timeout: float = 15.0) -> Any:
+        nonlocal last_open_ts, last_open_target
+        if settle_scale > 0.0 and last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * settle_scale
+            elapsed = clock_fn() - last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                sleep_fn(req_gap - elapsed)
+        res = zctl_fn(host, "open", target, timeout=timeout)
+        last_open_ts = clock_fn()
+        last_open_target = str(target or "")
+        return res
 
     def _cap(name: str, *, run_ocr: bool = False) -> tuple[Path, dict[str, Any], list[dict[str, Any]]]:
         path = shots_dir / name
@@ -1135,7 +1304,14 @@ def run_photos_edit_session(
         info = analyze_png(path) if _rc(r) == 0 else {"name": name, "ok": False, "error": f"shot_rc={_rc(r)}"}
         info["shot_rc"] = _rc(r)
         info["name"] = name
-        shots.append(info)
+        replaced = False
+        for i, existing in enumerate(shots):
+            if existing.get("name") == name:
+                shots[i] = info
+                replaced = True
+                break
+        if not replaced:
+            shots.append(info)
         items: list[dict[str, Any]] = []
         if run_ocr and ocr_fn is not None and info.get("valid_png"):
             items = ocr_fn(path) or []
@@ -1162,13 +1338,38 @@ def run_photos_edit_session(
         )
         return _rc(r)
 
+    def _dismiss_info_popover_if_open(
+        shot_name: str,
+        png_path: Path,
+        shot_info: dict[str, Any],
+        ocr_items: list[dict[str, Any]],
+        cmd_rcs: list[int],
+    ) -> tuple[Path, dict[str, Any], list[dict[str, Any]], bool]:
+        if not shot_info.get("valid_png"):
+            return png_path, shot_info, ocr_items, False
+        det = detect_photo_info_popover(png_path, ocr_items=ocr_items)
+        if not det.get("open"):
+            return png_path, shot_info, ocr_items, False
+        dismiss_xy = det.get("close_xy") or PHOTOS_INFO_CLOSE_FALLBACK
+        cmd_rcs.append(_tap(int(dismiss_xy[0]), int(dismiss_xy[1])))
+        _slp(0.9)
+        png_path, shot_info, ocr_items = _cap(shot_name, run_ocr=True)
+        if shot_info.get("valid_png"):
+            det2 = detect_photo_info_popover(png_path, ocr_items=ocr_items)
+            if det2.get("open"):
+                fallback_xy = det2.get("info_btn_xy") or det.get("info_btn_xy") or PHOTOS_BTN_INFO_FALLBACK
+                cmd_rcs.append(_tap(int(fallback_xy[0]), int(fallback_xy[1])))
+                _slp(0.9)
+                png_path, shot_info, ocr_items = _cap(shot_name, run_ocr=True)
+        return png_path, shot_info, ocr_items, True
+
     # Pre-step 0: Keepalive, wake + unlock (avoid stray wori=4 Today View swipe), and launch Photos.app
     zctl_fn(host, "keepalive", "480", timeout=15)
-    zctl_fn(host, "open", "wake", timeout=15)
-    _slp(0.6)
-    zctl_fn(host, "open", "unlock", timeout=15)
+    _open_target("wake", timeout=15)
+    _slp(0.65)
+    _open_target("unlock", timeout=15)
     _slp(1.5)
-    r_open = zctl_fn(host, "open", "bundle:com.apple.mobileslideshow", timeout=25)
+    r_open = _open_target("bundle:com.apple.mobileslideshow", timeout=25)
     _slp(3.5)
     p_launch, sh_launch, ocr_launch = _cap("00-photos-launch.png", run_ocr=True)
 
@@ -1190,8 +1391,9 @@ def run_photos_edit_session(
         "grid_diff": compare_png_diff(p_launch, p_scrolled),
     }
 
-    # Step 2: Pick bright high-contrast still photo -> open -> double-tap zoom -> pan -> restore 1x
+    # Step 2: Pick bright high-contrast still photo -> open -> dismiss any Info popover -> zoom -> pan -> restore 1x
     s2_rcs: list[int] = []
+    info_popover_dismissed = False
     grid_pick = pick_bright_photo_grid_cell(p_scrolled, ocr_items=ocr_scrolled)
     if not grid_pick.get("found") and sh_launch.get("valid_png"):
         launch_pick = pick_bright_photo_grid_cell(p_launch, ocr_items=ocr_launch)
@@ -1201,14 +1403,28 @@ def run_photos_edit_session(
     s2_rcs.append(_tap(*grid_cell_xy))
     _slp(1.8)
     p_single, sh_single, ocr_single = _cap("02a-photo-single.png", run_ocr=True)
+    # If iPadOS 18's first-run "按最近项目排序" tip consumed the first tap and kept us on the library grid,
+    # tap the same bright grid cell once more to actually open the single photo.
+    still_on_library = (
+        find_ocr_target(ocr_single, ("图库", "按最近项目排序", "Library")) is not None
+        and not (sh_single.get("valid_png") and find_photo_single_bottom_controls(p_single).get("edit"))
+    )
+    if still_on_library:
+        s2_rcs.append(_tap(*grid_cell_xy))
+        _slp(1.8)
+        p_single, sh_single, ocr_single = _cap("02a-photo-single.png", run_ocr=True)
+    p_single, sh_single, ocr_single, dismissed_a = _dismiss_info_popover_if_open(
+        "02a-photo-single.png", p_single, sh_single, ocr_single, s2_rcs
+    )
+    info_popover_dismissed = info_popover_dismissed or dismissed_a
 
     # Double-tap center to zoom in
     s2_rcs.append(_tap(*PHOTOS_CENTER_FALLBACK, ms=40))
     _slp(0.08)
     s2_rcs.append(_tap(*PHOTOS_CENTER_FALLBACK, ms=40))
     _slp(1.0)
-    # Pan while zoomed to exercise GPU tile updates
-    s2_rcs.append(_swipe(640, 480, 420, 480, ms=180))
+    # Pan horizontally along wori=4 y-axis (never swipe -x / visual-up, which opens Photos' Info sheet!)
+    s2_rcs.append(_swipe(540, 620, 540, 380, ms=180))
     _slp(0.8)
     p_zoomed, sh_zoomed, _ = _cap("02b-photo-zoomed.png")
 
@@ -1218,6 +1434,10 @@ def run_photos_edit_session(
     s2_rcs.append(_tap(*PHOTOS_CENTER_FALLBACK, ms=40))
     _slp(1.0)
     p_restored, sh_restored, ocr_restored = _cap("02c-photo-zoom-restored.png", run_ocr=True)
+    p_restored, sh_restored, ocr_restored, dismissed_c = _dismiss_info_popover_if_open(
+        "02c-photo-zoom-restored.png", p_restored, sh_restored, ocr_restored, s2_rcs
+    )
+    info_popover_dismissed = info_popover_dismissed or dismissed_c
     steps["step2_zoom_restore"] = {
         "ok": (
             all(rc == 0 for rc in s2_rcs)
@@ -1228,6 +1448,7 @@ def run_photos_edit_session(
         "command_rcs": s2_rcs,
         "grid_cell_xy": list(grid_cell_xy),
         "grid_cell_pick": grid_pick,
+        "info_popover_dismissed": info_popover_dismissed,
         "single_vs_zoomed_diff": compare_png_diff(p_single, p_zoomed),
         "zoomed_vs_restored_diff": compare_png_diff(p_zoomed, p_restored),
     }
@@ -1257,6 +1478,39 @@ def run_photos_edit_session(
     s3_rcs.append(_tap(*edit_xy))
     _slp(2.2)
     p_edit, sh_edit, ocr_edit = _cap("03a-photo-edit-mode.png", run_ocr=True)
+    single_vs_edit_diff = compare_png_diff(p_restored, p_edit)
+    edit_retry_used = False
+    if (not single_vs_edit_diff.get("ok")) or float(single_vs_edit_diff.get("mean_abs_diff", 0.0)) < EDIT_MODE_MIN_MEAN_ABS_DIFF:
+        # Bounded single retry: ensure Info popover is closed, tap center to reveal toolbar,
+        # re-detect bottom capsule edit sliders, and tap edit once more.
+        edit_retry_used = True
+        p_edit, sh_edit, ocr_edit, dismissed_e = _dismiss_info_popover_if_open(
+            "03a-photo-edit-mode.png", p_edit, sh_edit, ocr_edit, s3_rcs
+        )
+        if dismissed_e:
+            info_popover_dismissed = True
+        s3_rcs.append(_tap(*PHOTOS_CENTER_FALLBACK))
+        _slp(0.8)
+        p_retry_rev, sh_retry_rev, ocr_retry_rev = _cap("03a1-photo-edit-retry-reveal.png", run_ocr=True)
+        retry_btn = find_ocr_target(ocr_retry_rev, ("编辑", "Edit"))
+        retry_bot = find_photo_single_bottom_controls(p_retry_rev) if sh_retry_rev.get("valid_png") else {}
+        if retry_btn is not None:
+            edit_xy = (int(retry_btn["cx"]), int(retry_btn["cy"]))
+            edit_source = "ocr_retry"
+        elif retry_bot.get("edit"):
+            edit_xy = tuple(retry_bot["edit"])
+            edit_source = "pixel_capsule_retry"
+        else:
+            edit_xy = PHOTOS_BTN_EDIT_FALLBACK
+            edit_source = "fallback_retry"
+        s3_rcs.append(_tap(*edit_xy))
+        _slp(2.2)
+        p_edit, sh_edit, ocr_edit = _cap("03a-photo-edit-mode.png", run_ocr=True)
+        single_vs_edit_diff = compare_png_diff(p_restored, p_edit)
+    edit_entered_ok = (
+        bool(single_vs_edit_diff.get("ok"))
+        and float(single_vs_edit_diff.get("mean_abs_diff", 0.0)) >= EDIT_MODE_MIN_MEAN_ABS_DIFF
+    )
 
     crop_btn = find_ocr_target(ocr_edit, ("裁剪", "Crop"))
     crop_px = find_photo_edit_crop_control(p_edit) if (crop_btn is None and sh_edit.get("valid_png")) else None
@@ -1312,17 +1566,20 @@ def run_photos_edit_session(
             and bool(sh_crop.get("ok"))
             and bool(sh_rot.get("ok"))
             and bool(sh_saved.get("ok"))
+            and edit_entered_ok
         ),
         "command_rcs": s3_rcs,
         "edit_xy": list(edit_xy),
         "edit_source": edit_source,
+        "edit_retry_used": edit_retry_used,
+        "edit_entered_ok": edit_entered_ok,
         "crop_xy": list(crop_xy),
         "crop_source": crop_source,
         "rotate_xy": list(rot_xy),
         "rotate_source": rot_source,
         "done_xy": list(done_xy),
         "done_source": done_source,
-        "single_vs_edit_diff": compare_png_diff(p_restored, p_edit),
+        "single_vs_edit_diff": single_vs_edit_diff,
         "edit_vs_rotated_diff": compare_png_diff(p_edit, p_rot),
         "rotated_vs_saved_diff": compare_png_diff(p_rot, p_saved),
     }

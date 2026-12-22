@@ -329,6 +329,24 @@ class TestWaveIpadMultitaskPipKbFold25(unittest.TestCase):
                 self.assertGreaterEqual(dev.open_targets.count("wake"), 8)
                 self.assertGreaterEqual(dev.open_targets.count("unlock"), 6)
                 self.assertTrue(any(c.get("op") == "accel" and c.get("state") == "auto" for c in dev.input_calls))
+
+                t_p = [0.0]
+                cli_p = self.mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=dev.port,
+                    timeout=5.0,
+                    settle_scale=1.0,
+                    sleep_fn=lambda s: t_p.__setitem__(0, t_p[0] + float(s)),
+                    clock_fn=lambda: t_p[0],
+                )
+                cli_p.open_target("wake")
+                t_a = t_p[0]
+                cli_p.open_target("unlock")
+                self.assertGreaterEqual(t_p[0] - t_a, self.mod.OPEN_TARGET_MIN_GAP_S - 1e-6)
+                cli_p.open_target("bundle:com.apple.mobilesafari")
+                t_b = t_p[0]
+                cli_p.open_target("wake")
+                self.assertGreaterEqual(t_p[0] - t_b, self.mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S - 1e-6)
         finally:
             dev.stop()
 

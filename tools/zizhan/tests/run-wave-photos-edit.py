@@ -516,7 +516,12 @@ class TestRunWavePhotosEdit(unittest.TestCase):
                 c = zargs[0]
                 if c == "shot":
                     out_p = Path(zargs[zargs.index("-o") + 1])
-                    _make_png(out_p, 64, 64, (90, 120, 150))
+                    rgb = (
+                        (145, 110, 85)
+                        if any(k in out_p.name for k in ("03a-photo-edit", "03b-photo-edit", "03c-photo-edit"))
+                        else (90, 120, 150)
+                    )
+                    _make_png(out_p, 64, 64, rgb)
                     return SimpleNamespace(returncode=0, stdout="", stderr="")
                 if c == "health":
                     return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
@@ -716,6 +721,190 @@ class TestRunWavePhotosEdit(unittest.TestCase):
             self.assertEqual(s3["rotate_source"], "pixel")
             self.assertEqual(s3["done_source"], "pixel_yellow")
             self.assertFalse(any(s["name"] == "03a0-photo-toolbar-reveal.png" for s in rep["shots"]))
+
+    def test_12_info_popover_dismissal_horizontal_pan_and_edit_diff_gate(self) -> None:
+        mod = _load_mod()
+        blue = (15, 122, 232)
+        white = (240, 240, 240)
+        yellow = (245, 200, 15)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 12a. detect_photo_info_popover detects dark popover card + circular 'x' + solid-blue 'i',
+            #      and has zero false positives on a clean single-photo view.
+            clean_p = root / "clean_single.png"
+            _make_canvas_png(
+                clean_p,
+                1080,
+                958,
+                [
+                    (200, 420, 800, 880, (130, 145, 160)),
+                    (1012, 327, 1035, 346, blue),
+                    (1016, 418, 1034, 439, blue),
+                    (1019, 421, 1031, 436, (10, 10, 12)),  # outlined edit sliders
+                    (1014, 468, 1035, 489, blue),
+                    (1018, 472, 1031, 485, (10, 10, 12)),  # outlined (not solid-filled) 'i'
+                    (1015, 518, 1034, 539, blue),
+                    (1018, 521, 1031, 536, (10, 10, 12)),  # outlined heart
+                    (1012, 611, 1036, 630, blue),
+                ],
+            )
+            det_clean = mod.detect_photo_info_popover(clean_p)
+            self.assertFalse(det_clean["open"], det_clean)
+
+            pop_p = root / "info_open.png"
+            _make_canvas_png(
+                pop_p,
+                1080,
+                958,
+                [
+                    (200, 420, 800, 880, (130, 145, 160)),
+                    (50, 20, 420, 390, (36, 36, 39)),        # dark Info popover card
+                    (82, 36, 110, 64, (66, 66, 70)),         # circular close button ring around (96, 50)
+                    (91, 45, 101, 55, (165, 165, 170)),      # light 'x' glyph inside ring
+                    (1012, 327, 1035, 346, blue),
+                    (1016, 418, 1034, 439, blue),
+                    (1019, 421, 1031, 436, (10, 10, 12)),    # outlined edit sliders
+                    (1014, 468, 1035, 489, blue),            # solid-blue active 'i' disc
+                    (1015, 518, 1034, 539, blue),
+                    (1018, 521, 1031, 536, (10, 10, 12)),    # outlined heart
+                    (1012, 611, 1036, 630, blue),
+                ],
+            )
+            det_pop = mod.detect_photo_info_popover(pop_p)
+            self.assertTrue(det_pop["open"], det_pop)
+            self.assertIn("pixel_info_close_x", det_pop["reasons"])
+            self.assertIn("pixel_info_btn_active_blue", det_pop["reasons"])
+            self.assertIsNotNone(det_pop["close_xy"])
+            self.assertTrue(80 <= det_pop["close_xy"][0] <= 112 and 34 <= det_pop["close_xy"][1] <= 66, det_pop)
+
+            # 12b. Session dismisses Info popover on 02a, uses horizontal pan (never -x swipe-up),
+            #      retries once if first 03a edit shot has 0.0 diff, and passes when retry enters Edit.
+            zctl_calls: list[tuple[str, ...]] = []
+            info_open = [True]
+            edit_shot_n = [0]
+            t_now = [0.0]
+            open_ts: list[tuple[str, float]] = []
+
+            def _vsleep(sec: float) -> None:
+                t_now[0] += float(sec)
+
+            def _fake_zctl_retry_ok(host: str, *zargs: str, timeout: float = 30.0):
+                zctl_calls.append(tuple(zargs))
+                cmd = zargs[0]
+                if cmd == "open":
+                    open_ts.append((zargs[1], t_now[0]))
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "tap":
+                    tx, ty = int(zargs[1]), int(zargs[2])
+                    if 60 <= tx <= 120 and 30 <= ty <= 75:
+                        info_open[0] = False
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+                if cmd == "shot":
+                    out_p = Path(zargs[zargs.index("-o") + 1])
+                    if "02a-photo-single" in out_p.name and info_open[0]:
+                        out_p.write_bytes(pop_p.read_bytes())
+                    elif "02a-photo-single" in out_p.name or "02c-photo-zoom-restored" in out_p.name or "03a1-photo-edit-retry-reveal" in out_p.name:
+                        out_p.write_bytes(clean_p.read_bytes())
+                    elif "03a-photo-edit-mode" in out_p.name:
+                        edit_shot_n[0] += 1
+                        if edit_shot_n[0] == 1:
+                            # First attempt stayed on single photo (mean_abs_diff == 0.0)
+                            out_p.write_bytes(clean_p.read_bytes())
+                        else:
+                            _make_canvas_png(
+                                out_p,
+                                1080,
+                                958,
+                                [
+                                    (160, 160, 840, 780, (175, 130, 95)),
+                                    (984, 360, 1004, 380, white),
+                                    (984, 470, 1004, 490, white),
+                                    (984, 580, 1004, 600, white),
+                                    (40, 895, 56, 915, white),
+                                    (40, 845, 56, 865, white),
+                                    (36, 26, 62, 86, yellow),
+                                ],
+                            )
+                    elif "03b-photo-edit-crop" in out_p.name or "03c-photo-edit-rotated" in out_p.name:
+                        _make_canvas_png(
+                            out_p,
+                            1080,
+                            958,
+                            [
+                                (160, 160, 840, 780, (165, 140, 105)),
+                                (984, 360, 1004, 380, white),
+                                (984, 470, 1004, 490, white),
+                                (984, 580, 1004, 600, white),
+                                (40, 895, 56, 915, white),
+                                (40, 845, 56, 865, white),
+                                (36, 26, 62, 86, yellow),
+                            ],
+                        )
+                    else:
+                        _make_canvas_png(
+                            out_p,
+                            1080,
+                            958,
+                            [
+                                (660, 0, 1080, 958, (38, 38, 42)),
+                                (540, 220, 644, 324, (205, 195, 185)),
+                                (540, 220, 592, 272, (45, 55, 65)),
+                            ],
+                        )
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=_healthy_photos_klog(), stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep_ok = mod.run_photos_edit_session(
+                host="127.0.0.1",
+                out_dir=root / "session-info-and-retry-ok",
+                zctl_fn=_fake_zctl_retry_ok,
+                ocr_fn=lambda _p: [],
+                sleep_fn=_vsleep,
+                clock_fn=lambda: t_now[0],
+                settle_scale=1.0,
+            )
+            self.assertTrue(rep_ok["photos_edit_verdict"]["ok"], rep_ok["photos_edit_verdict"])
+            self.assertTrue(rep_ok["steps"]["step2_zoom_restore"]["info_popover_dismissed"])
+            self.assertFalse(info_open[0])
+            # Horizontal pan along y-axis, never visual-up -x swipe
+            self.assertIn(("swipe", "540", "620", "540", "380", "--from-shot-scale", "2", "--ms", "180"), zctl_calls)
+            self.assertNotIn(("swipe", "640", "480", "420", "480", "--from-shot-scale", "2", "--ms", "180"), zctl_calls)
+            s3_ok = rep_ok["steps"]["step3_edit_crop_rotate_save"]
+            self.assertTrue(s3_ok["edit_retry_used"])
+            self.assertTrue(s3_ok["edit_entered_ok"])
+            self.assertGreaterEqual(s3_ok["single_vs_edit_diff"]["mean_abs_diff"], mod.EDIT_MODE_MIN_MEAN_ABS_DIFF)
+            for (prev_t, prev_ts), (_cur_t, cur_ts) in zip(open_ts, open_ts[1:]):
+                req = mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S if prev_t.startswith("bundle:") else mod.OPEN_TARGET_MIN_GAP_S
+                self.assertGreaterEqual(cur_ts - prev_ts, req - 1e-6)
+
+            # 12c. If 03a remains identical to 02c even after retry (mean_abs_diff == 0.0), Step 3 MUST FAIL.
+            def _fake_zctl_stuck_single(host: str, *zargs: str, timeout: float = 30.0):
+                cmd = zargs[0]
+                if cmd == "shot":
+                    out_p = Path(zargs[zargs.index("-o") + 1])
+                    out_p.write_bytes(clean_p.read_bytes())
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=_healthy_photos_klog(), stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep_stuck = mod.run_photos_edit_session(
+                host="127.0.0.1",
+                out_dir=root / "session-edit-stuck",
+                zctl_fn=_fake_zctl_stuck_single,
+                ocr_fn=lambda _p: [],
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+            self.assertFalse(rep_stuck["photos_edit_verdict"]["ok"])
+            self.assertFalse(rep_stuck["steps"]["step3_edit_crop_rotate_save"]["edit_entered_ok"])
+            self.assertFalse(rep_stuck["steps"]["step3_edit_crop_rotate_save"]["ok"])
 
 
 if __name__ == "__main__":

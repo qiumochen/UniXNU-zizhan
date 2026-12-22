@@ -71,6 +71,7 @@ class _MockSubsystemDevice:
         self.lock = threading.Lock()
         self.open_targets: list[str] = []
         self.keepalive_secs: list[int] = []
+        self.taps: list[tuple[int, int]] = []
         self.klog_lines: list[str] = [
             "Darwin Kernel Version 24.6.0: arm64",
             "Pong RAM: 11 owned banks, 10207 MiB managed before kernel reservations, 4 KiB pages",
@@ -156,6 +157,8 @@ class _MockSubsystemDevice:
                         dev.open_targets.append((qs.get("target") or [""])[0])
                     elif parsed.path == "/api/keepalive":
                         dev.keepalive_secs.append(int((qs.get("seconds") or ["0"])[0]))
+                    elif parsed.path == "/api/input" and (qs.get("op") or [""])[0] == "tap":
+                        dev.taps.append((int((qs.get("x") or ["0"])[0]) // 2, int((qs.get("y") or ["0"])[0]) // 2))
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -316,9 +319,30 @@ class TestWaveVpuMicBtThermal(unittest.TestCase):
                 self.assertEqual(st52["effective_load_s"], 1200.0)
                 self.assertEqual(st52["effective_cooldown_s"], 120.0)
                 self.assertGreaterEqual(st52["wake_pulses"], 45)
+                self.assertGreaterEqual(st52["hid_keepalive_taps"], 45)
+                self.assertIn(self.mod.HID_KEEPALIVE_TAP_XY, dev.taps)
                 self.assertGreaterEqual(len(wake_times), 45)
                 max_gap = max(b - a for a, b in zip(wake_times, wake_times[1:]))
                 self.assertLessEqual(max_gap, 30.0, f"max gap between open wake calls={max_gap}s > 30s")
+
+                # Direct single-slot `/api/open` pacing check
+                t_pace = [0.0]
+                cli_p = self.mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=dev.port,
+                    timeout=5.0,
+                    settle_scale=1.0,
+                    sleep_fn=lambda s: t_pace.__setitem__(0, t_pace[0] + float(s)),
+                    clock_fn=lambda: t_pace[0],
+                )
+                cli_p.open_target("wake")
+                t_a = t_pace[0]
+                cli_p.open_target("unlock")
+                self.assertGreaterEqual(t_pace[0] - t_a, self.mod.OPEN_TARGET_MIN_GAP_S - 1e-6)
+                cli_p.open_target("bundle:com.apple.mobilesafari")
+                t_b = t_pace[0]
+                cli_p.open_target("wake")
+                self.assertGreaterEqual(t_pace[0] - t_b, self.mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S - 1e-6)
 
                 # Tight 420s image budget: clamps cleanly below budget_deadline (leaving >=85s for return)
                 t_now[0] = 0.0

@@ -40,6 +40,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
 MIN_REDLINE_CATEGORIES = 13
 DEFAULT_AUDIO_ROUNDS = 30
 DEFAULT_SAFARI_TABS = 12
@@ -602,6 +604,7 @@ def run_audio30_safari12_session(
     safari_tabs: int = DEFAULT_SAFARI_TABS,
     zctl_fn: Callable[..., Any],
     sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
     settle_scale: float = 1.0,
 ) -> tuple[str, dict[str, Any]]:
     """Run UAT-40 30-round audio preemption + UAT-42 Safari 12-tab stress against `:8089`."""
@@ -610,6 +613,8 @@ def run_audio30_safari12_session(
     shots: list[dict[str, Any]] = []
     audio_records: list[dict[str, Any]] = []
     safari_records: list[dict[str, Any]] = []
+    last_open_ts: float | None = None
+    last_open_target = ""
 
     def _slp(sec: float) -> None:
         if settle_scale > 0.0 and sec > 0.0:
@@ -617,6 +622,23 @@ def run_audio30_safari12_session(
 
     def _rc(res: Any) -> int:
         return int(getattr(res, "returncode", 1))
+
+    def _open_target(target: str, *, timeout: float = 15.0) -> Any:
+        nonlocal last_open_ts, last_open_target
+        if settle_scale > 0.0 and last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * settle_scale
+            elapsed = clock_fn() - last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                sleep_fn(req_gap - elapsed)
+        res = zctl_fn(host, "open", target, timeout=timeout)
+        last_open_ts = clock_fn()
+        last_open_target = str(target or "")
+        return res
 
     def _cap(name: str) -> dict[str, Any]:
         path = shots_dir / name
@@ -631,8 +653,8 @@ def run_audio30_safari12_session(
 
     # Unlock & extend watchdog lease; keep display awake against iPadOS 2-min auto-lock
     zctl_fn(host, "keepalive", "600", timeout=15)
-    zctl_fn(host, "open", "wake", timeout=15)
-    zctl_fn(host, "open", "unlock", timeout=15)
+    _open_target("wake", timeout=15)
+    _open_target("unlock", timeout=15)
     _slp(1.2)
     zctl_fn(host, "swipe", "1080", "1800", "1080", "440", "--ms", "200", timeout=15)
     _slp(1.0)
@@ -643,10 +665,10 @@ def run_audio30_safari12_session(
         if r_idx % 10 == 1:
             zctl_fn(host, "keepalive", "600", timeout=15)
         if r_idx == 1 or (r_idx % 4 == 0 and r_idx % 6 != 0):
-            zctl_fn(host, "open", "wake", timeout=15)
+            _open_target("wake", timeout=15)
         app = AUDIO_PREEMPT_APPS[(r_idx - 1) % len(AUDIO_PREEMPT_APPS)]
         rcs: list[int] = []
-        rcs.append(_rc(zctl_fn(host, "open", app["bundle"], timeout=25)))
+        rcs.append(_rc(_open_target(app["bundle"], timeout=25)))
         _slp(1.0)
         # Tap media area to nudge playback/AVAudioSession activation (silent dry=1)
         rcs.append(_rc(zctl_fn(host, "tap", "540", "460", "--from-shot-scale", "2", "--ms", "55", timeout=15)))
@@ -657,9 +679,9 @@ def run_audio30_safari12_session(
             did_sleep_wake = True
             rcs.append(_rc(zctl_fn(host, "key", "power", "--ms", "70", "--repeat-after-ms", "2500", timeout=20)))
             _slp(3.2)
-            rcs.append(_rc(zctl_fn(host, "open", "wake", timeout=15)))
+            rcs.append(_rc(_open_target("wake", timeout=15)))
             _slp(0.6)
-            rcs.append(_rc(zctl_fn(host, "open", "unlock", timeout=15)))
+            rcs.append(_rc(_open_target("unlock", timeout=15)))
             _slp(0.8)
 
         shot_ok: bool | None = None
@@ -680,16 +702,16 @@ def run_audio30_safari12_session(
 
     # Phase B (UAT-42): MobileSafari 12 concurrent tabs open + scroll + back/forward navigation
     zctl_fn(host, "keepalive", "600", timeout=15)
-    zctl_fn(host, "open", "wake", timeout=15)
-    zctl_fn(host, "open", "bundle:com.apple.mobilesafari", timeout=25)
+    _open_target("wake", timeout=15)
+    _open_target("bundle:com.apple.mobilesafari", timeout=25)
     _slp(1.5)
 
     for t_idx in range(1, safari_tabs + 1):
         if t_idx > 1 and t_idx % 4 == 0:
-            zctl_fn(host, "open", "wake", timeout=15)
+            _open_target("wake", timeout=15)
         url = SAFARI_TAB_URLS[(t_idx - 1) % len(SAFARI_TAB_URLS)] if t_idx <= len(SAFARI_TAB_URLS) else f"https://example.com/?zizhan_uat42_tab={t_idx}"
         t_rcs: list[int] = []
-        t_rcs.append(_rc(zctl_fn(host, "open", url, timeout=25)))
+        t_rcs.append(_rc(_open_target(url, timeout=25)))
         _slp(0.9)
         # Scroll down & up in tab
         t_rcs.append(

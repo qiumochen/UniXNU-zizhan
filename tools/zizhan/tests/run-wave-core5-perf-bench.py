@@ -287,9 +287,14 @@ class TestRunWaveCore5PerfBench(unittest.TestCase):
             def _vsleep(sec: float) -> None:
                 t_now[0] += float(sec)
 
+            open_ts: list[tuple[str, float]] = []
+
             def _zctl(host: str, *zargs: str, timeout: float = 30.0):
                 zctl_calls.append(tuple(zargs))
                 cmd = zargs[0]
+                if cmd == "open":
+                    open_ts.append((zargs[1], t_now[0]))
+                    return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
                 if cmd == "shot":
                     _make_png(Path(zargs[zargs.index("-o") + 1]), 64, 64, (80, 140, 200))
                     return SimpleNamespace(returncode=0, stdout="", stderr="")
@@ -324,6 +329,9 @@ class TestRunWaveCore5PerfBench(unittest.TestCase):
                 any(c[:5] == ("swipe", "1080", "1800", "1080", "440") for c in zctl_calls),
                 "must use open wake/unlock instead of blind unlock swipe",
             )
+            for (prev_t, prev_ts), (_cur_t, cur_ts) in zip(open_ts, open_ts[1:]):
+                req = mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S if prev_t.startswith("bundle:") else mod.OPEN_TARGET_MIN_GAP_S
+                self.assertGreaterEqual(cur_ts - prev_ts, req - 1e-6)
 
             # Tight budget_deadline stops before exhausting return margin
             t_now[0] = 0.0

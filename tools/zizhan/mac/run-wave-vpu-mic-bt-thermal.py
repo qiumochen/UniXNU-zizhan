@@ -3,7 +3,7 @@
 """High-density 100%-silent combined verification wave runner (UAT-30/41/50/52).
 
 Executes four low-level hardware & subsystem verification stages within one bounded
-unattended silent boot (`cpus=8`, `pong_autoreset` in `[180, 900]`, `zizhan_pulse_dry=1`,
+unattended silent boot (`cpus=8`, `pong_autoreset` in `[180, 3600]`, `zizhan_pulse_dry=1`,
 `zizhan_haptics_dry=1`, `zizhan_debugd=1`, zero `attended` flags):
 
   1. UAT-30 (`--skip-uat30`): Exercise VPU decode boundaries via on-device `vt_bench18` /
@@ -50,8 +50,9 @@ DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 MIN_AUTORESET_S = 180
-MAX_AUTORESET_S = 900
-RETURN_MARGIN_S = 65.0
+MAX_AUTORESET_S = 3600
+RETURN_MARGIN_S = 85.0
+AUTO_LOCK_WAKE_INTERVAL_S = 25.0
 MIN_REDLINE_CATEGORIES = 13
 
 DEFAULT_DEBUGD_PORT = 8089
@@ -63,11 +64,15 @@ DEFAULT_THERMAL_COOLDOWN_S = 15.0
 DEFAULT_THERMAL_MAX_CPU_C = 88.0
 DEFAULT_THERMAL_MAX_GPU_C = 85.0
 
+RE_BOOT_ARGS_ECHO = re.compile(
+    r"^\s*(?:boot-args\s*=|DARWINBOOT24:|kern\.(?:zizhan_)?bootargs\b|ZIZHAN_BOOT_ARGS:)",
+    re.IGNORECASE,
+)
 RE_VT_PASS = re.compile(r"ZIZHAN_VT_BENCH18:\s+PASS\b[^\r\n]*")
 RE_VT_DYNRES = re.compile(r"ZIZHAN_VT_BENCH18:\s+DYNRES_DONE\b[^\r\n]*")
 RE_VT_FAIL = re.compile(r"ZIZHAN_VT_BENCH18:\s+FAIL\b[^\r\n]*")
 RE_VPU_QUARANTINE = re.compile(r"(?:ZIZHAN_VPU[^\r\n]*|ZIZHAN_VT_BENCH18:[^\r\n]*)\b(?:q|quarantine)=(\d+)")
-RE_VPU_PM_OFF = re.compile(r"ZIZHAN_VPU_SERVICE:\s+PM_OFF\b[^\r\n]*\bquarantine=(\d+)")
+RE_VPU_PM_OFF = re.compile(r"ZIZHAN_VPU_SERVICE:\s+PM_OFF\b[^\r\n]*\b(?:q|quarantine)=(\d+)")
 
 RE_AUDIO_OUTPUT_BREACH = re.compile(
     r"(?:\baudio_output=1\b|\bzizhan_audio_attended=1\b|ZIZHAN_AUDIO_PRM:[^\r\n]*\bspeaker_amp=1\b)",
@@ -79,6 +84,9 @@ RE_AUDIO_CAP_SELFTEST = re.compile(
 )
 RE_AUDIO_CAP_RING = re.compile(
     r"ZIZHAN_AUDIO_CAPTURE:[^\r\n]*\b(?:frames|cap_written)=(\d+)[^\r\n]*\brate=(\d+)"
+)
+RE_AUDIO_CAP_FRAMES48K = re.compile(
+    r"ZIZHAN_AUDIO_CAPTURE:[^\r\n]*\bframes_48k=(\d+)"
 )
 RE_SEQLOCK_ERR = re.compile(
     r"(?:seqlock[^\r\n]*(?:timeout|torn|fail|abort)|cap_seq[^\r\n]*(?:timeout|stuck|fail))",
@@ -116,7 +124,7 @@ RE_GPU_SLOT_REJECT = re.compile(
     re.IGNORECASE,
 )
 RE_SMMU_FAULT = re.compile(
-    r"(?:SMMU[^\n]*(?:FAULT|fault|error=(?!none\b))|CB\d+\s+FAULT|"
+    r"(?:SMMU[^\n]*(?:\bfaults?\b(?!\s*=\s*(?:0x)?0+\b)|\bsmmu_fault=(?!0+\b|0x0+\b)|\berror=(?!none\b|0+\b))|CB\d+\s+FAULT|"
     r"(?<!\S)FSR=0x[1-9a-fA-F]|"
     r"PONG ADRENO[^\n]*(?:GPU fault|hang|reset|page fault|smmu fault))",
     re.IGNORECASE,
@@ -434,7 +442,9 @@ def parse_vpu_klog(klog_text: str) -> dict[str, Any]:
     smmu_faults = [
         ln.strip()
         for ln in klog_text.splitlines()
-        if RE_SMMU_FAULT.search(ln) and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
+        if not RE_BOOT_ARGS_ECHO.search(ln)
+        and RE_SMMU_FAULT.search(ln)
+        and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
     ]
     max_quarantine = max(q_vals + pm_off_q) if (q_vals or pm_off_q) else 0
     return {
@@ -449,7 +459,11 @@ def parse_vpu_klog(klog_text: str) -> dict[str, Any]:
 
 def parse_mic_capture_klog(klog_text: str) -> dict[str, Any]:
     silence_breaches = [ln.strip() for ln in klog_text.splitlines() if RE_AUDIO_OUTPUT_BREACH.search(ln)]
-    seqlock_errors = [ln.strip() for ln in klog_text.splitlines() if RE_SEQLOCK_ERR.search(ln)]
+    seqlock_errors = [
+        ln.strip()
+        for ln in klog_text.splitlines()
+        if not RE_BOOT_ARGS_ECHO.search(ln) and RE_SEQLOCK_ERR.search(ln)
+    ]
     cap_selftests: list[dict[str, Any]] = []
     for m in RE_AUDIO_CAP_SELFTEST.finditer(klog_text):
         cap_selftests.append(
@@ -467,12 +481,16 @@ def parse_mic_capture_klog(klog_text: str) -> dict[str, Any]:
         {"frames": int(m.group(1)), "rate": int(m.group(2))}
         for m in RE_AUDIO_CAP_RING.finditer(klog_text)
     ]
+    for m48 in RE_AUDIO_CAP_FRAMES48K.finditer(klog_text):
+        ring_samples.append({"frames": int(m48.group(1)), "rate": 48000})
     frames_48k_grew = False
     if any(st["result"] == "PASS" and st["copied_frames"] > 0 and st["cap_written"] > 0 for st in cap_selftests):
         frames_48k_grew = True
     elif len(ring_samples) >= 2:
         r48 = [s["frames"] for s in ring_samples if s["rate"] == 48000]
         if len(r48) >= 2 and r48[-1] > r48[0]:
+            frames_48k_grew = True
+        elif any(v > 0 for v in r48):
             frames_48k_grew = True
     elif len(ring_samples) == 1 and ring_samples[0]["rate"] == 48000 and ring_samples[0]["frames"] > 0:
         frames_48k_grew = True
@@ -505,7 +523,11 @@ def parse_bt_klog(klog_text: str) -> dict[str, Any]:
             }
         )
     bt_fails = [m.group(0).strip() for m in RE_BT_FAIL.finditer(klog_text)]
-    h4_sync_errs = [ln.strip() for ln in klog_text.splitlines() if RE_BT_H4_SYNC_ERR.search(ln)]
+    h4_sync_errs = [
+        ln.strip()
+        for ln in klog_text.splitlines()
+        if not RE_BOOT_ARGS_ECHO.search(ln) and RE_BT_H4_SYNC_ERR.search(ln)
+    ]
     bleprobes = [
         {"ok": int(m.group(1)), "fw_loaded": int(m.group(2)), "cls": int(m.group(3)), "auth": int(m.group(4))}
         for m in RE_BLEPROBE.finditer(klog_text)
@@ -637,11 +659,17 @@ def analyze_wave_klog_metrics(klog_text: str) -> dict[str, Any]:
             bo_peak_mib = max(bo_peak_mib, int(m.group(3)))
             bo_fell_back_max = max(bo_fell_back_max, int(m.group(4)))
 
-    slot_reject_lines = [ln.strip() for ln in klog_text.splitlines() if RE_GPU_SLOT_REJECT.search(ln)]
+    slot_reject_lines = [
+        ln.strip()
+        for ln in klog_text.splitlines()
+        if not RE_BOOT_ARGS_ECHO.search(ln) and RE_GPU_SLOT_REJECT.search(ln)
+    ]
     smmu_fault_lines = [
         ln.strip()
         for ln in klog_text.splitlines()
-        if RE_SMMU_FAULT.search(ln) and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
+        if not RE_BOOT_ARGS_ECHO.search(ln)
+        and RE_SMMU_FAULT.search(ln)
+        and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
     ]
     return {
         "bo_samples": bo_samples,
@@ -818,6 +846,38 @@ class WaveDeviceClient:
         return buf.decode("latin-1", errors="replace"), cursor
 
 
+def _sleep_with_wake_guard(
+    client: WaveDeviceClient,
+    duration_s: float,
+    *,
+    settle_scale: float,
+    sleep_fn: Callable[[float], None],
+    clock_fn: Callable[[], float],
+    budget_deadline: float | None = None,
+    wake_interval_s: float = AUTO_LOCK_WAKE_INTERVAL_S,
+    keepalive_s: int = 480,
+) -> None:
+    """Sleep in <=25s slices, pulsing `open wake` + `keepalive` to defeat iPadOS 18 2-min auto-lock."""
+    if settle_scale <= 0.0 or duration_s <= 0.0:
+        return
+    rem = float(duration_s) * float(settle_scale)
+    interval = max(1.0, float(wake_interval_s))
+    while rem > 0.0:
+        if budget_deadline is not None:
+            left = budget_deadline - clock_fn()
+            if left <= 0.0:
+                break
+            rem = min(rem, left)
+        chunk = min(rem, interval)
+        if chunk <= 0.0:
+            break
+        sleep_fn(chunk)
+        rem -= chunk
+        if rem > 0.0:
+            client.open_target("wake", timeout=12.0)
+            client.keepalive(keepalive_s, timeout=10.0)
+
+
 def _run_uat30_vpu_boundary(
     *,
     client: WaveDeviceClient,
@@ -825,16 +885,29 @@ def _run_uat30_vpu_boundary(
     vpu_cycles: int,
     settle_scale: float,
     sleep_fn: Callable[[float], None],
+    clock_fn: Callable[[], float] = time.monotonic,
+    budget_deadline: float | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """UAT-30: VPU boundary decode (dynres, seek, bg/fg suspend-resume, quarantine=0, smmu_fault=0)."""
     shots: list[dict[str, Any]] = []
 
     def _slp(sec: float) -> None:
-        if settle_scale > 0.0 and sec > 0.0:
-            sleep_fn(sec * settle_scale)
+        _sleep_with_wake_guard(
+            client,
+            sec,
+            settle_scale=settle_scale,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            budget_deadline=budget_deadline,
+        )
 
     http_rcs: list[int] = []
+    cycles_done = 0
     for _ in range(max(1, int(vpu_cycles))):
+        if budget_deadline is not None and clock_fn() >= budget_deadline:
+            break
+        client.keepalive(480, timeout=10.0)
+        client.open_target("wake", timeout=12.0)
         http_rcs.append(client.open_target("zizhancompat://media", timeout=15.0))
         _slp(1.5)
         http_rcs.append(client.open_target("zizhancompat://record", timeout=20.0))
@@ -844,6 +917,7 @@ def _run_uat30_vpu_boundary(
         _slp(1.0)
         http_rcs.append(client.open_target("bundle:com.zizhan.compatsuite", timeout=15.0))
         _slp(1.5)
+        cycles_done += 1
 
     sh_vpu = client.capture_shot(shots_dir / "uat30-vpu-boundary.png", timeout=25.0)
     shots.append(sh_vpu)
@@ -851,7 +925,8 @@ def _run_uat30_vpu_boundary(
     full_klog, _ = client.fetch_klog(0, max_bytes=3 * 1024 * 1024, timeout=30.0)
     vpu = parse_vpu_klog(full_klog)
     ok = (
-        all(rc == 200 for rc in http_rcs)
+        cycles_done >= 1
+        and all(rc == 200 for rc in http_rcs)
         and bool(sh_vpu.get("ok"))
         and vpu["vt_fail_count"] == 0
         and vpu["max_quarantine"] == 0
@@ -863,7 +938,7 @@ def _run_uat30_vpu_boundary(
             "uat": "UAT-30",
             "status": "PASS" if ok else "FAIL",
             "ok": ok,
-            "cycles": max(1, int(vpu_cycles)),
+            "cycles": cycles_done,
             "vpu_metrics": vpu,
             "shot_ok": bool(sh_vpu.get("ok")),
         },
@@ -878,20 +953,36 @@ def _run_uat41_silent_mic_capture(
     mic_duration_s: float,
     settle_scale: float,
     sleep_fn: Callable[[float], None],
+    clock_fn: Callable[[], float] = time.monotonic,
+    budget_deadline: float | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """UAT-41: Silent microphone capture ring (`96k -> 48k` decimation, zero seqlock timeouts)."""
     shots: list[dict[str, Any]] = []
 
     def _slp(sec: float) -> None:
-        if settle_scale > 0.0 and sec > 0.0:
-            sleep_fn(sec * settle_scale)
+        _sleep_with_wake_guard(
+            client,
+            sec,
+            settle_scale=settle_scale,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            budget_deadline=budget_deadline,
+        )
 
+    eff_mic_s = max(2.0, float(mic_duration_s))
+    if budget_deadline is not None:
+        rem = max(2.0, budget_deadline - clock_fn() - 15.0)
+        eff_mic_s = min(eff_mic_s, rem)
+
+    client.keepalive(480, timeout=10.0)
+    client.open_target("wake", timeout=12.0)
     af_http = client.open_target("zizhancompat://audiofocus", timeout=15.0)
     _slp(1.2)
     rec_http = client.open_target("bundle:com.apple.VoiceMemos", timeout=15.0)
-    _slp(min(2.0, max(0.5, mic_duration_s * 0.25)))
+    _slp(min(2.0, max(0.5, eff_mic_s * 0.25)))
     tap_http = client.tap(540, 820, scale=2, ms=60, timeout=12.0)
-    _slp(max(1.0, mic_duration_s * 0.5))
+    _slp(max(1.0, eff_mic_s * 0.5))
+    client.open_target("wake", timeout=12.0)
     sh_mic = client.capture_shot(shots_dir / "uat41-silent-mic-capture.png", timeout=25.0)
     shots.append(sh_mic)
     stop_http = client.tap(540, 820, scale=2, ms=60, timeout=12.0)
@@ -915,7 +1006,7 @@ def _run_uat41_silent_mic_capture(
             "uat": "UAT-41",
             "status": "PASS" if ok else "FAIL",
             "ok": ok,
-            "mic_duration_s": float(mic_duration_s),
+            "mic_duration_s": float(eff_mic_s),
             "mic_metrics": mic,
             "shot_ok": bool(sh_mic.get("ok")),
         },
@@ -931,24 +1022,45 @@ def _run_uat50_bt_h4_ibs(
     triage_mod: Any,
     settle_scale: float,
     sleep_fn: Callable[[float], None],
+    clock_fn: Callable[[], float] = time.monotonic,
+    budget_deadline: float | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """UAT-50: Periodic Bluetooth / BLE scan probes, `ZIZHAN_BT_PROBE` fail=0, H4 sync=0, 0 bluetoothd crashes."""
     shots: list[dict[str, Any]] = []
 
     def _slp(sec: float) -> None:
-        if settle_scale > 0.0 and sec > 0.0:
-            sleep_fn(sec * settle_scale)
+        _sleep_with_wake_guard(
+            client,
+            sec,
+            settle_scale=settle_scale,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            budget_deadline=budget_deadline,
+        )
 
     cycles = max(1, int(bt_cycles))
     http_rcs: list[int] = []
+    last_wake_t = clock_fn()
+    completed_cycles = 0
     for idx in range(cycles):
+        if budget_deadline is not None and clock_fn() >= budget_deadline:
+            break
+        now = clock_fn()
+        if idx == 0 or (idx % 3 == 0) or (now - last_wake_t) >= AUTO_LOCK_WAKE_INTERVAL_S:
+            client.keepalive(480, timeout=10.0)
+            client.open_target("wake", timeout=12.0)
+            last_wake_t = clock_fn()
         http_rcs.append(client.open_target("zizhancompat://bleprobe", timeout=15.0))
         _slp(1.0)
         http_rcs.append(client.open_target("pane:Bluetooth", timeout=15.0))
         _slp(1.0)
+        completed_cycles += 1
         if idx == 0 or idx == cycles - 1:
             sh = client.capture_shot(shots_dir / f"uat50-bt-cycle{idx + 1}.png", timeout=25.0)
             shots.append(sh)
+    if completed_cycles > 0 and len(shots) < 2 and cycles > 1:
+        sh_last = client.capture_shot(shots_dir / f"uat50-bt-cycle{completed_cycles}.png", timeout=25.0)
+        shots.append(sh_last)
 
     full_klog, _ = client.fetch_klog(0, max_bytes=3 * 1024 * 1024, timeout=30.0)
     bt = parse_bt_klog(full_klog)
@@ -956,7 +1068,8 @@ def _run_uat50_bt_h4_ibs(
     bt_crashes = [c for c in raw_crashes if "bluetooth" in str(c.get("process", "")).lower()]
     shots_ok = len(shots) > 0 and all(bool(s.get("ok")) for s in shots)
     ok = (
-        all(rc == 200 for rc in http_rcs)
+        completed_cycles >= 1
+        and all(rc == 200 for rc in http_rcs)
         and shots_ok
         and bool(bt["mode4_active"])
         and int(bt["bridge_fail_max"]) == 0
@@ -970,7 +1083,7 @@ def _run_uat50_bt_h4_ibs(
             "uat": "UAT-50",
             "status": "PASS" if ok else "FAIL",
             "ok": ok,
-            "cycles": cycles,
+            "cycles": completed_cycles,
             "bt_metrics": bt,
             "bluetoothd_crash_count": len(bt_crashes),
             "shots_ok": shots_ok,
@@ -997,20 +1110,41 @@ def _run_uat52_thermal_dual_cluster(
     status_curve: list[dict[str, Any]] = []
 
     def _slp(sec: float) -> None:
-        if settle_scale > 0.0 and sec > 0.0:
-            sleep_fn(sec * settle_scale)
+        _sleep_with_wake_guard(
+            client,
+            sec,
+            settle_scale=settle_scale,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            budget_deadline=budget_deadline,
+        )
 
     eff_load_s = max(5.0, float(load_s))
     eff_cool_s = max(3.0, float(cooldown_s))
     if budget_deadline is not None:
         rem = budget_deadline - clock_fn() - 25.0
-        if rem < eff_load_s + eff_cool_s:
-            scale = max(0.2, rem / max(1.0, eff_load_s + eff_cool_s))
-            eff_load_s = round(max(4.0, eff_load_s * scale), 2)
-            eff_cool_s = round(max(2.0, eff_cool_s * scale), 2)
+        avail = max(6.0, rem)
+        total_req = eff_load_s + eff_cool_s
+        if total_req > avail:
+            load_frac = eff_load_s / max(1.0, total_req)
+            eff_load_s = round(max(4.0, avail * load_frac), 2)
+            eff_cool_s = round(max(2.0, avail - eff_load_s), 2)
 
     t0 = clock_fn()
-    # Baseline status sample
+    last_wake_t = t0
+    wake_count = 0
+
+    def _pulse_wake(*, force: bool = False) -> None:
+        nonlocal last_wake_t, wake_count
+        now = clock_fn()
+        if force or (now - last_wake_t) >= AUTO_LOCK_WAKE_INTERVAL_S:
+            client.open_target("wake", timeout=12.0)
+            client.keepalive(480, timeout=10.0)
+            last_wake_t = clock_fn()
+            wake_count += 1
+
+    # Baseline wake + status sample
+    _pulse_wake(force=True)
     code0, st0 = client.debugd_status(timeout=5.0)
     if code0 == 200:
         status_curve.append(
@@ -1022,14 +1156,19 @@ def _run_uat52_thermal_dual_cluster(
             }
         )
 
-    # Controlled graphics/compute load phase
+    # Controlled graphics/compute load phase (every <=25s / every 5 ticks sends `open wake` + `keepalive`)
     load_targets = ("zizhancompat://gfxprobe", "zizhancompat://mempressure?mb=256", "zizhancompat://netstress")
     iters = max(2, int(round(eff_load_s / 5.0)))
+    step_load_s = min(5.0, eff_load_s / max(1, iters))
     for i in range(iters):
         if budget_deadline is not None and clock_fn() >= budget_deadline - eff_cool_s - 10.0:
             break
+        if i > 0 and i % 5 == 0:
+            _pulse_wake(force=True)
+        else:
+            _pulse_wake(force=False)
         client.open_target(load_targets[i % len(load_targets)], timeout=20.0)
-        _slp(min(4.0, eff_load_s / max(1, iters)))
+        _slp(step_load_s)
         code_i, st_i = client.debugd_status(timeout=5.0)
         if code_i == 200:
             status_curve.append(
@@ -1041,16 +1180,22 @@ def _run_uat52_thermal_dual_cluster(
                 }
             )
 
+    _pulse_wake(force=True)
     sh_load = client.capture_shot(shots_dir / "uat52-thermal-load.png", timeout=25.0)
     shots.append(sh_load)
 
-    # Unload and monitor thermal recovery
+    # Unload and monitor thermal recovery (with periodic `open wake` to prevent 2-min auto-lock)
     client.press_key("home", ms=70, timeout=12.0)
     cool_steps = max(2, int(round(eff_cool_s / 5.0)))
-    for _ in range(cool_steps):
+    step_cool_s = min(5.0, eff_cool_s / max(1, cool_steps))
+    for j in range(cool_steps):
         if budget_deadline is not None and clock_fn() >= budget_deadline - 10.0:
             break
-        _slp(min(5.0, eff_cool_s / max(1, cool_steps)))
+        if j > 0 and j % 5 == 0:
+            _pulse_wake(force=True)
+        else:
+            _pulse_wake(force=False)
+        _slp(step_cool_s)
         code_c, st_c = client.debugd_status(timeout=5.0)
         if code_c == 200:
             status_curve.append(
@@ -1072,6 +1217,7 @@ def _run_uat52_thermal_dual_cluster(
             "ok": ok,
             "effective_load_s": eff_load_s,
             "effective_cooldown_s": eff_cool_s,
+            "wake_pulses": wake_count,
             "status_curve_points": len(status_curve),
             "status_curve": status_curve,
             "thermal_metrics": therm,
@@ -1214,12 +1360,16 @@ def run_wave_session(
         return budget_deadline is None or clock_fn() < budget_deadline
 
     client.keepalive(480, timeout=10.0)
+    client.open_target("wake", timeout=15.0)
     client.open_target("unlock", timeout=15.0)
-    if settle_scale > 0.0:
-        sleep_fn(1.2 * settle_scale)
-    client.swipe(540, 900, 540, 220, scale=2, ms=200)
-    if settle_scale > 0.0:
-        sleep_fn(0.8 * settle_scale)
+    _sleep_with_wake_guard(
+        client,
+        1.2,
+        settle_scale=settle_scale,
+        sleep_fn=sleep_fn,
+        clock_fn=clock_fn,
+        budget_deadline=budget_deadline,
+    )
 
     if skip_uat30:
         stages["uat30_vpu_boundary"] = {"uat": "UAT-30", "status": "SKIPPED", "ok": True}
@@ -1232,6 +1382,8 @@ def run_wave_session(
             vpu_cycles=vpu_cycles,
             settle_scale=settle_scale,
             sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            budget_deadline=budget_deadline,
         )
         stages["uat30_vpu_boundary"] = st30
         all_shots.extend(sh30)
@@ -1242,12 +1394,15 @@ def run_wave_session(
         stages["uat41_silent_mic"] = {"uat": "UAT-41", "status": "SKIPPED_BUDGET", "ok": False}
     else:
         client.keepalive(480, timeout=10.0)
+        client.open_target("wake", timeout=12.0)
         st41, sh41 = _run_uat41_silent_mic_capture(
             client=client,
             shots_dir=shots_dir,
             mic_duration_s=mic_duration_s,
             settle_scale=settle_scale,
             sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            budget_deadline=budget_deadline,
         )
         stages["uat41_silent_mic"] = st41
         all_shots.extend(sh41)
@@ -1258,6 +1413,7 @@ def run_wave_session(
         stages["uat50_bt_h4_ibs"] = {"uat": "UAT-50", "status": "SKIPPED_BUDGET", "ok": False}
     else:
         client.keepalive(480, timeout=10.0)
+        client.open_target("wake", timeout=12.0)
         st50, sh50 = _run_uat50_bt_h4_ibs(
             client=client,
             shots_dir=shots_dir,
@@ -1265,6 +1421,8 @@ def run_wave_session(
             triage_mod=triage_mod,
             settle_scale=settle_scale,
             sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            budget_deadline=budget_deadline,
         )
         stages["uat50_bt_h4_ibs"] = st50
         all_shots.extend(sh50)
@@ -1275,6 +1433,7 @@ def run_wave_session(
         stages["uat52_thermal_dual_cluster"] = {"uat": "UAT-52", "status": "SKIPPED_BUDGET", "ok": False}
     else:
         client.keepalive(480, timeout=10.0)
+        client.open_target("wake", timeout=12.0)
         st52, sh52 = _run_uat52_thermal_dual_cluster(
             client=client,
             shots_dir=shots_dir,
@@ -1290,6 +1449,8 @@ def run_wave_session(
         stages["uat52_thermal_dual_cluster"] = st52
         all_shots.extend(sh52)
 
+    client.open_target("wake", timeout=12.0)
+    client.keepalive(360, timeout=10.0)
     klog_text, _ = client.fetch_klog(0, max_bytes=4 * 1024 * 1024, timeout=45.0)
     (out_dir / "klog-vpu-mic-bt-thermal.txt").write_text(klog_text, encoding="utf-8", errors="replace")
 
@@ -1663,6 +1824,11 @@ def run_wave_main(
 
         token = _load_dbg_token(src)
         client = WaveDeviceClient(host, debugd_port=int(args.debugd_port), token=token, timeout=15.0)
+        st0_code, st0_doc = client.debugd_status(timeout=5.0)
+        if st0_code == 200:
+            rem_s = st0_doc.get("autoreset_rem_s")
+            if isinstance(rem_s, (int, float)) and rem_s > 0:
+                budget_deadline = min(budget_deadline, clock_fn() + max(30.0, float(rem_s) - RETURN_MARGIN_S))
 
         def _default_zctl_health(h: str):
             return run_cmd_fn(

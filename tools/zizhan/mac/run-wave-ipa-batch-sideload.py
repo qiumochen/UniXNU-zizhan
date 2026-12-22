@@ -4,7 +4,7 @@
 
 Given `--ipa-dir` or `--manifest` (`BATCH21_CANDIDATES_MANIFEST.json`), executes a full
 unattended silent batch sideload & rendering verification wave within one bounded boot
-(`cpus=8`, `pong_autoreset` in `[180, 900]`, `zizhan_pulse_dry=1`, `zizhan_haptics_dry=1`,
+(`cpus=8`, `pong_autoreset` in `[180, 3600]`, `zizhan_pulse_dry=1`, `zizhan_haptics_dry=1`,
 `zizhan_debugd=1`, zero `attended` flags):
 
   1. Offline preflight: validates silent boot image via `zizhan_boot_guards` and verifies every
@@ -52,8 +52,9 @@ DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 MIN_AUTORESET_S = 180
-MAX_AUTORESET_S = 900
-RETURN_MARGIN_S = 65.0
+MAX_AUTORESET_S = 3600
+RETURN_MARGIN_S = 85.0
+AUTO_LOCK_WAKE_INTERVAL_S = 25.0
 MIN_REDLINE_CATEGORIES = 13
 
 DEFAULT_INSTALLER_PORT = 8088
@@ -61,6 +62,10 @@ DEFAULT_DEBUGD_PORT = 8089
 DEFAULT_DWELL_S = 6.0
 DEFAULT_BATCH_LABEL = "第 21 批（UAT-56）"
 
+RE_BOOT_ARGS_ECHO = re.compile(
+    r"^\s*(?:boot-args\s*=|DARWINBOOT24:|kern\.(?:zizhan_)?bootargs\b|ZIZHAN_BOOT_ARGS:)",
+    re.IGNORECASE,
+)
 RE_GPU_BO_POOL = re.compile(
     r"PONG GPU BO:[^\n]*?pool\s+(\d+)\s*MiB,\s*in use\s+(\d+),?\s+peak\s+(\d+),\s*(?:pooled\s+\+\d+\s+)?fell back\s*\+(\d+)"
 )
@@ -70,7 +75,7 @@ RE_GPU_SLOT_REJECT = re.compile(
     re.IGNORECASE,
 )
 RE_SMMU_FAULT = re.compile(
-    r"(?:SMMU[^\n]*(?:FAULT|fault|error=(?!none\b))|CB\d+\s+FAULT|"
+    r"(?:SMMU[^\n]*(?:\bfaults?\b(?!\s*=\s*(?:0x)?0+\b)|\bsmmu_fault=(?!0+\b|0x0+\b)|\berror=(?!none\b|0+\b))|CB\d+\s+FAULT|"
     r"(?<!\S)FSR=0x[1-9a-fA-F]|"
     r"PONG ADRENO[^\n]*(?:GPU fault|hang|reset|page fault|smmu fault))",
     re.IGNORECASE,
@@ -666,7 +671,13 @@ class WaveDeviceClient:
                 return 0
         return 0
 
-    def upload_ipa(self, ipa_path: Path, *, timeout: float = 120.0) -> tuple[int, str]:
+    def upload_ipa(
+        self,
+        ipa_path: Path,
+        *,
+        timeout: float = 120.0,
+        progress_cb: Callable[[], None] | None = None,
+    ) -> tuple[int, str]:
         name_q = urllib.parse.quote(ipa_path.name, safe=".-_")
         size = ipa_path.stat().st_size
         conn = http.client.HTTPConnection(self.host, self.installer_port, timeout=timeout)
@@ -682,6 +693,8 @@ class WaveDeviceClient:
                     if not chunk:
                         break
                     conn.send(chunk)
+                    if progress_cb is not None:
+                        progress_cb()
             resp = conn.getresponse()
             body = resp.read().decode("utf-8", errors="replace").strip()
             return int(resp.status), body
@@ -722,6 +735,8 @@ def analyze_wave_klog_metrics(klog_text: str) -> dict[str, Any]:
     bo_last_in_use_mib = 0
     bo_fell_back_max = 0
     for line in klog_text.splitlines():
+        if RE_BOOT_ARGS_ECHO.search(line):
+            continue
         m = RE_GPU_BO_POOL.search(line)
         if m:
             bo_samples += 1
@@ -730,11 +745,17 @@ def analyze_wave_klog_metrics(klog_text: str) -> dict[str, Any]:
             bo_peak_mib = max(bo_peak_mib, int(m.group(3)))
             bo_fell_back_max = max(bo_fell_back_max, int(m.group(4)))
 
-    slot_reject_lines = [ln.strip() for ln in klog_text.splitlines() if RE_GPU_SLOT_REJECT.search(ln)]
+    slot_reject_lines = [
+        ln.strip()
+        for ln in klog_text.splitlines()
+        if not RE_BOOT_ARGS_ECHO.search(ln) and RE_GPU_SLOT_REJECT.search(ln)
+    ]
     smmu_fault_lines = [
         ln.strip()
         for ln in klog_text.splitlines()
-        if RE_SMMU_FAULT.search(ln) and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
+        if not RE_BOOT_ARGS_ECHO.search(ln)
+        and RE_SMMU_FAULT.search(ln)
+        and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
     ]
     return {
         "bo_samples": bo_samples,
@@ -918,14 +939,31 @@ def run_wave_session(
     triage_mod = _load_sibling_module("zizhan-crash-triage.py")
 
     def _slp(sec: float) -> None:
-        if settle_scale > 0.0 and sec > 0.0:
-            sleep_fn(sec * settle_scale)
+        if settle_scale <= 0.0 or sec <= 0.0:
+            return
+        rem = float(sec) * float(settle_scale)
+        while rem > 0.0:
+            if budget_deadline is not None:
+                left = budget_deadline - clock_fn()
+                if left <= 0.0:
+                    break
+                rem = min(rem, left)
+            chunk = min(rem, AUTO_LOCK_WAKE_INTERVAL_S)
+            if chunk <= 0.0:
+                break
+            sleep_fn(chunk)
+            rem -= chunk
+            if rem > 0.0:
+                client.open_target("wake", timeout=12.0)
+                client.keepalive(480, timeout=10.0)
 
-    client.keepalive(480, timeout=10.0)
+    def _wake_and_keepalive(seconds: int = 480) -> None:
+        client.keepalive(seconds, timeout=10.0)
+        client.open_target("wake", timeout=12.0)
+
+    _wake_and_keepalive(480)
     client.open_target("unlock", timeout=15.0)
     _slp(1.2)
-    client.swipe(540, 900, 540, 220, scale=2, ms=200)
-    _slp(0.8)
 
     # Ensure ZizhanInstaller :8088 HTTP server is active
     client.open_target("bundle:com.zizhan.installer", timeout=15.0)
@@ -955,17 +993,29 @@ def run_wave_session(
             )
             continue
 
-        client.keepalive(480, timeout=10.0)
+        # Anti-auto-lock guard BEFORE :8088 upload/install (10+ IPAs exceed 120s iPadOS idle timer)
+        _wake_and_keepalive(480)
         ipa_path = Path(str(cand["path"]))
         bid = str(cand.get("bundle_id") or "")
         slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(cand.get("name") or ipa_path.stem)).strip("-") or f"app-{idx}"
 
         k0 = client.get_klog_cursor()
-        up_http, up_body = client.upload_ipa(ipa_path, timeout=120.0)
+        upload_wake_t = [clock_fn()]
+
+        def _upload_progress_wake() -> None:
+            now = clock_fn()
+            if (now - upload_wake_t[0]) >= AUTO_LOCK_WAKE_INTERVAL_S:
+                _wake_and_keepalive(480)
+                upload_wake_t[0] = clock_fn()
+
+        up_http, up_body = client.upload_ipa(ipa_path, timeout=120.0, progress_cb=_upload_progress_wake)
         inst_http, inst_body = (0, "")
         if up_http == 200:
+            _wake_and_keepalive(480)
             inst_http, inst_body = client.install_ipa(ipa_path.name, timeout=90.0)
             _slp(1.5)
+        # Anti-auto-lock guard AFTER :8088 install so cold-launch & :8089 stay online
+        _wake_and_keepalive(480)
 
         k_inst, _ = client.fetch_klog(k0, max_bytes=512 * 1024, timeout=20.0)
         install_ok = (
@@ -1039,6 +1089,7 @@ def run_wave_session(
             }
         )
 
+    _wake_and_keepalive(360)
     klog_text, _ = client.fetch_klog(0, max_bytes=4 * 1024 * 1024, timeout=45.0)
     (out_dir / "klog-ipa-batch-sideload.txt").write_text(klog_text, encoding="utf-8", errors="replace")
 
@@ -1442,6 +1493,11 @@ def run_wave_main(
             token=token,
             timeout=15.0,
         )
+        st0_code, st0_doc = client.debugd_status(timeout=5.0)
+        if st0_code == 200:
+            rem_s = st0_doc.get("autoreset_rem_s")
+            if isinstance(rem_s, (int, float)) and rem_s > 0:
+                budget_deadline = min(budget_deadline, clock_fn() + max(30.0, float(rem_s) - RETURN_MARGIN_S))
 
         def _default_zctl_health(h: str):
             return run_cmd_fn(

@@ -46,6 +46,8 @@ class TestRunWaveOuterO2(unittest.TestCase):
             "zc_tag": 100,
             "fold_calls": [],
             "sysctl_calls": [],
+            "open_calls": [],
+            "keepalive_calls": [],
             "klog": (
                 "Darwin Kernel Version 24.6.0\n"
                 "MiniIOMobileFramebuffer: O-2 secondary dispext0 registered (1080x2520 @ 120 Hz, id=2)\n"
@@ -106,6 +108,10 @@ class TestRunWaveOuterO2(unittest.TestCase):
                         state["lid_closed"] = 0
                 elif p.path == "/api/sysctl":
                     state["sysctl_calls"].append(((qs.get("name") or [""])[0], (qs.get("value") or [""])[0]))
+                elif p.path == "/api/open":
+                    state["open_calls"].append((qs.get("target") or [""])[0])
+                elif p.path == "/api/keepalive":
+                    state["keepalive_calls"].append(int((qs.get("seconds") or ["0"])[0]))
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b'{"ok":true}')
@@ -128,6 +134,9 @@ class TestRunWaveOuterO2(unittest.TestCase):
                 self.assertTrue(r7["centered_clone_dest_seen"])
                 self.assertTrue(r7["full_panel_dest_seen"])
                 self.assertEqual(state["fold_calls"], ["closed", "open", "auto"])
+                self.assertIn("wake", state["open_calls"])
+                self.assertIn("unlock", state["open_calls"])
+                self.assertTrue(len(state["keepalive_calls"]) >= 2)
                 self.assertEqual(
                     state["sysctl_calls"],
                     [("kern.zizhan_outer_mode", "1"), ("kern.zizhan_outer_mode", "2")],
@@ -348,6 +357,87 @@ class TestRunWaveOuterO2(unittest.TestCase):
             self.assertEqual(live_rep["boot_via"], "esp-boot")
             self.assertEqual(live_rep["return_via"], "reboot-android")
             self.assertTrue(live_rep["android_return"]["zero_abl_return"])
+
+    def test_autolock_wake_guard_error_while_folded_recovery_and_bootargs_filter(self) -> None:
+        mod = _load_mod()
+
+        # 1. Long fold_hold_s=60 is sliced at <=25s with periodic open wake + keepalive
+        class _SliceCli:
+            def __init__(self) -> None:
+                self.zc = 10
+                self.actions: list[str] = []
+
+            def status(self):
+                self.zc += 5
+                return {"ok": True, "inner_display_pwr": 1, "hot_ui_sb_execs": 0, "zc_flipped_tag": self.zc}
+
+            def keepalive(self, seconds: int = 480):
+                self.actions.append(f"keepalive:{seconds}")
+                return {"ok": True}
+
+            def open_action(self, target: str):
+                self.actions.append(f"open:{target}")
+                return {"ok": True}
+
+            def fold(self, st: str):
+                self.actions.append(f"fold:{st}")
+                return {"ok": True}
+
+            def sysctl_set(self, name: str, value: str):
+                return {"ok": True}
+
+            def screenshot(self, out_path: Path, panel: str = "inner", scale: int = 2):
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 80)
+                return {"path": str(out_path), "bytes": 88, "valid_png": True}
+
+            def fetch_klog(self):
+                return (
+                    "boot-args = -v zizhan_outer_native=2 soft-reload backboardd clock\n"
+                    "MiniIOMobileFramebuffer: O-2 secondary dispext0 registered (1080x2520 @ 120 Hz, id=2)\n"
+                    "MiniIOMobileFramebuffer: O-2 dispext0 UserClient opened by backboardd[72] (external-0)\n"
+                    "MiniIOMobileFramebuffer: O-2 dispext0 swap #10 1080x2520 dst=0,0 1080x2520 outerFn=1\n"
+                )
+
+        sleeps: list[float] = []
+        with tempfile.TemporaryDirectory() as td:
+            cli_s = _SliceCli()
+            rep_s = mod.run_wave_outer_o2(
+                cli_s,
+                Path(td) / "long-hold",
+                fold_hold_s=60.0,
+                settle_s=0.0,
+                sleep_fn=lambda s: sleeps.append(float(s)),
+            )
+            self.assertTrue(rep_s["ok"], rep_s)
+            self.assertTrue(sleeps)
+            self.assertLessEqual(max(sleeps), mod.AUTO_LOCK_WAKE_INTERVAL_S)
+            self.assertGreaterEqual(cli_s.actions.count("open:wake"), 4)
+            # boot-args echo must not trigger O3-FAIL-01 / O3-FAIL-02
+            self.assertTrue(rep_s["verdict"]["checks"]["o3_fail_01_no_backboardd_kill"])
+            self.assertTrue(rep_s["verdict"]["checks"]["o3_fail_02_no_clock_flash_when_presenting"])
+
+            # 2. Exception raised while folded_closed=True MUST recover fold(open) -> fold(auto) + wake + unlock
+            class _FailWhileFoldedCli(_SliceCli):
+                def screenshot(self, out_path: Path, panel: str = "inner", scale: int = 2):
+                    if panel == "outer":
+                        raise RuntimeError("outer shot exploded while folded")
+                    return super().screenshot(out_path, panel=panel, scale=scale)
+
+            cli_f = _FailWhileFoldedCli()
+            rep_f = mod.run_wave_outer_o2(
+                cli_f,
+                Path(td) / "fail-folded",
+                fold_hold_s=0.0,
+                settle_s=0.0,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertFalse(rep_f["ok"])
+            fold_seq = [a for a in cli_f.actions if a.startswith("fold:")]
+            self.assertEqual(fold_seq, ["fold:closed", "fold:open", "fold:auto"])
+            open_idx = cli_f.actions.index("fold:open")
+            self.assertIn("open:wake", cli_f.actions[open_idx:])
+            self.assertIn("open:unlock", cli_f.actions[open_idx:])
 
 
 if __name__ == "__main__":

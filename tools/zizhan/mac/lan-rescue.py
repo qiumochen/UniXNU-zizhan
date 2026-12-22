@@ -14,6 +14,7 @@ import concurrent.futures
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -361,6 +362,8 @@ def verify_handoff_hashes(src_root: Path) -> dict:
 
 FRONT_USBC_PORT_NAMES: tuple[str, ...] = ("Port-USB-C@5", "Port-USB-C@6")
 PHYSICAL_REPLUG_MARKER_REL: Path = Path("work/.zizhan-physical-replug")
+SELF_HEAL_ONCE_MARKER_REL: Path = Path("work/.zizhan-self-heal-once.json")
+SELF_HEAL_ONCE_SCHEMA: str = "zizhan-self-heal-once-v1"
 DEVICE_WAVE_LOCK_REL: Path = Path("work/.device-wave.lock")
 CONSECUTIVE_NO_FASTBOOT_REPLUG_LIMIT: int = 2
 MIN_POST_RUN_REPLUG_CONNECTION_DELTA: int = 2
@@ -492,6 +495,55 @@ def _read_physical_replug_marker_ts(src_root: Path) -> float | None:
     if parsed_ts is not None and mtime_ts is not None:
         return max(mtime_ts, parsed_ts)
     return parsed_ts if parsed_ts is not None else mtime_ts
+
+
+def _read_valid_self_heal_once_marker(
+    src_root: Path,
+    *,
+    last_no_fastboot_mtime: float | None,
+    consecutive_no_fastboot_count: int,
+    device_wave_lock_replug_trigger: bool,
+) -> dict[str, Any] | None:
+    """Validate bounded single-shot autonomous self-heal marker `$ZIZHAN_SRC/work/.zizhan-self-heal-once.json`.
+
+    Strict safety invariants (zero blind retry loops):
+      1) Only valid for the FIRST NO_FASTBOOT in a streak (`consecutive_no_fastboot_count == 1`).
+         Any streak with `>= 2` consecutive NO_FASTBOOT failures unconditionally returns None.
+      2) Never bypasses an active `NEEDS_PHYSICAL_REPLUG` park tag in `.device-wave.lock`.
+      3) Requires verified schema, `post_reboot_verified=True`, `forced_usb_reset_and_reboot=True`,
+         and numeric `healed_at_epoch > last_no_fastboot_mtime + 1.0`.
+    """
+    if consecutive_no_fastboot_count != 1:
+        return None
+    if device_wave_lock_replug_trigger:
+        return None
+    if last_no_fastboot_mtime is None:
+        return None
+    marker = src_root / SELF_HEAL_ONCE_MARKER_REL
+    if not marker.is_file():
+        return None
+    try:
+        raw = marker.read_text(encoding="utf-8", errors="ignore")
+        obj = json.loads(raw)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("schema") != SELF_HEAL_ONCE_SCHEMA:
+        return None
+    if obj.get("post_reboot_verified") is not True:
+        return None
+    if obj.get("forced_usb_reset_and_reboot") is not True:
+        return None
+    healed_at = obj.get("healed_at_epoch")
+    if not isinstance(healed_at, (int, float)) or isinstance(healed_at, bool):
+        return None
+    healed_at_f = float(healed_at)
+    if not math.isfinite(healed_at_f):
+        return None
+    if healed_at_f <= float(last_no_fastboot_mtime) + 1.0:
+        return None
+    return obj
 
 
 def _iter_ioport_nodes(obj: Any):
@@ -991,6 +1043,16 @@ def assess_usb_cooldown(
                     physical_replug_evidence_source = (
                         f"ioaccessory_connection_count_jump(+{front_usbc_connection_delta}>=+{required_replug_delta})"
                     )
+            if not physical_replug_evidenced:
+                self_heal_doc = _read_valid_self_heal_once_marker(
+                    src_root,
+                    last_no_fastboot_mtime=last_no_fastboot_mtime,
+                    consecutive_no_fastboot_count=consecutive_no_fastboot_count,
+                    device_wave_lock_replug_trigger=device_wave_lock_replug_trigger,
+                )
+                if self_heal_doc is not None:
+                    physical_replug_evidenced = True
+                    physical_replug_evidence_source = "autonomous_self_heal_once"
         if not physical_replug_evidenced:
             physical_replug_required = True
 
@@ -1064,6 +1126,7 @@ def assess_usb_cooldown(
         "last_usb_attach_status": last_usb_status,
         "last_usb_attach_reason": last_usb_reason,
         "last_usb_attach_age_s": last_usb_age_s,
+        "last_no_fastboot_mtime": last_no_fastboot_mtime,
         "consecutive_no_fastboot_count": consecutive_no_fastboot_count,
         "physical_replug_required": physical_replug_required,
         "physical_replug_evidenced": physical_replug_evidenced,

@@ -543,6 +543,7 @@ def stage_esp_tree(
     carbon_signoff_note: str | None = None,
     require_delivery_unlock: bool = False,
     timeout_s: int = 3,
+    entry_id: str = CANDIDATE_SLOT_ID,
     default_entry: str | int | None = None,
     known_good_kernel: Path | None = None,
     known_good_adt: Path | None = None,
@@ -666,21 +667,25 @@ def stage_esp_tree(
         stage2_driver_size = stage2_driver_info["size_bytes"]
         driver_efis.append(stage2_driver_name)
 
+    cand_slot_id = _validate_toml_basic_string(entry_id, "entry_id")
+    if dual_slot and cand_slot_id == KNOWN_GOOD_SLOT_ID:
+        raise ValueError(f"entry_id {cand_slot_id!r} collides with reserved known-good slot id")
+
     _validate_slot_boot_args(
         boot_args,
-        slot_label=CANDIDATE_SLOT_ID,
+        slot_label=cand_slot_id,
         attended=attended,
         require_explicit_dry_flags=eff_explicit_dry,
     )
 
-    eff_default = default_entry if default_entry is not None else (CANDIDATE_SLOT_ID if dual_slot else None)
+    eff_default = default_entry if default_entry is not None else (cand_slot_id if dual_slot else None)
     toml_text = render_unixnu_toml(
         title=title,
         boot_args=boot_args,
         timeout_s=timeout_s,
         kernel_rel=CANDIDATE_KERNEL_REL,
         block_slices=block_slices,
-        entry_id=CANDIDATE_SLOT_ID,
+        entry_id=cand_slot_id,
         default_entry=eff_default,
         extra_entries=extra_entries,
         driver_efis=driver_efis,
@@ -744,8 +749,8 @@ def stage_esp_tree(
     }
 
     slots_meta: dict[str, dict] = {
-        CANDIDATE_SLOT_ID: {
-            "id": CANDIDATE_SLOT_ID,
+        cand_slot_id: {
+            "id": cand_slot_id,
             "title": title,
             "kernel": "EFI/UniXNU/kernel.macho",
             "adt": "EFI/UniXNU/kernel.macho.adt",
@@ -817,7 +822,7 @@ def stage_esp_tree(
         "schema_version": 2 if dual_slot else 1,
         "attended": attended,
         "timeout_s": timeout_s,
-        "default_entry": eff_default if eff_default is not None else CANDIDATE_SLOT_ID,
+        "default_entry": eff_default if eff_default is not None else cand_slot_id,
         "dual_slot": dual_slot,
         "cmdline_bytes": len(boot_args.encode("utf-8")),
         "total_bytes": sum(m["bytes"] for m in files_map.values()),
@@ -1695,6 +1700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_stage.add_argument("--boot-args", required=True)
     p_stage.add_argument("--title", default=DEFAULT_CANDIDATE_TITLE)
     p_stage.add_argument("--timeout-s", type=int, default=3)
+    p_stage.add_argument("--entry-id", default=CANDIDATE_SLOT_ID)
     p_stage.add_argument("--default-entry", default=None)
     p_stage.add_argument("--known-good-kernel", type=Path, default=None)
     p_stage.add_argument("--known-good-adt", type=Path, default=None)
@@ -1762,6 +1768,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 carbon_signoff_note=args.carbon_signoff_note,
                 require_delivery_unlock=args.require_delivery_unlock,
                 timeout_s=args.timeout_s,
+                entry_id=args.entry_id,
                 default_entry=args.default_entry,
                 known_good_kernel=args.known_good_kernel,
                 known_good_adt=args.known_good_adt,

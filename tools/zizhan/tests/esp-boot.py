@@ -883,6 +883,57 @@ class EspBootTests(unittest.TestCase):
             self.assertEqual(rc3, 0, err3)
             self.assertTrue((clr_out / "esp-clear-oneshot.json").is_file())
 
+    def test_15_allow_outer_o2_flag_and_silent_o2_image_passthrough(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esp-boot-t15-") as td:
+            base = Path(td)
+            o2_chosen = "zizhan_outer_native=2 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_debugd=1"
+            img = _make_synthetic_candidate(
+                base,
+                "v71-outer-o2-silent",
+                toml_args=GOOD_TOML_ARGS,
+                chosen_file_args=o2_chosen,
+            )
+            boot_out = base / "boot-o2"
+
+            def fake_dry_sync(cmd, *, timeout=120.0, env=None):
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=json.dumps({"ok": True, "writes_performed": False}), stderr=""
+                )
+
+            rc_pre, out_pre, err_pre = self._run_cli(
+                ["preflight", "--image", str(img), "--allow-outer-o2"],
+                env={},
+            )
+            self.assertEqual(rc_pre, 0, err_pre)
+            pre_doc = json.loads(out_pre)
+            self.assertEqual(pre_doc["status"], "PASS")
+            self.assertTrue(pre_doc["candidate_gate"]["allow_outer_o2"])
+            self.assertEqual(pre_doc["candidate_gate"]["outer_native_mode"], 2)
+
+            rc_boot, _, err_boot = self._run_cli(
+                ["boot", "--dry-run", "--image", str(img), "--allow-outer-o2", "--allow-small-adt", "--out", str(boot_out)],
+                run_cmd=fake_dry_sync,
+                env={},
+            )
+            self.assertEqual(rc_boot, 0, err_boot)
+            ev = json.loads((boot_out / "esp-boot.json").read_text(encoding="utf-8"))
+            self.assertEqual(ev["status"], "DRY_RUN_OK")
+            self.assertTrue(ev["candidate_gate"]["allow_outer_o2"])
+            self.assertEqual(ev["candidate_gate"]["outer_native_mode"], 2)
+
+            # Even with --allow-outer-o2, attended audio flags MUST still be refused (rc=2).
+            bad_img = _make_synthetic_candidate(
+                base,
+                "v71-outer-o2-bad",
+                toml_args=GOOD_TOML_ARGS,
+                chosen_file_args=o2_chosen + " zizhan_audio_attended=1",
+            )
+            rc_bad, _, _ = self._run_cli(
+                ["preflight", "--image", str(bad_img), "--allow-outer-o2"],
+                env={},
+            )
+            self.assertEqual(rc_bad, self.mod.RC_GUARD_REFUSED)
+
 
 if __name__ == "__main__":
     unittest.main()

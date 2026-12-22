@@ -563,6 +563,7 @@ def validate_candidate_gate(
     payload: dict[str, Any],
     *,
     allow_attended: bool = False,
+    allow_outer_o2: bool = False,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Enforce unattended silence & boot-arg hard gate via `scripts/zizhan_boot_guards.py`."""
@@ -667,10 +668,21 @@ def validate_candidate_gate(
                     "to carry explicit zizhan_pulse_dry=1 zizhan_haptics_dry=1 in Stage-2 unixnu.toml"
                 )
 
+    # Detect optional zizhan_outer_native mode (O-2 = 2 is always allowed for silent O-2 waves).
+    outer_native_mode = 0
+    for tok in combined_tokens:
+        if tok.startswith("zizhan_outer_native="):
+            try:
+                outer_native_mode = int(tok.split("=", 1)[1], 0)
+            except ValueError:
+                raise GuardRefusedError(f"{label} malformed zizhan_outer_native boot-arg: {tok!r}") from None
+
     return {
         "ok": True,
         "label": label,
         "attended_authorized": attended_ok,
+        "allow_outer_o2": bool(allow_outer_o2),
+        "outer_native_mode": outer_native_mode,
         "cpus": 8,
         "pong_autoreset_s": autoreset_val,
         "max_unattended_autoreset_s": max_autoreset,
@@ -991,7 +1003,12 @@ def run_preflight(
             src_root=src_root,
             label="candidate",
         )
-        cand_gate = validate_candidate_gate(cand, allow_attended=args.allow_attended, env=env)
+        cand_gate = validate_candidate_gate(
+            cand,
+            allow_attended=args.allow_attended,
+            allow_outer_o2=bool(getattr(args, "allow_outer_o2", False)),
+            env=env,
+        )
         kg_gate = None
         if args.known_good_image is not None:
             kg = extract_candidate_payload(
@@ -1001,7 +1018,12 @@ def run_preflight(
                 src_root=src_root,
                 label="known-good",
             )
-            kg_gate = validate_candidate_gate(kg, allow_attended=args.allow_attended, env=env)
+            kg_gate = validate_candidate_gate(
+                kg,
+                allow_attended=args.allow_attended,
+                allow_outer_o2=bool(getattr(args, "allow_outer_o2", False)),
+                env=env,
+            )
     summary: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "action": "preflight",
@@ -1069,12 +1091,19 @@ def run_boot(
                 label="candidate",
             )
             evidence["candidate_image_sha256"] = cand["candidate_image_sha256"]
-            cand_gate = validate_candidate_gate(cand, allow_attended=args.allow_attended, env=env)
+            cand_gate = validate_candidate_gate(
+                cand,
+                allow_attended=args.allow_attended,
+                allow_outer_o2=bool(getattr(args, "allow_outer_o2", False)),
+                env=env,
+            )
             evidence["candidate_gate"] = {
                 "cpus": cand_gate["cpus"],
                 "pong_autoreset_s": cand_gate["pong_autoreset_s"],
                 "staged_cmdline_bytes": cand_gate["staged_cmdline_bytes"],
                 "arg_sources": cand_gate["arg_sources"],
+                "allow_outer_o2": cand_gate["allow_outer_o2"],
+                "outer_native_mode": cand_gate["outer_native_mode"],
             }
 
             kg = None
@@ -1087,7 +1116,12 @@ def run_boot(
                     src_root=src_root,
                     label="known-good",
                 )
-                kg_gate = validate_candidate_gate(kg, allow_attended=args.allow_attended, env=env)
+                kg_gate = validate_candidate_gate(
+                    kg,
+                    allow_attended=args.allow_attended,
+                    allow_outer_o2=bool(getattr(args, "allow_outer_o2", False)),
+                    env=env,
+                )
 
             esp_img_path = args.save_esp_img or (tmp_dir / "esp.img")
             stage_out_dir = tmp_dir / "stage-esp"
@@ -1516,6 +1550,7 @@ def _add_common_image_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--known-good-image", type=Path, default=None, help="Optional known-good fallback image/dir")
     p.add_argument("--stage2-boot-efi", type=Path, default=None, help="Optional explicit Stage-2 BOOTAA64.EFI")
     p.add_argument("--allow-attended", action="store_true", help="Requires ZIZHAN_USER_PRESENT=yes")
+    p.add_argument("--allow-outer-o2", action="store_true", help="Explicitly permit zizhan_outer_native=2 silent O-2 images")
     p.add_argument("--zizhan-src", type=Path, default=None, help="Override $ZIZHAN_SRC root")
 
 

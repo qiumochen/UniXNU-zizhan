@@ -873,6 +873,7 @@ def boot_via_esp_boot(
     timeout_s: float = 420.0,
     wait_boot_timeout_s: float = 120.0,
     expected_phys_offset: int | None = None,
+    allow_outer_o2: bool = False,
 ) -> dict[str, Any]:
     """Boot a verified silent image via zero-ABL `esp-boot.py boot --image <img> --out <out>/esp-boot`."""
     runner = run_cmd_fn or _run_subprocess_default
@@ -888,6 +889,8 @@ def boot_via_esp_boot(
         "--wait-boot-timeout-s",
         str(wait_boot_timeout_s),
     ]
+    if allow_outer_o2:
+        cmd.append("--allow-outer-o2")
     if expected_phys_offset is not None:
         cmd.extend(["--expected-phys-offset", str(expected_phys_offset)])
     res = runner(cmd, env=dict(env) if env is not None else dict(os.environ), timeout=timeout_s)
@@ -1061,6 +1064,7 @@ def run_coldboot_repeat(
     *,
     boot_via: str = "boot-sh",
     return_via: str | None = None,
+    allow_outer_o2: bool = False,
     run_cmd_fn: Callable[..., Any] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
@@ -1094,7 +1098,13 @@ def run_coldboot_repeat(
         t_boot0 = time.monotonic()
         if boot_via == "esp-boot":
             try:
-                eb = boot_via_esp_boot(image, run_dir, run_cmd_fn=runner, timeout_s=420.0)
+                eb = boot_via_esp_boot(
+                    image,
+                    run_dir,
+                    run_cmd_fn=runner,
+                    timeout_s=420.0,
+                    allow_outer_o2=allow_outer_o2,
+                )
                 b_rc = int(eb["rc"])
                 b_err = str(eb.get("out") or "")[-300:]
                 live_host = eb.get("debugd_host")
@@ -1823,6 +1833,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Require unixnu.toml / .chosen-bootargs.txt metadata with positive silent+debugd boot-args",
     )
+    ap.add_argument(
+        "--allow-outer-o2",
+        action="store_true",
+        help="Explicitly permit zizhan_outer_native=2 silent O-2 images and forward to esp-boot.py",
+    )
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     effective_return_via = resolve_default_return_via(args.boot_via, args.return_via)
@@ -1922,6 +1937,7 @@ def main(argv: list[str] | None = None) -> int:
             plan["rounds"],
             boot_via=args.boot_via,
             return_via=effective_return_via,
+            allow_outer_o2=bool(args.allow_outer_o2),
         )
         if args.json:
             print(json.dumps(rep, indent=2, ensure_ascii=False))

@@ -6,10 +6,13 @@ from __future__ import annotations
 import http.server
 import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -205,6 +208,146 @@ class TestRunWaveOuterO2(unittest.TestCase):
             resp.body = b"not png"
             invalid = cli.screenshot(Path(td) / "bad.png")
             self.assertFalse(invalid["valid_png"])
+
+    def test_esp_boot_o2_silent_gate_dry_run_and_zero_abl_transport(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_img_dir = root / "unattended-v71-outer-o2-silent"
+            (out_img_dir / "stage/EFI/UniXNU").mkdir(parents=True, exist_ok=True)
+            img = out_img_dir / "pong-xnu-initial.img"
+            img.write_bytes(b"fake-o2-img")
+            (out_img_dir / "stage/EFI/UniXNU/unixnu.toml").write_text(
+                'args = "cpus=8 pong_autoreset=420"\n',
+                encoding="utf-8",
+            )
+            (root / "unattended-v71-outer-o2-silent.chosen-bootargs.txt").write_text(
+                "zizhan_outer_native=2 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_debugd=1\n",
+                encoding="utf-8",
+            )
+
+            ok_o2, why_o2 = mod.verify_outer_o2_silent_image(img, allow_outer_o2=True)
+            self.assertTrue(ok_o2, why_o2)
+            ok_dis, _ = mod.verify_outer_o2_silent_image(img, allow_outer_o2=False)
+            self.assertFalse(ok_dis)
+
+            with mock.patch.dict(os.environ, {"ZIZHAN_BOOT_VIA": "esp-boot"}, clear=False):
+                self.assertEqual(mod._resolve_boot_via_default(), "esp-boot")
+                ns = mod.build_parser(root).parse_args([])
+                self.assertEqual(ns.boot_via, "esp-boot")
+
+            dry_cmds: list[list[str]] = []
+
+            def fake_dry_run(cmd, *, env=None, timeout=120.0):
+                dry_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, stdout='{"status":"PASS"}\n', stderr="")
+
+            rc_dry = mod.main(
+                ["--boot-via", "esp-boot", "--image", str(img), "--out", str(root / "o2-dry"), "--dry-run"],
+                run_cmd_fn=fake_dry_run,
+            )
+            self.assertEqual(rc_dry, 0)
+            self.assertEqual(len(dry_cmds), 2)
+            self.assertTrue(any("daily-use-regression.py" in str(c) and "--allow-outer-o2" in c and "--boot-via" in c for c in dry_cmds))
+            self.assertTrue(any("esp-boot.py" in str(c) and "preflight" in c and "--allow-outer-o2" in c for c in dry_cmds))
+
+            # Thermal gate MUST still block under esp-boot even though 42-min cooldown is skipped.
+            hot_cmds: list[list[str]] = []
+
+            def fake_hot_run(cmd, *, env=None, timeout=120.0):
+                hot_cmds.append(list(cmd))
+                if any("lan-rescue.py" in str(x) for x in cmd):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"status": {"uptime_s": 90, "batt_temp_dc": 395}}), stderr=""
+                    )
+                return subprocess.CompletedProcess(cmd, 0, stdout="DRY_RUN OK\n", stderr="")
+
+            rc_hot = mod.main(
+                ["--boot-via", "esp-boot", "--image", str(img), "--out", str(root / "o2-hot")],
+                run_cmd_fn=fake_hot_run,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rc_hot, 1)
+            self.assertFalse(any("esp-boot.py" in str(x) for c in hot_cmds for x in c))
+            hot_rep = json.loads((root / "o2-hot/o2-report.json").read_text(encoding="utf-8"))
+            self.assertIn("thermal gate failed", hot_rep["boot_error"])
+
+            # Cool phone with low uptime (90s < 2460s): esp-boot skips cooldown, boots via esp-boot, saves klog/health, returns zero-ABL.
+            live_cmds: list[list[str]] = []
+            out_live = root / "o2-live"
+
+            class _FakeCli:
+                def __init__(self, host, port, token):
+                    self.zc = 10
+
+                def status(self):
+                    self.zc += 5
+                    return {"ok": True, "inner_display_pwr": 1, "hot_ui_sb_execs": 0, "zc_flipped_tag": self.zc}
+
+                def open_action(self, target):
+                    return {"ok": True}
+
+                def fold(self, state):
+                    return {"ok": True}
+
+                def sysctl_set(self, name, value):
+                    return {"ok": True}
+
+                def screenshot(self, out_path, panel="inner", scale=2):
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 80)
+                    return {"path": str(out_path), "bytes": 88, "valid_png": True}
+
+                def fetch_klog(self):
+                    return (
+                        "MiniIOMobileFramebuffer: O-2 secondary dispext0 registered (1080x2520 @ 120 Hz, id=2)\n"
+                        "MiniIOMobileFramebuffer: O-2 dispext0 UserClient opened by backboardd[72] (external-0)\n"
+                        "MiniIOMobileFramebuffer: O-2 dispext0 swap #10 1080x2520 dst=0,0 1080x2520 outerFn=1\n"
+                    )
+
+            def fake_live_run(cmd, *, env=None, timeout=120.0):
+                live_cmds.append(list(cmd))
+                joined = " ".join(str(x) for x in cmd)
+                if "lan-rescue.py" in joined and "status" in joined:
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"status": {"uptime_s": 90, "batt_temp_dc": 310}}), stderr=""
+                    )
+                if "esp-boot.py" in joined and " boot " in f" {joined} ":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"status": "PASS", "debugd_host": "192.0.2.55"}), stderr=""
+                    )
+                if "zctl.py" in joined and "health" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="Verdict: PASS  Crashes: 0\n", stderr="")
+                if "esp-boot.py" in joined and "return-android" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"status": "PASS"}), stderr="")
+                return subprocess.CompletedProcess(cmd, 0, stdout="DRY_RUN OK\n", stderr="")
+
+            rc_live = mod.main(
+                [
+                    "--boot-via", "esp-boot",
+                    "--image", str(img),
+                    "--out", str(out_live),
+                    "--stock-boot", str(root / "nonexistent-stock.img"),
+                    "--fold-hold-s", "0",
+                    "--settle-s", "0",
+                ],
+                run_cmd_fn=fake_live_run,
+                client_factory=_FakeCli,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(rc_live, 0)
+            self.assertFalse(any("usbkick" in " ".join(map(str, c)) or "usb-attach" in " ".join(map(str, c)) or "fastboot" in " ".join(map(str, c)) for c in live_cmds))
+            self.assertTrue(any("esp-boot.py" in str(c) and "boot" in c and "--allow-outer-o2" in c and str(out_live / "esp-boot") in c for c in live_cmds))
+            self.assertTrue(any("zctl.py" in str(c) and "health" in c for c in live_cmds))
+            self.assertTrue(any("esp-boot.py" in str(c) and "return-android" in c and str(out_live / "esp-return") in c for c in live_cmds))
+            self.assertTrue((out_live / "klog-o2.txt").is_file())
+            self.assertTrue((out_live / "health-pre-return.txt").is_file())
+            live_rep = json.loads((out_live / "o2-report.json").read_text(encoding="utf-8"))
+            self.assertTrue(live_rep["ok"])
+            self.assertTrue(live_rep["cooldown_skipped_for_esp_boot"])
+            self.assertEqual(live_rep["boot_via"], "esp-boot")
+            self.assertEqual(live_rep["return_via"], "reboot-android")
+            self.assertTrue(live_rep["android_return"]["zero_abl_return"])
 
 
 if __name__ == "__main__":

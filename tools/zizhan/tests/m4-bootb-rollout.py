@@ -841,6 +841,70 @@ class M4BootBRolloutTests(unittest.TestCase):
             self.assertTrue(doc["steps"]["step3_zctl_return_android"]["ok"])
             self.assertTrue((out / "rollout-summary.json").is_file())
 
+    def test_09_rehearse_ram_pre_synced_esp_zero_bulk_usb(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rollout-t09-") as td:
+            tdp = Path(td)
+            out = tdp / "reh-presynced"
+            pre_esp = tdp / "pre-esp.img"
+            payload = self.esp_boot.extract_candidate_payload(
+                self.silent_img, tdp / "ext", stage2_boot_efi=None, label="t09"
+            )
+            gate = self.esp_boot.validate_candidate_gate(payload, allow_attended=False, env={})
+            self.esp_boot.stage_and_pack_esp(
+                payload, gate, pre_esp, tdp / "stage", fat_size_mib=256, timeout_s=1, allow_small_adt=True
+            )
+            pre_esp_sha = hashlib.sha256(pre_esp.read_bytes()).hexdigest()
+            armed_4k_sha = hashlib.sha256(self.esp_boot.build_esp_oneshot_block(sequence=77)).hexdigest()
+            reads_4k = 0
+
+            def fake_run_presynced(cmd, *, timeout=120.0, env=None):
+                nonlocal reads_4k
+                joined = " ".join(cmd)
+                if "esp-sync.py" in joined:
+                    raise AssertionError("pre-synced-esp mode must NOT invoke bulk esp-sync.py")
+                if "pinalloc" in joined and " map " in joined:
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout=f"pin=1 size={self.slice_length}\nEXT 0 {self.slice_offset} {self.slice_length} 0\n",
+                        stderr="",
+                    )
+                if "bs=1048576" in joined and "sha256sum" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{pre_esp_sha}  -\n", stderr="")
+                if "base64 -d" in joined and "conv=notrunc,fsync" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "bs=4096" in joined and "sha256sum" in joined:
+                    reads_4k += 1
+                    h = armed_4k_sha if reads_4k == 1 else self.esp_boot.ZERO_4K_SHA256
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{h}  -\n", stderr="")
+                if "usbkick.sh" in joined or "usb-attach.py" in joined or (cmd[0] == "fastboot" and cmd[1] == "boot"):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="OK\n", stderr="")
+                if "zctl.py" in joined and "wait-boot" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps({"ok": True, "host": "10.0.0.2"}), stderr="")
+                if "zctl.py" in joined and "health" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="OK Crashes: 0\n", stderr="")
+                if "zctl.py" in joined and "log" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=CLEAN_KLOG, stderr="")
+                if "zctl.py" in joined and "reboot" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+                if "wait-android.py" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="ANDROID_ONLINE\n", stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            rc, stdout, err = self._run_cli(
+                [
+                    "rehearse-ram", *self._common_args(), "--out", str(out),
+                    "--pre-synced-esp", str(pre_esp), "--oneshot-sequence", "77",
+                ],
+                run_cmd=fake_run_presynced,
+                env={},
+            )
+            self.assertEqual(rc, 0, err)
+            doc = json.loads(stdout)
+            self.assertEqual(doc["status"], "PASS")
+            self.assertEqual(doc["esp_stage"]["mode"], "pre-synced-esp-4k-arm")
+            self.assertLess(doc["esp_stage"]["usb_payload_b64_bytes"], 200)
+            self.assertTrue((out / "rehearsal-receipt.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

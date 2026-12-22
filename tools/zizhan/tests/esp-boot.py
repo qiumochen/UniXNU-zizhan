@@ -560,6 +560,7 @@ class EspBootTests(unittest.TestCase):
                     "boot",
                     "--image", str(img),
                     "--expected-phys-offset", str(phys_off),
+                    "--trigger-mode", "sdam",
                     "--fat-size-mib", "36",
                     "--allow-small-adt",
                     "--evidence-out", str(ev),
@@ -570,6 +571,283 @@ class EspBootTests(unittest.TestCase):
             self.assertEqual(rc, 1, err)
             self.assertIn("rc=5", err)
             self.assertFalse(any("zctl.py" in c for call in calls for c in call))
+
+    def test_12_default_esp_oneshot_mode_verify_fat_and_lan_rescue_reboot(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esp-boot-t12-") as td:
+            base = Path(td)
+            img = _make_synthetic_candidate(
+                base,
+                "v72-oneshot-default",
+                toml_args=GOOD_TOML_ARGS,
+                chosen_file_args=GOOD_CHOSEN_ARGS,
+            )
+            calls: list[list[str]] = []
+            phys_off = 99033808896
+            saved_esp = base / "esp-oneshot.img"
+            observed_sha = ""
+
+            def fake_run(cmd, *, timeout=120.0, env=None):
+                nonlocal observed_sha
+                self.assertGreater(timeout, 0)
+                calls.append(list(cmd))
+                if any("esp-sync.py" in c for c in cmd):
+                    self.assertIn("pinned-raw", cmd)
+                    esp_p = Path(cmd[cmd.index("--img") + 1])
+                    raw_oneshot = esp_p.read_bytes()[4096:8192]
+                    parsed = self.mod.parse_esp_oneshot_block(raw_oneshot)
+                    self.assertTrue(parsed["valid"], parsed)
+                    self.assertEqual(parsed["magic"], "ZIZ1SHOT")
+                    self.assertEqual(parsed["version"], 1)
+                    self.assertEqual(parsed["sequence"], 77)
+                    # Independent FAT32 verification must still PASS 100% with ZIZ1SHOT injected!
+                    vfat = self.stage.verify_fat32_esp_image(
+                        esp_p,
+                        strict_macho=True,
+                        check_unattended=True,
+                        require_explicit_dry_flags=True,
+                        allow_attended=False,
+                    )
+                    observed_sha = vfat["sha256"]
+                    sz = esp_p.stat().st_size
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({
+                            "ok": True,
+                            "mode": "sync",
+                            "storage_backend": "pinned-raw",
+                            "pinned": True,
+                            "local_sha256": observed_sha,
+                            "remote_sha256": observed_sha,
+                            "userdata_phys_offset_bytes": phys_off,
+                            "userdata_length_bytes": sz,
+                            "pinalloc_after": {
+                                "exists": True,
+                                "pin": 1,
+                                "size": sz,
+                                "extents": [{"logical": 0, "physical": phys_off, "length": sz, "flags": 0}],
+                            },
+                        }),
+                        stderr="",
+                    )
+                if any("lan-rescue.py" in c for c in cmd):
+                    self.assertEqual(cmd[-1], "reboot")
+                    return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true, "action": "reboot"}\n', stderr="")
+                if any("zctl.py" in c for c in cmd):
+                    self.assertIn("wait-boot", cmd)
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=json.dumps({"ok": True, "host": "203.0.113.55", "port": 8089, "elapsed_s": 11.8}),
+                        stderr="",
+                    )
+                raise AssertionError(f"unexpected cmd in esp-oneshot mode: {cmd}")
+
+            ev = base / "oneshot-ev.json"
+            # Note: --trigger-mode is omitted to verify default is `esp-oneshot`!
+            rc, _out, err = self._run_cli(
+                [
+                    "boot",
+                    "--image", str(img),
+                    "--expected-phys-offset", str(phys_off),
+                    "--oneshot-sequence", "77",
+                    "--fat-size-mib", "36",
+                    "--allow-small-adt",
+                    "--save-esp-img", str(saved_esp),
+                    "--evidence-out", str(ev),
+                ],
+                run_cmd=fake_run,
+                env={},
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(len(calls), 3)
+            # Zero nvmem / reboot-to-ipados.sh / fastboot calls anywhere!
+            for c in calls:
+                joined = " ".join(c)
+                self.assertNotIn("nvmem", joined)
+                self.assertNotIn("reboot-to-ipados.sh", joined)
+                self.assertNotIn("fastboot", joined)
+            self.assertTrue(any("lan-rescue.py" in c for c in calls[1]))
+
+            doc = json.loads(ev.read_text(encoding="utf-8"))
+            self.assertEqual(doc["status"], "PASS")
+            self.assertEqual(doc["trigger_mode"], "esp-oneshot")
+            self.assertEqual(doc["trigger"]["method"], "lan-rescue")
+            self.assertFalse(doc["trigger"]["nvmem_touched"])
+            self.assertEqual(doc["esp_oneshot"]["offset_bytes"], 4096)
+            self.assertEqual(doc["esp_oneshot"]["size_bytes"], 4096)
+            self.assertEqual(doc["esp_oneshot"]["sequence"], 77)
+            self.assertTrue(doc["esp_oneshot"]["verify_fat_after_inject"])
+            self.assertEqual(doc["esp_sha256"], observed_sha)
+
+            # Also verify --reboot-via adb uses `adb shell svc power reboot` with zero nvmem
+            adb_calls: list[list[str]] = []
+
+            def fake_run_adb(cmd, *, timeout=120.0, env=None):
+                adb_calls.append(list(cmd))
+                if any("esp-sync.py" in c for c in cmd):
+                    esp_p = Path(cmd[cmd.index("--img") + 1])
+                    sha = hashlib.sha256(esp_p.read_bytes()).hexdigest()
+                    sz = esp_p.stat().st_size
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout=json.dumps({
+                            "ok": True, "mode": "sync", "storage_backend": "pinned-raw", "pinned": True,
+                            "local_sha256": sha, "remote_sha256": sha,
+                            "userdata_phys_offset_bytes": phys_off, "userdata_length_bytes": sz,
+                        }),
+                        stderr="",
+                    )
+                if cmd[0] == "adb" and cmd[1] == "shell" and cmd[2] == "svc power reboot":
+                    return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="")
+                if any("zctl.py" in c for c in cmd):
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps({"ok": True, "host": "203.0.113.56", "port": 8089}), stderr=""
+                    )
+                raise AssertionError(f"unexpected adb fallback cmd: {cmd}")
+
+            ev_adb = base / "oneshot-adb-ev.json"
+            rc2, _out2, err2 = self._run_cli(
+                [
+                    "boot",
+                    "--image", str(img),
+                    "--expected-phys-offset", str(phys_off),
+                    "--reboot-via", "adb",
+                    "--fat-size-mib", "36",
+                    "--allow-small-adt",
+                    "--evidence-out", str(ev_adb),
+                ],
+                run_cmd=fake_run_adb,
+                env={},
+            )
+            self.assertEqual(rc2, 0, err2)
+            self.assertEqual(adb_calls[1], ["adb", "shell", "svc power reboot"])
+            doc_adb = json.loads(ev_adb.read_text(encoding="utf-8"))
+            self.assertEqual(doc_adb["trigger"]["method"], "adb-svc-power-reboot")
+            self.assertFalse(doc_adb["trigger"]["nvmem_touched"])
+
+    def test_13_clear_oneshot_pinned_raw_zero_readback_and_drift_guard(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="esp-boot-t13-") as td:
+            base = Path(td)
+            phys_off = 99033808896
+            esp_len = 268435456
+            expected_seek_4k = (phys_off + 4096) // 4096
+
+            # 1. Dry-run makes zero subprocess calls
+            ev_dry = base / "clr-dry.json"
+            rc_dry, out_dry, err_dry = self._run_cli(
+                ["--dry-run", "clear-oneshot", "--evidence-out", str(ev_dry)],
+                run_cmd=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("dry-run must not call subprocess")),
+                env={},
+            )
+            self.assertEqual(rc_dry, 0, err_dry)
+            self.assertIn("DRY_RUN OK", out_dry)
+            self.assertEqual(json.loads(ev_dry.read_text(encoding="utf-8"))["status"], "DRY_RUN_OK")
+
+            # 2. Live clear-oneshot: pinalloc map -> dd zeros at phys0+4096 -> read-back verify ZERO_4K_SHA256
+            calls: list[list[str]] = []
+
+            def fake_clear_ok(cmd, *, timeout=30.0, env=None):
+                self.assertGreater(timeout, 0)
+                calls.append(list(cmd))
+                shell_cmd = cmd[-1]
+                if "pinalloc map" in shell_cmd:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=(
+                            f"pin=1 size={esp_len}\n"
+                            f"EXT 0 {phys_off} {esp_len} 0\n"
+                        ),
+                        stderr="",
+                    )
+                if "if=/dev/zero" in shell_cmd:
+                    self.assertIn(f"seek={expected_seek_4k}", shell_cmd)
+                    self.assertIn("bs=4096", shell_cmd)
+                    self.assertIn("count=1", shell_cmd)
+                    self.assertIn("conv=notrunc,fsync", shell_cmd)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "sha256sum" in shell_cmd:
+                    self.assertIn(f"skip={expected_seek_4k}", shell_cmd)
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=f"{self.mod.ZERO_4K_SHA256}  -\n", stderr=""
+                    )
+                raise AssertionError(f"unexpected clear-oneshot cmd: {cmd}")
+
+            ev_ok = base / "clr-ok.json"
+            rc_ok, _out_ok, err_ok = self._run_cli(
+                [
+                    "clear-oneshot",
+                    "--expected-phys-offset", str(phys_off),
+                    "--evidence-out", str(ev_ok),
+                ],
+                run_cmd=fake_clear_ok,
+                env={},
+            )
+            self.assertEqual(rc_ok, 0, err_ok)
+            self.assertEqual(len(calls), 3)
+            doc_ok = json.loads(ev_ok.read_text(encoding="utf-8"))
+            self.assertEqual(doc_ok["status"], "PASS")
+            self.assertEqual(doc_ok["action"], "clear-oneshot")
+            self.assertEqual(doc_ok["cleared_phys_offset_bytes"], phys_off + 4096)
+            self.assertTrue(doc_ok["verified_zero"])
+            self.assertEqual(doc_ok["readback_sha256"], self.mod.ZERO_4K_SHA256)
+
+            # 3. Physical offset drift refuses write with rc=3
+            ev_drift = base / "clr-drift.json"
+            drift_calls: list[list[str]] = []
+
+            def fake_clear_drift(cmd, *, timeout=30.0, env=None):
+                drift_calls.append(list(cmd))
+                if "pinalloc map" in cmd[-1]:
+                    return subprocess.CompletedProcess(
+                        cmd,
+                        0,
+                        stdout=(
+                            f"pin=1 size={esp_len}\n"
+                            f"EXT 0 {phys_off + 4096} {esp_len} 0\n"
+                        ),
+                        stderr="",
+                    )
+                raise AssertionError(f"must not write after offset drift: {cmd}")
+
+            rc_d, _out_d, err_d = self._run_cli(
+                [
+                    "clear-oneshot",
+                    "--expected-phys-offset", str(phys_off),
+                    "--evidence-out", str(ev_drift),
+                ],
+                run_cmd=fake_clear_drift,
+                env={},
+            )
+            self.assertEqual(rc_d, 3, err_d)
+            self.assertEqual(len(drift_calls), 1)
+            self.assertEqual(json.loads(ev_drift.read_text(encoding="utf-8"))["status"], "REFUSED_OFFSET_DRIFT")
+
+            # 4. Non-zero read-back SHA-256 fails hard with rc=1
+            ev_bad = base / "clr-bad.json"
+
+            def fake_clear_bad_rb(cmd, *, timeout=30.0, env=None):
+                if "pinalloc map" in cmd[-1]:
+                    return subprocess.CompletedProcess(
+                        cmd, 0,
+                        stdout=f"pin=1 size={esp_len}\nEXT 0 {phys_off} {esp_len} 0\n",
+                        stderr="",
+                    )
+                if "if=/dev/zero" in cmd[-1]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "sha256sum" in cmd[-1]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=("f" * 64) + "  -\n", stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            rc_b, _out_b, err_b = self._run_cli(
+                ["clear-oneshot", "--evidence-out", str(ev_bad)],
+                run_cmd=fake_clear_bad_rb,
+                env={},
+            )
+            self.assertEqual(rc_b, 1, err_b)
+            self.assertIn("SHA-256 mismatch", err_b)
+            self.assertFalse(json.loads(ev_bad.read_text(encoding="utf-8"))["verified_zero"])
 
 
 if __name__ == "__main__":

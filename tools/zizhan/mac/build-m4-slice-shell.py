@@ -181,6 +181,7 @@ def compile_slice_chainloader(
             cc,
             "--target=aarch64-unknown-windows",
             "-ffreestanding",
+            "-fno-builtin",
             "-fno-stack-protector",
             "-fshort-wchar",
             "-mno-red-zone",
@@ -227,11 +228,14 @@ def render_stage1_unixnu_toml(
     slice_partition: str = DEFAULT_SLICE_PARTITION,
     slice_name: str = DEFAULT_SLICE_NAME,
     timeout_s: int = DEFAULT_TIMEOUT_S,
+    writable_slice: bool = False,
 ) -> str:
     """Render Stage-1 unixnu.toml publishing [[block_slice]] and chainloading ZizhanSliceChain.efi."""
     stage = _load_esp_stage()
     part_s = stage._validate_toml_basic_string(slice_partition, "slice_partition")
     name_s = stage._validate_toml_basic_string(slice_name, "slice_name")
+    if not isinstance(writable_slice, bool):
+        raise ValueError(f"writable_slice must be bool, got {writable_slice!r}")
     if isinstance(timeout_s, bool) or not isinstance(timeout_s, int) or timeout_s < 0 or timeout_s > 60:
         raise ValueError(f"timeout_s out of range [0, 60]: {timeout_s!r}")
     if (
@@ -249,6 +253,7 @@ def render_stage1_unixnu_toml(
     ):
         raise ValueError(f"slice_length must be > 0 and 4096-aligned, got {slice_length!r}")
 
+    writable_str = "true" if writable_slice else "false"
     lines = [
         "version = 1",
         "",
@@ -264,7 +269,7 @@ def render_stage1_unixnu_toml(
         f'name = "{name_s}"',
         f"offset = {slice_offset}",
         f"length = {slice_length}",
-        "writable = false",
+        f"writable = {writable_str}",
         "enabled = true",
         "",
         "[[entry]]",
@@ -859,7 +864,9 @@ def build_m4_slice_shell(
     slice_name: str = DEFAULT_SLICE_NAME,
     timeout_s: int = DEFAULT_TIMEOUT_S,
     fat_size_mib: int = DEFAULT_FAT_SIZE_MIB,
+    writable_slice: bool = False,
     stage1_boot_efi: Path | None = None,
+    android_handoff_efi: Path | None = None,
     prebuilt_chainloader_efi: Path | None = None,
     auto_discover_boot_efi: bool = True,
     clang_bin: str | None = None,
@@ -885,7 +892,17 @@ def build_m4_slice_shell(
         slice_partition=slice_partition,
         slice_name=slice_name,
         timeout_s=timeout_s,
+        writable_slice=writable_slice,
     )
+    handoff_bytes: bytes | None = None
+    handoff_info: dict[str, Any] | None = None
+    if android_handoff_efi is not None:
+        handoff_info = stage.inspect_pe32plus_arm64(
+            android_handoff_efi,
+            label="android-handoff-efi",
+            allowed_subsystems=(stage.PE_SUBSYS_EFI_APP,),
+        )
+        handoff_bytes = android_handoff_efi.read_bytes()
     template_bytes = boot_template.read_bytes()
     parsed_tpl = _parse_android_boot_template(template_bytes)
 
@@ -958,6 +975,8 @@ def build_m4_slice_shell(
     }
     if boot_efi_bytes is not None:
         stage1_files["EFI/BOOT/BOOTAA64.EFI"] = boot_efi_bytes
+    if handoff_bytes is not None:
+        stage1_files["EFI/UniXNU/AndroidHandoff.efi"] = handoff_bytes
 
     total_fat_bytes = fat_size_mib * 1024 * 1024
     if fat_size_mib >= stage.MIN_FAT32_SIZE_MIB:
@@ -1004,13 +1023,15 @@ def build_m4_slice_shell(
             "name": slice_name,
             "offset": slice_offset,
             "length": slice_length,
-            "writable": False,
+            "writable": bool(writable_slice),
             "enabled": True,
         },
         "timeout_s": timeout_s,
         "chainloader": chain_info,
         "stage1_boot_efi_included": boot_efi_bytes is not None,
         "stage1_boot_efi_source": boot_efi_source,
+        "android_handoff_included": handoff_bytes is not None,
+        "android_handoff": handoff_info,
         "stage1_fat": {
             "file": fat_out_path.name,
             "fat_type": fat_geom["fat_type"],
@@ -1039,7 +1060,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--slice-name", default=DEFAULT_SLICE_NAME)
     ap.add_argument("--timeout-s", type=int, default=DEFAULT_TIMEOUT_S)
     ap.add_argument("--fat-size-mib", type=int, default=DEFAULT_FAT_SIZE_MIB)
+    ap.add_argument("--writable-slice", action="store_true", help="Set writable = true on Stage-1 [[block_slice]]")
     ap.add_argument("--stage1-boot-efi", type=Path, default=None, help="Optional Stage-1 UniXNU.efi -> EFI/BOOT/BOOTAA64.EFI")
+    ap.add_argument("--android-handoff-efi", type=Path, default=None, help="Optional AndroidHandoff.efi -> EFI/UniXNU/AndroidHandoff.efi")
     ap.add_argument("--prebuilt-chainloader-efi", type=Path, default=None, help="Optional prebuilt ZizhanSliceChain.efi when lld-link is unavailable")
     ap.add_argument("--no-auto-boot-efi", action="store_true", help="Do not auto-discover UniXNU.efi from ZIZHAN_SRC")
     ap.add_argument("--clang-bin", default=None, help="Override LLVM clang path for AArch64 PE/COFF compilation")
@@ -1055,7 +1078,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             slice_name=args.slice_name,
             timeout_s=args.timeout_s,
             fat_size_mib=args.fat_size_mib,
+            writable_slice=args.writable_slice,
             stage1_boot_efi=args.stage1_boot_efi,
+            android_handoff_efi=args.android_handoff_efi,
             prebuilt_chainloader_efi=args.prebuilt_chainloader_efi,
             auto_discover_boot_efi=not args.no_auto_boot_efi,
             clang_bin=args.clang_bin,
@@ -1067,6 +1092,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "image_sha256": manifest["image_sha256"],
             "contains_xnu": manifest["contains_xnu"],
             "stage1_boot_efi_included": manifest["stage1_boot_efi_included"],
+            "android_handoff_included": manifest["android_handoff_included"],
             "slice": manifest["slice"],
         }, indent=2, sort_keys=True))
         return 0

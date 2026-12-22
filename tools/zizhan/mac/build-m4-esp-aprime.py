@@ -2,15 +2,18 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Pure-host offline packer for M4 Dynamic-ESP Dualboot `aprime` candidate images (192 MiB).
 
-Assembles a 201,326,592-byte Android Boot v4 + AVB dual-boot image combining:
-  - Inverted BootShim (`tools/zizhan/uefi/BootShimInverted.S` + `BootShimInvertedC.c`):
-      * Default (candidate mode): 0 ms straight jump to stock Android kernel + stock ramdisk.
-      * One-shot trigger: PMIC `sdam@7100` offset `0x54` (`0xA5` or `0x5A` via SM8475 SPMI v7
-        arbiter `0x0c400000` / `BootResetCore.h`, atomically cleared to `0x00` and read-back
-        verified BEFORE jumping; unexpected byte or SPMI/clear failure falls back 0 ms to
-        Android) OR high-RAM `0x880000000` (128 x 0x494F, cleared + dc civac BEFORE jumping).
-      * Optional `--force-uefi-rehearsal` switch: compiles `ZIZHAN_FORCE_UEFI=1` for pure-RAM
-        Stage-1 -> `/data/hackios/esp.img` -> iPadOS rehearsal without touching any partition.
+Assembles a 201,326,592-byte Android Boot v4 + AVB dual-boot image supporting two
+boot architectures:
+  - `m3-handoff-menu` (default): reuses the field-proven M3 `bootshim.bin` +
+    hardened `SILICIUM_UEFI.fd` + `AndroidHandoff.efi` pongfat-first layout,
+    embedding a compact (< 8 MiB, default 4 MiB) kernel-less Stage-1 `PONGFAT1`
+    with `writable = true` `[[block_slice]]`, `ZizhanSliceChain.efi` (clear-before-jump
+    `ZIZ1SHOT` at esp.img offset +4096 + 10s Android fallback menu), and
+    `EFI/UniXNU/AndroidHandoff.efi`.
+  - `inverted-sdam`: Inverted BootShim (`tools/zizhan/uefi/BootShimInverted.S` +
+    `BootShimInvertedC.c`) with 0 ms stock Android default and PMIC `sdam@7100`
+    offset `0x54` / high-RAM `0x880000000` one-shot trigger (plus optional
+    `--force-uefi-rehearsal`).
   - Compact (< 8 MiB, default 4 MiB) kernel-less Stage-1 `PONGFAT1` containing ONLY
     `EFI/BOOT/BOOTAA64.EFI` (UniXNU.efi), `EFI/UniXNU/ZizhanSliceChain.efi`, and
     `EFI/UniXNU/unixnu.toml` (`[[block_slice]]` -> `userdata` `[slice_offset, slice_offset+length)`).
@@ -78,6 +81,9 @@ DEFAULT_SLICE_NAME = "zizhan-esp"
 DEFAULT_SLICE_LENGTH = 256 * 1024 * 1024
 DEFAULT_TIMEOUT_S = 1
 DEFAULT_FAT_SIZE_MIB = 4
+BOOT_ARCHITECTURES = ("m3-handoff-menu", "inverted-sdam")
+DEFAULT_BOOT_ARCHITECTURE = "m3-handoff-menu"
+ANDROID_HANDOFF_REL = "EFI/UniXNU/AndroidHandoff.efi"
 
 _ESP_STAGE_MOD = None
 _SLICE_SHELL_MOD = None
@@ -488,9 +494,20 @@ def verify_m4_esp_aprime_image(
     expected_slice_offset: int,
     expected_slice_length: int,
     shim_symbols: dict[str, int],
+    boot_architecture: str = "inverted-sdam",
+    expected_writable_slice: bool | None = None,
+    expected_android_handoff_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read-back audit of the final 192 MiB M4 ESP aprime image."""
+    stage = _esp_stage()
     shell = _slice_shell()
+    if boot_architecture not in BOOT_ARCHITECTURES:
+        raise ValueError(f"unsupported boot_architecture: {boot_architecture!r}")
+    want_writable = (
+        expected_writable_slice
+        if expected_writable_slice is not None
+        else (boot_architecture == "m3-handoff-menu")
+    )
     if len(image_bytes) != PARTITION_BYTES:
         raise ValueError(f"aprime image size {len(image_bytes)} != exact {PARTITION_BYTES} (192 MiB)")
     if image_bytes[:8] != BOOT_MAGIC:
@@ -533,6 +550,8 @@ def verify_m4_esp_aprime_image(
 
     fat_files = shell.inspect_fat_image_bytes(fat_raw)
     required_stage1 = {"EFI/BOOT/BOOTAA64.EFI", "EFI/UniXNU/ZizhanSliceChain.efi", "EFI/UniXNU/unixnu.toml"}
+    if boot_architecture == "m3-handoff-menu":
+        required_stage1.add(ANDROID_HANDOFF_REL)
     if not required_stage1.issubset(set(fat_files.keys())):
         raise ValueError(f"Stage-1 FAT missing required files: got {sorted(fat_files.keys())}")
     for rel in fat_files:
@@ -540,10 +559,24 @@ def verify_m4_esp_aprime_image(
         if Path(rel).name.lower() in shell.FORBIDDEN_STAGE1_FILENAMES or low.endswith((".macho", ".adt")):
             raise ValueError(f"Stage-1 FAT violates zero-kernel invariant: contains {rel}")
 
+    if boot_architecture == "m3-handoff-menu":
+        handoff_raw = fat_files[ANDROID_HANDOFF_REL]
+        stage.validate_pe32plus_arm64_bytes(
+            handoff_raw[:4096],
+            ANDROID_HANDOFF_REL,
+            allowed_subsystems=(stage.PE_SUBSYS_EFI_APP,),
+        )
+        if expected_android_handoff_sha256 is not None and _sha256_bytes(handoff_raw) != expected_android_handoff_sha256:
+            raise ValueError("Stage-1 AndroidHandoff.efi SHA-256 mismatch")
+
     toml_doc = tomllib.loads(fat_files["EFI/UniXNU/unixnu.toml"].decode("utf-8"))
     slices = toml_doc.get("block_slice") or []
     if len(slices) != 1 or slices[0].get("offset") != expected_slice_offset or slices[0].get("length") != expected_slice_length:
         raise ValueError(f"Stage-1 unixnu.toml [[block_slice]] mismatch: {slices!r}")
+    if bool(slices[0].get("writable")) is not bool(want_writable):
+        raise ValueError(
+            f"Stage-1 unixnu.toml [[block_slice]] writable={slices[0].get('writable')!r} != expected {want_writable!r}"
+        )
 
     fd_start = payload_at + fd_off
     if field[fd_start + 0x28 : fd_start + 0x2C] != b"_FVH":
@@ -580,7 +613,10 @@ def verify_m4_esp_aprime_image(
 
     return {
         "ok": True,
+        "boot_architecture": boot_architecture,
         "contains_xnu": False,
+        "writable_slice": bool(want_writable),
+        "has_android_handoff": ANDROID_HANDOFF_REL in fat_files,
         "stage1_pongfat_bytes": pongfat_sz,
         "stage1_files": sorted(fat_files.keys()),
         "android_offset": android_off,
@@ -599,12 +635,14 @@ def build_m4_esp_aprime(
     slice_offset: int,
     slice_length: int,
     out_dir: Path,
+    boot_architecture: str = DEFAULT_BOOT_ARCHITECTURE,
     slice_partition: str = DEFAULT_SLICE_PARTITION,
     slice_name: str = DEFAULT_SLICE_NAME,
     timeout_s: int = DEFAULT_TIMEOUT_S,
     fat_size_mib: int = DEFAULT_FAT_SIZE_MIB,
     force_uefi_rehearsal: bool = False,
     allow_legacy_fd: bool = False,
+    android_handoff_efi: Path | None = None,
     prebuilt_bootshim_bin: Path | None = None,
     prebuilt_chainloader_efi: Path | None = None,
     clang_bin: str | None = None,
@@ -616,8 +654,12 @@ def build_m4_esp_aprime(
     shell = _slice_shell()
     guards.validate_output_dir(out_dir)
 
+    if boot_architecture not in BOOT_ARCHITECTURES:
+        raise ValueError(f"unsupported --boot-architecture {boot_architecture!r}; expected one of {BOOT_ARCHITECTURES}")
     if isinstance(fat_size_mib, bool) or not isinstance(fat_size_mib, int) or fat_size_mib < 4 or fat_size_mib >= 8:
         raise ValueError(f"--fat-size-mib must be in [4, 7] so Stage-1 PONGFAT1 stays < 8 MiB, got {fat_size_mib!r}")
+
+    writable_slice = boot_architecture == "m3-handoff-menu"
 
     # Validate all inputs BEFORE creating output directory.
     stage1_toml = shell.render_stage1_unixnu_toml(
@@ -626,6 +668,7 @@ def build_m4_esp_aprime(
         slice_partition=slice_partition,
         slice_name=slice_name,
         timeout_s=timeout_s,
+        writable_slice=writable_slice,
     )
     fd_bytes, fd_meta = verify_uefi_fd(uefi_fd, allow_legacy_fd=allow_legacy_fd)
     dtb_bytes, dtb_meta = verify_dtb(dtb)
@@ -637,6 +680,33 @@ def build_m4_esp_aprime(
     )
     boot_efi_bytes = stage1_boot_efi.read_bytes()
     boot_efi_info["has_block_slice_marker"] = b"block_slice" in boot_efi_bytes
+
+    handoff_bytes: bytes | None = None
+    handoff_info: dict[str, Any] | None = None
+    if boot_architecture == "m3-handoff-menu":
+        if force_uefi_rehearsal:
+            raise ValueError("--force-uefi-rehearsal is only valid with --boot-architecture inverted-sdam")
+        if android_handoff_efi is None:
+            raise ValueError("--boot-architecture m3-handoff-menu requires --android-handoff-efi")
+        if prebuilt_bootshim_bin is None:
+            raise ValueError(
+                "--boot-architecture m3-handoff-menu requires --m3-bootshim-bin / --prebuilt-bootshim-bin"
+            )
+        handoff_info = stage.inspect_pe32plus_arm64(
+            android_handoff_efi,
+            label="android-handoff-efi",
+            allowed_subsystems=(stage.PE_SUBSYS_EFI_APP,),
+        )
+        handoff_bytes = android_handoff_efi.read_bytes()
+        shim_raw, shim_syms, shim_meta = load_prebuilt_bootshim(
+            prebuilt_bootshim_bin, force_uefi_rehearsal=False
+        )
+        shim_meta["sdam_trigger_enabled"] = False
+        shim_meta["boot_architecture"] = boot_architecture
+    else:
+        shim_raw = b""
+        shim_syms = {}
+        shim_meta = {}
 
     # Compile or load Stage-1 ZizhanSliceChain.efi
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -668,23 +738,26 @@ def build_m4_esp_aprime(
         "EFI/UniXNU/ZizhanSliceChain.efi": chain_bytes,
         "EFI/UniXNU/unixnu.toml": stage1_toml.encode("utf-8"),
     }
+    if handoff_bytes is not None:
+        stage1_files[ANDROID_HANDOFF_REL] = handoff_bytes
     fat_bytes, fat_geom = shell._pack_stage1_fat16(stage1_files, fat_size_mib * 1024 * 1024)
     pongfat_bytes, pongfat_crc = shell.wrap_pongfat1(fat_bytes)
     if len(pongfat_bytes) >= MAX_STAGE1_PONGFAT_BYTES:
         raise ValueError(f"Stage-1 PONGFAT1 {len(pongfat_bytes)} B >= 8 MiB hard limit")
 
-    # Compile or load inverted BootShim
-    if prebuilt_bootshim_bin is not None:
-        shim_raw, shim_syms, shim_meta = load_prebuilt_bootshim(
-            prebuilt_bootshim_bin, force_uefi_rehearsal=force_uefi_rehearsal
-        )
-    else:
-        shim_raw, shim_syms, shim_meta = compile_inverted_bootshim(
-            out_dir,
-            force_uefi_rehearsal=force_uefi_rehearsal,
-            enable_sdam_trigger=not force_uefi_rehearsal,
-            clang_bin=clang_bin,
-        )
+    # Compile or load BootShim (m3-handoff-menu already loaded & verified prebuilt M3 bootshim above)
+    if boot_architecture == "inverted-sdam":
+        if prebuilt_bootshim_bin is not None:
+            shim_raw, shim_syms, shim_meta = load_prebuilt_bootshim(
+                prebuilt_bootshim_bin, force_uefi_rehearsal=force_uefi_rehearsal
+            )
+        else:
+            shim_raw, shim_syms, shim_meta = compile_inverted_bootshim(
+                out_dir,
+                force_uefi_rehearsal=force_uefi_rehearsal,
+                enable_sdam_trigger=not force_uefi_rehearsal,
+                clang_bin=clang_bin,
+            )
 
     # Assemble pongfat-first kernel field:
     #   BootShimInverted | 4K pad | Stage-1 PONGFAT1 | UEFI FD | DTB | 2 MiB align pad | stock Android kernel
@@ -745,11 +818,19 @@ def build_m4_esp_aprime(
         expected_slice_offset=slice_offset,
         expected_slice_length=slice_length,
         shim_symbols=shim_syms,
+        boot_architecture=boot_architecture,
+        expected_writable_slice=writable_slice,
+        expected_android_handoff_sha256=(_sha256_bytes(handoff_bytes) if handoff_bytes is not None else None),
     )
 
-    eff_out_name = output_name or (
-        "m4-esp-aprime-rehearsal-force-uefi.img" if force_uefi_rehearsal else "m4-esp-aprime-candidate.img"
-    )
+    if output_name:
+        eff_out_name = output_name
+    elif boot_architecture == "m3-handoff-menu":
+        eff_out_name = "m4-esp-aprime-handoff-candidate.img"
+    elif force_uefi_rehearsal:
+        eff_out_name = "m4-esp-aprime-rehearsal-force-uefi.img"
+    else:
+        eff_out_name = "m4-esp-aprime-candidate.img"
     eff_manifest_name = manifest_name or "manifest.json"
     out_img_path = out_dir / eff_out_name
     out_manifest_path = out_dir / eff_manifest_name
@@ -759,30 +840,47 @@ def build_m4_esp_aprime(
         rel: {"bytes": len(blob), "sha256": _sha256_bytes(blob)}
         for rel, blob in sorted(stage1_files.items())
     }
-    manifest: dict[str, Any] = {
-        "schema": SCHEMA_VERSION,
-        "zero_partition_write_enforced": True,
-        "contains_xnu": False,
-        "force_uefi_rehearsal": bool(force_uefi_rehearsal),
-        "default_behavior": (
+    if boot_architecture == "m3-handoff-menu":
+        default_behavior = "m3_handoff_menu_10s_default_android_with_esp_lba1_oneshot_clear_before_jump"
+        trigger_doc: dict[str, Any] = {
+            "mode": "esp-oneshot",
+            "oneshot_offset_bytes": 4096,
+            "oneshot_size_bytes": 4096,
+            "magic": "ZIZ1SHOT",
+            "clear_before_jump": True,
+            "menu_timeout_s": 10,
+            "fallback_efi": ANDROID_HANDOFF_REL,
+            "high_ram_addr": "0x880000000",
+            "gunyah_wdt_ms": 120000,
+        }
+    else:
+        default_behavior = (
             "force_uefi_ram_rehearsal"
             if force_uefi_rehearsal
             else "0ms_stock_android_default_with_oneshot_sdam_0x54_or_highram_trigger"
-        ),
-        "trigger": {
+        )
+        trigger_doc = {
             "sdam_cell": "0x54",
             "sdam_magics": ["0xa5", "0x5a"],
             "spmi_core_base": "0x0c400000",
             "high_ram_addr": "0x880000000",
             "clear_before_jump": True,
             "gunyah_wdt_ms": 120000,
-        },
+        }
+    manifest: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "boot_architecture": boot_architecture,
+        "zero_partition_write_enforced": True,
+        "contains_xnu": False,
+        "force_uefi_rehearsal": bool(force_uefi_rehearsal),
+        "default_behavior": default_behavior,
+        "trigger": trigger_doc,
         "slice": {
             "partition": slice_partition,
             "name": slice_name,
             "offset": slice_offset,
             "length": slice_length,
-            "writable": False,
+            "writable": bool(writable_slice),
             "enabled": True,
         },
         "inputs": {
@@ -800,6 +898,7 @@ def build_m4_esp_aprime(
                 "vbmeta_sha256": stock["vbmeta_sha256"],
             },
             "stage1_boot_efi": boot_efi_info,
+            **({"android_handoff_efi": handoff_info} if handoff_info is not None else {}),
         },
         "bootshim": shim_meta,
         "chainloader": chain_info,
@@ -846,6 +945,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--dtb", required=True, type=Path, help="zizhan.dtb")
     ap.add_argument("--stock-boot", required=True, type=Path, help="Stock 192 MiB Android boot_b.img")
     ap.add_argument("--stage1-boot-efi", required=True, type=Path, help="Stage-1 UniXNU.efi (with [[block_slice]])")
+    ap.add_argument("--boot-architecture", choices=BOOT_ARCHITECTURES, default=DEFAULT_BOOT_ARCHITECTURE,
+                    help="BootShim & Stage-1 architecture (default: m3-handoff-menu)")
+    ap.add_argument("--android-handoff-efi", type=Path, default=None,
+                    help="AndroidHandoff.efi (required for --boot-architecture m3-handoff-menu)")
     ap.add_argument("--slice-offset", required=True, type=_parse_int_arg, help="4K-aligned userdata byte offset")
     ap.add_argument("--slice-length", type=_parse_int_arg, default=DEFAULT_SLICE_LENGTH, help="4K-aligned slice length")
     ap.add_argument("--slice-partition", default=DEFAULT_SLICE_PARTITION)
@@ -853,9 +956,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--timeout-s", type=int, default=DEFAULT_TIMEOUT_S)
     ap.add_argument("--fat-size-mib", type=int, default=DEFAULT_FAT_SIZE_MIB)
     ap.add_argument("--force-uefi-rehearsal", action="store_true",
-                    help="Build ZIZHAN_FORCE_UEFI=1 pure-RAM rehearsal variant (NEVER flash to boot_b)")
+                    help="Build ZIZHAN_FORCE_UEFI=1 pure-RAM rehearsal variant (inverted-sdam only)")
     ap.add_argument("--allow-legacy-fd", action="store_true")
-    ap.add_argument("--prebuilt-bootshim-bin", type=Path, default=None)
+    ap.add_argument("--prebuilt-bootshim-bin", "--m3-bootshim-bin", dest="prebuilt_bootshim_bin",
+                    type=Path, default=None, help="Prebuilt BootShim binary (e.g. validated M3 bootshim.bin)")
     ap.add_argument("--prebuilt-chainloader-efi", type=Path, default=None)
     ap.add_argument("--clang-bin", default=None)
     ap.add_argument("--out", required=True, type=Path, help="Output directory")
@@ -872,12 +976,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             slice_offset=args.slice_offset,
             slice_length=args.slice_length,
             out_dir=args.out,
+            boot_architecture=args.boot_architecture,
             slice_partition=args.slice_partition,
             slice_name=args.slice_name,
             timeout_s=args.timeout_s,
             fat_size_mib=args.fat_size_mib,
             force_uefi_rehearsal=args.force_uefi_rehearsal,
             allow_legacy_fd=args.allow_legacy_fd,
+            android_handoff_efi=args.android_handoff_efi,
             prebuilt_bootshim_bin=args.prebuilt_bootshim_bin,
             prebuilt_chainloader_efi=args.prebuilt_chainloader_efi,
             clang_bin=args.clang_bin,
@@ -887,6 +993,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps({
             "ok": True,
             "schema": manifest["schema"],
+            "boot_architecture": manifest["boot_architecture"],
             "output": manifest["output"],
             "contains_xnu": manifest["contains_xnu"],
             "force_uefi_rehearsal": manifest["force_uefi_rehearsal"],

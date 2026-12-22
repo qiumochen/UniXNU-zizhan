@@ -43,7 +43,9 @@ the 192 MiB M4 Dynamic-ESP (`m3-handoff-menu`) dual-boot image:
 from __future__ import annotations
 
 import argparse
+import base64
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -1135,97 +1137,109 @@ def run_rehearse_ram(
         report["candidate_slice_length"] = cand_slice_len
 
         # 1. Stage Stage-2 8-core silent esp.img + inject ZIZ1SHOT + pinned-raw sync
-        with tempfile.TemporaryDirectory(prefix="zizhan-rehearse-esp-") as td:
-            tmp_dir = Path(td)
-            silent_payload = esp_mod.extract_candidate_payload(
-                args.silent_image,
-                tmp_dir,
-                stage2_boot_efi=args.stage2_boot_efi,
-                src_root=src_root,
-                label="silent-rehearsal",
-            )
-            silent_gate = esp_mod.validate_candidate_gate(
-                silent_payload,
+        #    (or arm ONLY the 4 KiB ZIZ1SHOT block in-place on an already verified pre-synced esp.img
+        #    so zero bulk USB ADB traffic warms dwc3 right before ABL Fastboot entry).
+        pre_synced_esp: Path | None = getattr(args, "pre_synced_esp", None)
+        if pre_synced_esp is not None:
+            sync_mod = _esp_sync_mod()
+            pre_vfat = sync_mod.preflight_local_esp_image(
+                pre_synced_esp,
+                strict_macho=True,
                 allow_attended=False,
                 env={},
             )
-            esp_img_path = tmp_dir / "esp.img"
-            esp_info = esp_mod.stage_and_pack_esp(
-                silent_payload,
-                silent_gate,
-                esp_img_path,
-                tmp_dir / "stage-esp",
-                fat_size_mib=args.fat_size_mib,
-                timeout_s=args.stage2_timeout_s,
-                allow_small_adt=bool(args.allow_small_adt),
-            )
-            oneshot_info = esp_mod.inject_esp_oneshot_block(
-                esp_img_path,
-                sequence=args.oneshot_sequence,
-            )
-            with esp_img_path.open("rb") as fh:
-                fh.seek(esp_mod.ESP_ONESHOT_OFFSET_BYTES)
-                armed_block_bytes = fh.read(esp_mod.ESP_ONESHOT_SIZE_BYTES)
+            esp_size = int(pre_vfat["size_bytes"])
+            base_esp_sha = str(pre_vfat["sha256"]).lower()
+            if esp_size != cand_slice_len:
+                raise GateRefusedError(
+                    f"pre-synced esp.img size {esp_size} != candidate [[block_slice]] length {cand_slice_len}"
+                )
+            with tempfile.TemporaryDirectory(prefix="zizhan-rehearse-bpb-") as td_bpb:
+                probe_copy = Path(td_bpb) / "probe-head.bin"
+                with pre_synced_esp.open("rb") as fh_src:
+                    probe_copy.write_bytes(fh_src.read(16384))
+                oneshot_info = esp_mod.inject_esp_oneshot_block(
+                    probe_copy,
+                    sequence=args.oneshot_sequence,
+                )
+                with probe_copy.open("rb") as fh_arm:
+                    fh_arm.seek(esp_mod.ESP_ONESHOT_OFFSET_BYTES)
+                    armed_block_bytes = fh_arm.read(esp_mod.ESP_ONESHOT_SIZE_BYTES)
             armed_block_sha = hashlib.sha256(armed_block_bytes).hexdigest()
 
-            vfat_after = esp_mod._esp_stage().verify_fat32_esp_image(
-                esp_img_path,
-                strict_macho=True,
-                check_unattended=True,
-                require_explicit_dry_flags=True,
-                allow_attended=False,
+            phys_off, phys_len = _inspect_pinned_esp_extent(
+                remote_esp_path=args.remote_esp_path,
+                userdata_dev=args.userdata_dev,
+                pinalloc_bin=args.pinalloc_bin,
+                adb_bin=args.adb_bin,
+                serial=args.serial,
+                use_su=use_su,
+                timeout=30.0,
+                run_cmd=run_cmd,
+                env=work_env,
             )
-            esp_sha = vfat_after["sha256"]
-            esp_size = vfat_after["size_bytes"]
+            report["userdata_phys_offset_bytes"] = phys_off
+            report["userdata_length_bytes"] = phys_len
+            if phys_off != cand_slice_off or phys_len != cand_slice_len:
+                raise OffsetDriftError(
+                    f"SLICE_OFFSET_MISMATCH: remote pinned esp.img ({phys_off}, {phys_len}) != "
+                    f"candidate [[block_slice]] ({cand_slice_off}, {cand_slice_len}); "
+                    f"refused fastboot boot before arming ZIZ1SHOT"
+                )
+            if (phys_off % (1 << 20)) != 0 or (phys_len % (1 << 20)) != 0:
+                raise RuntimeError(f"pre-synced esp.img extent ({phys_off}, {phys_len}) must be 1 MiB aligned")
+            skip_mib = phys_off // (1 << 20)
+            count_mib = phys_len // (1 << 20)
+            whole_rb = _adb_shell_su(
+                f"dd if={shlex.quote(args.userdata_dev)} bs=1048576 skip={skip_mib} count={count_mib} 2>/dev/null | sha256sum",
+                adb_bin=args.adb_bin,
+                serial=args.serial,
+                use_su=use_su,
+                timeout=90.0,
+                run_cmd=run_cmd,
+                env=work_env,
+            )
+            if whole_rb.returncode != 0:
+                raise RuntimeError(
+                    f"pre-synced esp.img on-device sha256sum failed (rc={whole_rb.returncode}): "
+                    f"{(whole_rb.stderr or whole_rb.stdout or '').strip()}"
+                )
+            remote_base_sha = _extract_sha256_from_output(whole_rb.stdout)
+            if remote_base_sha != base_esp_sha:
+                raise RuntimeError(
+                    f"PRE_SYNCED_ESP_HASH_MISMATCH: remote={remote_base_sha!r} != local={base_esp_sha!r}"
+                )
+
+            gz_b64 = base64.b64encode(gzip.compress(armed_block_bytes, compresslevel=9)).decode("ascii")
+            seek_4k = (cand_slice_off + esp_mod.ESP_ONESHOT_OFFSET_BYTES) // 4096
+            arm_cmd = (
+                f"printf '%s' {shlex.quote(gz_b64)} | base64 -d | gzip -dc | "
+                f"dd of={shlex.quote(args.userdata_dev)} bs=4096 seek={seek_4k} count=1 conv=notrunc,fsync 2>/dev/null"
+            )
+            arm_res = _adb_shell_su(
+                arm_cmd,
+                adb_bin=args.adb_bin,
+                serial=args.serial,
+                use_su=use_su,
+                timeout=30.0,
+                run_cmd=run_cmd,
+                env=work_env,
+            )
+            if arm_res.returncode != 0:
+                raise RuntimeError(
+                    f"in-place 4 KiB ZIZ1SHOT arm failed (rc={arm_res.returncode}): "
+                    f"{(arm_res.stderr or arm_res.stdout or '').strip()}"
+                )
+            oneshot_armed = True
             report["esp_stage"] = {
-                "esp_sha256": esp_sha,
+                "mode": "pre-synced-esp-4k-arm",
+                "base_esp_sha256": base_esp_sha,
                 "esp_size_bytes": esp_size,
                 "oneshot_sequence": oneshot_info["sequence"],
                 "oneshot_crc32": oneshot_info["crc32"],
                 "armed_oneshot_sha256": armed_block_sha,
+                "usb_payload_b64_bytes": len(gz_b64),
             }
-
-            sync_cmd = [
-                sys.executable,
-                str(ESP_SYNC_SCRIPT),
-                "--img", str(esp_img_path),
-                "--mode", "sync",
-                "--storage-backend", "pinned-raw",
-                "--remote-path", args.remote_esp_path,
-                "--adb-bin", args.adb_bin,
-            ]
-            if args.serial:
-                sync_cmd.extend(["-s", args.serial])
-            if args.no_su:
-                sync_cmd.append("--no-su")
-            sync_res = run_cmd(sync_cmd, timeout=args.sync_timeout_s, env=work_env)
-            if sync_res.returncode != 0:
-                raise RuntimeError(
-                    f"esp-sync pinned-raw failed (rc={sync_res.returncode}): "
-                    f"{(sync_res.stderr or sync_res.stdout or '').strip()}"
-                )
-            sync_doc = _parse_json_stdout(sync_res.stdout, "esp-sync pinned-raw")
-            # Validate sync integrity first (without expected_phys_offset so we can mark oneshot_armed and clear on drift)
-            phys_off, phys_len = esp_mod.validate_sync_result(
-                sync_doc,
-                expected_esp_sha256=esp_sha,
-                expected_esp_size_bytes=esp_size,
-                expected_phys_offset=None,
-            )
-            oneshot_armed = True
-            report["userdata_phys_offset_bytes"] = phys_off
-            report["userdata_length_bytes"] = phys_len
-
-            # Strictly verify slice offset & length match candidate image BEFORE touching Fastboot!
-            if phys_off != cand_slice_off or phys_len != cand_slice_len:
-                _best_effort_clear_oneshot("offset-drift")
-                raise OffsetDriftError(
-                    f"SLICE_OFFSET_MISMATCH: remote pinned esp.img ({phys_off}, {phys_len}) != "
-                    f"candidate [[block_slice]] ({cand_slice_off}, {cand_slice_len}); "
-                    f"cleared ZIZ1SHOT and refused fastboot boot"
-                )
-
-            # Read back raw userdata [4096, 8192) to confirm ZIZ1SHOT landed on flash
             rb_armed = read_raw_oneshot_block_sha256(
                 expected_phys_offset=cand_slice_off,
                 remote_esp_path=args.remote_esp_path,
@@ -1244,6 +1258,116 @@ def run_rehearse_ram(
                 raise RuntimeError(
                     f"pre-boot ZIZ1SHOT raw readback mismatch: got {rb_armed['readback_sha256']} != {armed_block_sha}"
                 )
+        else:
+            with tempfile.TemporaryDirectory(prefix="zizhan-rehearse-esp-") as td:
+                tmp_dir = Path(td)
+                silent_payload = esp_mod.extract_candidate_payload(
+                    args.silent_image,
+                    tmp_dir,
+                    stage2_boot_efi=args.stage2_boot_efi,
+                    src_root=src_root,
+                    label="silent-rehearsal",
+                )
+                silent_gate = esp_mod.validate_candidate_gate(
+                    silent_payload,
+                    allow_attended=False,
+                    env={},
+                )
+                esp_img_path = tmp_dir / "esp.img"
+                esp_info = esp_mod.stage_and_pack_esp(
+                    silent_payload,
+                    silent_gate,
+                    esp_img_path,
+                    tmp_dir / "stage-esp",
+                    fat_size_mib=args.fat_size_mib,
+                    timeout_s=args.stage2_timeout_s,
+                    allow_small_adt=bool(args.allow_small_adt),
+                )
+                oneshot_info = esp_mod.inject_esp_oneshot_block(
+                    esp_img_path,
+                    sequence=args.oneshot_sequence,
+                )
+                with esp_img_path.open("rb") as fh:
+                    fh.seek(esp_mod.ESP_ONESHOT_OFFSET_BYTES)
+                    armed_block_bytes = fh.read(esp_mod.ESP_ONESHOT_SIZE_BYTES)
+                armed_block_sha = hashlib.sha256(armed_block_bytes).hexdigest()
+
+                vfat_after = esp_mod._esp_stage().verify_fat32_esp_image(
+                    esp_img_path,
+                    strict_macho=True,
+                    check_unattended=True,
+                    require_explicit_dry_flags=True,
+                    allow_attended=False,
+                )
+                esp_sha = vfat_after["sha256"]
+                esp_size = vfat_after["size_bytes"]
+                report["esp_stage"] = {
+                    "esp_sha256": esp_sha,
+                    "esp_size_bytes": esp_size,
+                    "oneshot_sequence": oneshot_info["sequence"],
+                    "oneshot_crc32": oneshot_info["crc32"],
+                    "armed_oneshot_sha256": armed_block_sha,
+                }
+
+                sync_cmd = [
+                    sys.executable,
+                    str(ESP_SYNC_SCRIPT),
+                    "--img", str(esp_img_path),
+                    "--mode", "sync",
+                    "--storage-backend", "pinned-raw",
+                    "--remote-path", args.remote_esp_path,
+                    "--adb-bin", args.adb_bin,
+                ]
+                if args.serial:
+                    sync_cmd.extend(["-s", args.serial])
+                if args.no_su:
+                    sync_cmd.append("--no-su")
+                sync_res = run_cmd(sync_cmd, timeout=args.sync_timeout_s, env=work_env)
+                if sync_res.returncode != 0:
+                    raise RuntimeError(
+                        f"esp-sync pinned-raw failed (rc={sync_res.returncode}): "
+                        f"{(sync_res.stderr or sync_res.stdout or '').strip()}"
+                    )
+                sync_doc = _parse_json_stdout(sync_res.stdout, "esp-sync pinned-raw")
+                # Validate sync integrity first (without expected_phys_offset so we can mark oneshot_armed and clear on drift)
+                phys_off, phys_len = esp_mod.validate_sync_result(
+                    sync_doc,
+                    expected_esp_sha256=esp_sha,
+                    expected_esp_size_bytes=esp_size,
+                    expected_phys_offset=None,
+                )
+                oneshot_armed = True
+                report["userdata_phys_offset_bytes"] = phys_off
+                report["userdata_length_bytes"] = phys_len
+
+                # Strictly verify slice offset & length match candidate image BEFORE touching Fastboot!
+                if phys_off != cand_slice_off or phys_len != cand_slice_len:
+                    _best_effort_clear_oneshot("offset-drift")
+                    raise OffsetDriftError(
+                        f"SLICE_OFFSET_MISMATCH: remote pinned esp.img ({phys_off}, {phys_len}) != "
+                        f"candidate [[block_slice]] ({cand_slice_off}, {cand_slice_len}); "
+                        f"cleared ZIZ1SHOT and refused fastboot boot"
+                    )
+
+                # Read back raw userdata [4096, 8192) to confirm ZIZ1SHOT landed on flash
+                rb_armed = read_raw_oneshot_block_sha256(
+                    expected_phys_offset=cand_slice_off,
+                    remote_esp_path=args.remote_esp_path,
+                    userdata_dev=args.userdata_dev,
+                    pinalloc_bin=args.pinalloc_bin,
+                    adb_bin=args.adb_bin,
+                    serial=args.serial,
+                    use_su=use_su,
+                    timeout=30.0,
+                    run_cmd=run_cmd,
+                    env=work_env,
+                )
+                report["pre_boot_oneshot_readback"] = rb_armed
+                if rb_armed["readback_sha256"] != armed_block_sha or rb_armed["all_zero"]:
+                    _best_effort_clear_oneshot("armed-readback-mismatch")
+                    raise RuntimeError(
+                        f"pre-boot ZIZ1SHOT raw readback mismatch: got {rb_armed['readback_sha256']} != {armed_block_sha}"
+                    )
 
         # 2. Single-shot controlled usb-attach + pure-RAM `fastboot boot` (ZERO retries, ZERO flash)
         run_cmd(["bash", str(USBKICK_SCRIPT), "remember"], timeout=15.0, env=work_env)
@@ -2088,6 +2212,12 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     p_reh.add_argument("--menu-grace-s", type=float, default=15.0)
     p_reh.add_argument("--clear-on-no-fastboot-wait-s", type=float, default=90.0)
     p_reh.add_argument("--debugd-host", default=None)
+    p_reh.add_argument(
+        "--pre-synced-esp",
+        type=Path,
+        default=None,
+        help="Optional pre-synced Stage-2 esp.img: verifies remote hash and arms ONLY 4 KiB ZIZ1SHOT (zero bulk USB transfer)",
+    )
     p_reh.add_argument("--allow-small-adt", action="store_true", help="Test-only: allow synthetic small ADT")
 
     p_fl = sub.add_parser("flash-fastbootd", help="Gated userspace fastbootd flash of boot_b ONLY + full readback")

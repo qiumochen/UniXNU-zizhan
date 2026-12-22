@@ -9,6 +9,8 @@ real frontend in tools/zizhan/tests/p0-upstream-gpu.py (macOS live frontend). Pu
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import platform
 import re
 import shutil
 import subprocess
@@ -178,7 +180,12 @@ class HeaderSanitizerRun(unittest.TestCase):
             exe = Path(td) / "t"
             subprocess.run([cc, "-std=c++17", "-Wall", "-Wextra", "-Werror", f"-fsanitize={sanitize}", *extra,
                             f"-I{HEADER.parent}", str(CPP_TEST), "-o", str(exe)], check=True, timeout=120)
-            subprocess.run([str(exe)], check=True, timeout=120)
+            run_cmd = [str(exe)]
+            if sanitize == "thread" and os.uname().sysname == "Linux":
+                sa = shutil.which("setarch")
+                if sa:
+                    run_cmd = [sa, platform.machine(), "-R", str(exe)]
+            subprocess.run(run_cmd, check=True, timeout=120)
 
     def test_asan_ubsan(self) -> None:
         self._run("address,undefined", [])

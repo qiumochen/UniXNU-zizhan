@@ -129,6 +129,15 @@ def main(argv=None):
         "esp-boot.py",
         "build-m4-esp-aprime.py",
         "m4-bootb-rollout.py",
+        # PR #102: cross-platform zero-private-input tests & zero-cooldown queue orchestrator.
+        "camcc.py",
+        "cci.py",
+        "lid-policy.py",
+        "pm8008.py",
+        "perf02a-p0-wins.py",
+        "perf02b-boot-power.py",
+        "pong-metal-alloc-account-frontend.py",
+        "run-zero-cooldown-queue.py",
     ):
         suites.append(host_check_runner.SuiteSpec(name=daily02_name, cmd=(sys.executable, str(ROOT / "tools/zizhan/tests" / daily02_name)), timeout=120.0))
     suites.append(host_check_runner.SuiteSpec(name="check-infra-app-host.py", cmd=(sys.executable, str(ROOT / "tools/zizhan/mac/check-infra-app-host.py")), timeout=180.0))

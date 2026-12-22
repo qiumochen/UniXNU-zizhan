@@ -1349,6 +1349,79 @@ class EspSyncTests(unittest.TestCase):
                     else:
                         os.environ[k] = v
 
+    def test_preflight_extended_max_autoreset_passthrough_and_hard_cap(self):
+        stage_mod = _load_mod("zizhan_esp_stage_ar", "tools/zizhan/mac/zizhan-esp-stage.py")
+        sync_mod = _load_mod("zizhan_esp_sync_ar", "tools/zizhan/mac/esp-sync.py")
+        with tempfile.TemporaryDirectory(prefix="zizhan-sync-ar7800-") as td:
+            base = Path(td)
+            prev_env = os.environ.get("ZIZHAN_MAX_UNATTENDED_AUTORESET")
+            try:
+                os.environ["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = "8100"
+                stage_dir, img_7800 = self._build_esp_image(
+                    stage_mod,
+                    base,
+                    "ar7800",
+                    boot_args="-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=7800",
+                    fat_size_mib=36,
+                )
+
+                # Build a forged pong_autoreset=8200 FAT32 image with matching manifest hash
+                stage_8200 = base / "staged-ar8200"
+                import shutil
+                shutil.copytree(stage_dir, stage_8200)
+                toml_p = stage_8200 / "EFI/UniXNU/unixnu.toml"
+                toml_p.write_text(
+                    toml_p.read_text(encoding="utf-8").replace("pong_autoreset=7800", "pong_autoreset=8200"),
+                    encoding="utf-8",
+                )
+                man_p = stage_8200 / "esp-manifest.json"
+                man = json.loads(man_p.read_text(encoding="utf-8"))
+                man["files"]["EFI/UniXNU/unixnu.toml"] = {
+                    "bytes": toml_p.stat().st_size,
+                    "sha256": stage_mod.sha256_file(toml_p),
+                }
+                man_p.write_text(json.dumps(man, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                img_8200 = base / "esp-ar8200.img"
+                stage_mod.pack_fat32_esp_image(
+                    stage_8200, img_8200, fat_size_mib=36, strict_macho=True, verify_after_pack=False
+                )
+
+                # 1. Unset env -> default 3600s cap refuses pong_autoreset=7800
+                os.environ.pop("ZIZHAN_MAX_UNATTENDED_AUTORESET", None)
+                with self.assertRaisesRegex(ValueError, r"\[60, 3600\].*7800"):
+                    sync_mod.preflight_local_esp_image(img_7800, env={})
+
+                # 2. ZIZHAN_MAX_UNATTENDED_AUTORESET=8100 -> preflight & dry-run pass for 7800
+                ok_pre = sync_mod.preflight_local_esp_image(
+                    img_7800,
+                    env={"ZIZHAN_MAX_UNATTENDED_AUTORESET": "8100"},
+                )
+                self.assertTrue(ok_pre["ok"])
+                ok_dry = sync_mod.sync_esp_image(
+                    img_path=img_7800,
+                    mode="dry-run",
+                    env={"ZIZHAN_MAX_UNATTENDED_AUTORESET": "8100"},
+                )
+                self.assertTrue(ok_dry["ok"])
+                self.assertFalse(ok_dry["writes_performed"])
+
+                # 3. pong_autoreset=8200 or ZIZHAN_MAX_UNATTENDED_AUTORESET=8200 refused by hard cap 8100
+                with self.assertRaisesRegex(ValueError, r"\[60, 8100\].*8200"):
+                    sync_mod.preflight_local_esp_image(
+                        img_8200,
+                        env={"ZIZHAN_MAX_UNATTENDED_AUTORESET": "8100"},
+                    )
+                with self.assertRaisesRegex(ValueError, r"8200.*\[60, 8100\]"):
+                    sync_mod.preflight_local_esp_image(
+                        img_7800,
+                        env={"ZIZHAN_MAX_UNATTENDED_AUTORESET": "8200"},
+                    )
+            finally:
+                if prev_env is None:
+                    os.environ.pop("ZIZHAN_MAX_UNATTENDED_AUTORESET", None)
+                else:
+                    os.environ["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = prev_env
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -762,6 +762,81 @@ class ZizhanEspStageTests(unittest.TestCase):
             self.assertFalse((out_dir / "EFI/UniXNU/DarwinBoot24.efi").exists())
             mod.verify_esp_tree(out_dir, strict_macho=True, strict_no_extra=True)
 
+    def test_extended_unattended_max_autoreset_env_passthrough_and_hard_cap(self):
+        import os
+
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory(prefix="zizhan-esp-ar7800-") as td:
+            base = Path(td)
+            cand_k = base / "cand.macho"
+            cand_adt = base / "cand.adt"
+            cand_k.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x11" * 8192)
+            cand_adt.write_bytes(b"\xaa" * 642312)
+
+            args_7800 = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=7800"
+            args_8200 = "-v keepsyms=1 cpus=8 zizhan_pulse_dry=1 zizhan_haptics_dry=1 pong_autoreset=8200"
+
+            prev_env = os.environ.pop("ZIZHAN_MAX_UNATTENDED_AUTORESET", None)
+            try:
+                # 1. Default cap remains 3600s when ZIZHAN_MAX_UNATTENDED_AUTORESET is unset
+                with self.assertRaisesRegex(ValueError, r"\[60, 3600\].*7800"):
+                    mod.stage_esp_tree(
+                        output_dir=base / "out-default-reject",
+                        kernel_path=cand_k,
+                        adt_path=cand_adt,
+                        boot_args=args_7800,
+                        strict_macho=True,
+                    )
+                self.assertFalse((base / "out-default-reject").exists())
+
+                # 2. Explicit ZIZHAN_MAX_UNATTENDED_AUTORESET=8100 permits 7800 across stage + verify-tree + verify-fat
+                os.environ["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = "8100"
+                out_ok = base / "out-7800-ok"
+                fat_ok = base / "esp-7800.img"
+                manifest = mod.stage_esp_tree(
+                    output_dir=out_ok,
+                    kernel_path=cand_k,
+                    adt_path=cand_adt,
+                    boot_args=args_7800,
+                    strict_macho=True,
+                )
+                self.assertEqual(len(manifest["files"]), 3)
+                mod.verify_esp_tree(out_ok, strict_macho=True, check_unattended=True)
+                mod.pack_fat32_esp_image(out_ok, fat_ok, fat_size_mib=36, strict_macho=True)
+                vfat = mod.verify_fat32_esp_image(fat_ok, strict_macho=True, check_unattended=True)
+                self.assertTrue(vfat["ok"])
+
+                # Passing explicit empty env={} still enforces 3600s default even when os.environ is 8100
+                with self.assertRaisesRegex(ValueError, r"\[60, 3600\].*7800"):
+                    mod.verify_fat32_esp_image(fat_ok, strict_macho=True, check_unattended=True, env={})
+
+                # 3. Values exceeding hard cap 8100s are always refused (both boot-arg and env var)
+                with self.assertRaisesRegex(ValueError, r"\[60, 8100\].*8200"):
+                    mod.stage_esp_tree(
+                        output_dir=base / "out-8200-arg",
+                        kernel_path=cand_k,
+                        adt_path=cand_adt,
+                        boot_args=args_8200,
+                        strict_macho=True,
+                    )
+                self.assertFalse((base / "out-8200-arg").exists())
+
+                os.environ["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = "8200"
+                with self.assertRaisesRegex(ValueError, r"8200.*\[60, 8100\]"):
+                    mod.stage_esp_tree(
+                        output_dir=base / "out-8200-env",
+                        kernel_path=cand_k,
+                        adt_path=cand_adt,
+                        boot_args=args_7800,
+                        strict_macho=True,
+                    )
+                self.assertFalse((base / "out-8200-env").exists())
+            finally:
+                if prev_env is None:
+                    os.environ.pop("ZIZHAN_MAX_UNATTENDED_AUTORESET", None)
+                else:
+                    os.environ["ZIZHAN_MAX_UNATTENDED_AUTORESET"] = prev_env
+
 
 if __name__ == "__main__":
     unittest.main()

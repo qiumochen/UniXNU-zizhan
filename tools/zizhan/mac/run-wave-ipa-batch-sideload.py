@@ -9,11 +9,15 @@ unattended silent batch sideload & rendering verification wave within one bounde
 
   1. Offline preflight: validates silent boot image via `zizhan_boot_guards` and verifies every
      candidate IPA via `zizhan-ipa-compat.py` (arm64, decrypted, 4K-ready, valid Info.plist).
-  2. On-device batch install via `ZizhanInstaller` (`:8088` `PUT /upload` + `POST /install` +
-     klog `INSTALL ... ok=1` confirmation).
-  3. Per-app cold launch (`open bundle:<bundle_id>`), dwell, first-screen PNG capture,
-     secondary-page interaction tap/swipe, secondary-screen PNG capture, non-black render rate
-     statistics, and per-app `crash-triage` zero-crash check.
+  2. Phase 1 (continuous foreground batch install): keeps `ZizhanInstaller` (`:8088`) in the
+     foreground while installing all candidates back-to-back (`GET /status` readiness probe +
+     auto-reopen guard, optional already-installed fast-skip unless `--force-reinstall`,
+     `PUT /upload` + `POST /install` + klog `INSTALL ... ok=1` confirmation, `<=20s` wake/HID
+     keepalive).
+  3. Phase 2 (sequential cold launch & rendering): iterates installed apps in order for
+     `open bundle:<bundle_id>`, dwell, first-screen PNG capture, secondary-page interaction
+     tap/swipe, secondary-screen PNG capture, non-black + dark-UI render statistics, and
+     per-app `crash-triage` zero-crash check.
   4. Final audit: `zizhan-klog-doctor.py` (`0/13` redlines, `gpu_bo_pool fell_back=0`),
      `zizhan-crash-triage.py` (`blocking=0`), `zctl health`, atomic `summary.json`, and
      structured `matrix_export.json` ready for direct transcription into
@@ -54,7 +58,7 @@ MAX_BATT_TEMP_C = 36.0
 MIN_AUTORESET_S = 180
 MAX_AUTORESET_S = 3600
 RETURN_MARGIN_S = 85.0
-AUTO_LOCK_WAKE_INTERVAL_S = 25.0
+AUTO_LOCK_WAKE_INTERVAL_S = 20.0
 OPEN_TARGET_MIN_GAP_S = 0.65
 OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
 HID_KEEPALIVE_TAP_XY = (8, 480)
@@ -64,6 +68,12 @@ DEFAULT_INSTALLER_PORT = 8088
 DEFAULT_DEBUGD_PORT = 8089
 DEFAULT_DWELL_S = 6.0
 DEFAULT_BATCH_LABEL = "第 21 批（UAT-56）"
+INSTALLER_BUNDLE_TARGET = "bundle:com.zizhan.installer"
+INSTALLER_PROBE_TIMEOUT_S = 3.0
+INSTALLER_READY_WAIT_S = 15.0
+INSTALLER_READY_POLL_S = 1.0
+INSTALLER_BUSY_RETRIES = 4
+INSTALLER_BUSY_DELAY_S = 2.0
 
 RE_BOOT_ARGS_ECHO = re.compile(
     r"^\s*(?:boot-args\s*=|DARWINBOOT24:|kern\.(?:zizhan_)?bootargs\b|ZIZHAN_BOOT_ARGS:)",
@@ -242,7 +252,8 @@ def decode_png_rgb(path: Path) -> tuple[int, int, bytes]:
     return width, height, bytes(out)
 
 
-def analyze_png(path: Path, *, luma_thresh: int = 12) -> dict[str, Any]:
+def analyze_png(path: Path, *, luma_thresh: int = 12, min_luma: float = 2.0) -> dict[str, Any]:
+    """Validate PNG readability, dimensions, `mean_luma`, `nonblack_ratio`, and dark-UI glyphs."""
     if not path.is_file():
         return {"path": str(path), "name": path.name, "ok": False, "valid_png": False, "bytes": 0, "error": "missing"}
     raw = path.read_bytes()
@@ -275,30 +286,49 @@ def analyze_png(path: Path, *, luma_thresh: int = 12) -> dict[str, Any]:
     step_y = max(1, h // 180)
     total = 0
     nonblack = 0
+    bright_80 = 0
+    max_luma = 0.0
     luma_sum = 0.0
     for y in range(0, h, step_y):
         row_base = y * w * 3
         for x in range(0, w, step_x):
             off = row_base + x * 3
             r, g, b = rgb[off], rgb[off + 1], rgb[off + 2]
-            luma_sum += 0.299 * r + 0.587 * g + 0.114 * b
+            luma = 0.299 * r + 0.587 * g + 0.114 * b
+            luma_sum += luma
+            if luma > max_luma:
+                max_luma = luma
+            if luma >= 80.0:
+                bright_80 += 1
             if r >= luma_thresh or g >= luma_thresh or b >= luma_thresh:
                 nonblack += 1
             total += 1
     nonblack_ratio = (nonblack / total) if total > 0 else 0.0
     mean_luma = (luma_sum / total) if total > 0 else 0.0
-    is_nonblack = nonblack_ratio >= 0.01 and mean_luma >= 2.0
+    bright_80_ratio = (bright_80 / total) if total > 0 else 0.0
+    bright_80_est_px = bright_80 * step_x * step_y
+    min_bright_px = min(400, max(16, int(round(w * h * 0.002))))
+    dark_ui_nonblack = (
+        max_luma >= 180.0
+        and bright_80_ratio >= 0.0008
+        and bright_80_est_px >= min_bright_px
+    )
+    is_nonblack = (nonblack_ratio >= 0.01 and mean_luma >= min_luma) or dark_ui_nonblack
     return {
         "path": str(path),
         "name": path.name,
         "ok": is_nonblack,
         "valid_png": True,
         "nonblack": is_nonblack,
+        "dark_ui_nonblack": bool(dark_ui_nonblack),
         "bytes": size,
         "width": w,
         "height": h,
         "mean_luma": round(mean_luma, 3),
+        "max_luma": round(max_luma, 1),
         "nonblack_ratio": round(nonblack_ratio, 4),
+        "bright_80_ratio": round(bright_80_ratio, 5),
+        "bright_80_est_px": int(bright_80_est_px),
         "sha256": sha[:16],
     }
 
@@ -502,6 +532,27 @@ def precheck_batch_candidates(entries: list[dict[str, Any]]) -> list[dict[str, A
         rec["ok"] = len(rec["errors"]) == 0
         out.append(rec)
     return out
+
+
+def extract_installed_bundles(status_doc: dict[str, Any] | None) -> set[str]:
+    """Extract optional installed bundle IDs from `:8088 /status` JSON when present."""
+    if not isinstance(status_doc, dict):
+        return set()
+    bundles: set[str] = set()
+    for key in ("installed_bundles", "installed_apps", "installed", "apps"):
+        val = status_doc.get(key)
+        if not isinstance(val, list):
+            continue
+        for item in val:
+            if isinstance(item, str) and item.strip():
+                bundles.add(item.strip())
+            elif isinstance(item, dict):
+                for bkey in ("bundle_id", "bundleID", "bundleId", "id"):
+                    bval = item.get(bkey)
+                    if isinstance(bval, str) and bval.strip():
+                        bundles.add(bval.strip())
+                        break
+    return bundles
 
 
 class WaveDeviceClient:
@@ -708,6 +759,91 @@ class WaveDeviceClient:
                 return 0
         return 0
 
+    def installer_status(self, *, timeout: float = INSTALLER_PROBE_TIMEOUT_S) -> tuple[int, dict[str, Any], str]:
+        """Probe `:8088 /status` (real `ZizhanInstaller.m` JSON endpoint)."""
+        url = f"http://{self.host}:{self.installer_port}/status"
+        req = urllib.request.Request(url, headers={"Connection": "close"}, method="GET")
+        try:
+            with self._opener.open(req, timeout=float(timeout)) as resp:
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                doc: dict[str, Any] = {}
+                if raw:
+                    try:
+                        parsed = json.loads(raw)
+                        if isinstance(parsed, dict):
+                            doc = parsed
+                    except ValueError:
+                        pass
+                return int(resp.status), doc, raw
+        except urllib.error.HTTPError as exc:
+            try:
+                raw = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                raw = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            return int(exc.code), {}, raw
+        except Exception as exc:
+            return 0, {}, repr(exc)
+
+    def ensure_installer_ready(
+        self,
+        *,
+        probe_timeout_s: float = INSTALLER_PROBE_TIMEOUT_S,
+        wait_timeout_s: float = INSTALLER_READY_WAIT_S,
+        poll_interval_s: float = INSTALLER_READY_POLL_S,
+        force_reopen: bool = False,
+        settle_scale: float | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
+        clock_fn: Callable[[], float] | None = None,
+        wake_fn: Callable[[], None] | None = None,
+    ) -> tuple[bool, int, dict[str, Any], bool]:
+        """Verify `:8088` is reachable via `GET /status`; reopen `com.zizhan.installer` if needed.
+
+        Returns `(ready, http_code, status_doc, reopened)`.
+        """
+        eff_scale = self._open_settle_scale if settle_scale is None else float(settle_scale)
+        slp = self._open_sleep_fn if sleep_fn is None else sleep_fn
+        clk = self._open_clock_fn if clock_fn is None else clock_fn
+
+        if not force_reopen:
+            code, doc, _raw = self.installer_status(timeout=probe_timeout_s)
+            if code == 200:
+                return True, code, doc, False
+
+        if wake_fn is not None:
+            wake_fn()
+        self.open_target(INSTALLER_BUNDLE_TARGET, timeout=15.0)
+        if eff_scale > 0.0:
+            slp(min(1.5, max(0.2, float(poll_interval_s))) * eff_scale)
+
+        deadline = clk() + max(0.0, float(wait_timeout_s))
+        max_polls = max(3, int(float(wait_timeout_s) / max(0.25, float(poll_interval_s))) + 2)
+        last_code = 0
+        last_doc: dict[str, Any] = {}
+        reissued = False
+        for attempt in range(max_polls):
+            code, doc, _raw = self.installer_status(timeout=probe_timeout_s)
+            last_code, last_doc = code, doc
+            if code == 200:
+                return True, code, doc, True
+            now = clk()
+            if now >= deadline or attempt + 1 >= max_polls:
+                break
+            if not reissued and attempt >= max(2, max_polls // 2):
+                reissued = True
+                if wake_fn is not None:
+                    wake_fn()
+                self.open_target(INSTALLER_BUNDLE_TARGET, timeout=15.0)
+            if eff_scale > 0.0 and poll_interval_s > 0.0:
+                step = min(float(poll_interval_s) * eff_scale, max(0.0, deadline - clk()))
+                if step > 0.0:
+                    slp(step)
+        return False, last_code, last_doc, True
+
     def upload_ipa(
         self,
         ipa_path: Path,
@@ -743,26 +879,45 @@ class WaveDeviceClient:
             except Exception:
                 pass
 
-    def install_ipa(self, ipa_name: str, *, timeout: float = 90.0) -> tuple[int, str]:
+    def install_ipa(
+        self,
+        ipa_name: str,
+        *,
+        timeout: float = 90.0,
+        busy_retries: int = INSTALLER_BUSY_RETRIES,
+        busy_delay_s: float = INSTALLER_BUSY_DELAY_S,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> tuple[int, str]:
         name_q = urllib.parse.quote(ipa_name, safe=".-_")
         url = f"http://{self.host}:{self.installer_port}/install?name={name_q}"
-        req = urllib.request.Request(url, data=b"", headers={"Connection": "close"}, method="POST")
-        try:
-            with self._opener.open(req, timeout=timeout) as resp:
-                return int(resp.status), resp.read().decode("utf-8", errors="replace").strip()
-        except urllib.error.HTTPError as exc:
+        code, body = 0, ""
+        retries = max(0, int(busy_retries))
+        for attempt in range(retries + 1):
+            req = urllib.request.Request(url, data=b"", headers={"Connection": "close"}, method="POST")
             try:
-                body = exc.read().decode("utf-8", errors="replace").strip()
-            except Exception:
-                body = ""
-            finally:
+                with self._opener.open(req, timeout=timeout) as resp:
+                    code = int(resp.status)
+                    body = resp.read().decode("utf-8", errors="replace").strip()
+            except urllib.error.HTTPError as exc:
+                code = int(exc.code)
                 try:
-                    exc.close()
+                    body = exc.read().decode("utf-8", errors="replace").strip()
                 except Exception:
-                    pass
-            return int(exc.code), body
-        except Exception as exc:
-            return 0, repr(exc)
+                    body = ""
+                finally:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+            except Exception as exc:
+                code = 0
+                body = repr(exc)
+            if code == 409 and attempt < retries:
+                if busy_delay_s > 0.0:
+                    sleep_fn(float(busy_delay_s))
+                continue
+            break
+        return code, body
 
 
 def analyze_wave_klog_metrics(klog_text: str) -> dict[str, Any]:
@@ -962,6 +1117,7 @@ def run_wave_session(
     candidates: list[dict[str, Any]],
     dwell_s: float = DEFAULT_DWELL_S,
     batch_label: str = DEFAULT_BATCH_LABEL,
+    force_reinstall: bool = False,
     settle_scale: float = 1.0,
     budget_deadline: float | None = None,
     zctl_health_fn: Callable[[str], Any] | None = None,
@@ -978,6 +1134,11 @@ def run_wave_session(
         client.configure_open_pacing(settle_scale=settle_scale, sleep_fn=sleep_fn, clock_fn=clock_fn)
 
     hid_keepalive_taps = 0
+    installer_reopens = 0
+    installed_bundles: set[str] = set()
+
+    def _budget_exceeded() -> bool:
+        return budget_deadline is not None and clock_fn() >= budget_deadline
 
     def _slp(sec: float) -> None:
         nonlocal hid_keepalive_taps
@@ -1008,27 +1169,202 @@ def run_wave_session(
         client.tap(HID_KEEPALIVE_TAP_XY[0], HID_KEEPALIVE_TAP_XY[1], scale=2, ms=20, timeout=12.0)
         hid_keepalive_taps += 1
 
+    def _ensure_installer(*, force_reopen: bool = False, wake_before_reopen: bool = True) -> tuple[bool, int, dict[str, Any], bool]:
+        nonlocal installer_reopens
+        eff_wait_s = INSTALLER_READY_WAIT_S
+        if budget_deadline is not None:
+            eff_wait_s = min(eff_wait_s, max(0.0, budget_deadline - clock_fn()))
+        ready, st_http, st_doc, reopened = client.ensure_installer_ready(
+            probe_timeout_s=INSTALLER_PROBE_TIMEOUT_S,
+            wait_timeout_s=eff_wait_s,
+            poll_interval_s=INSTALLER_READY_POLL_S,
+            force_reopen=force_reopen,
+            settle_scale=settle_scale,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            wake_fn=(lambda: _wake_and_keepalive(480)) if wake_before_reopen else None,
+        )
+        if reopened:
+            installer_reopens += 1
+        installed_bundles.update(extract_installed_bundles(st_doc))
+        return ready, st_http, st_doc, reopened
+
     _wake_and_keepalive(480)
     client.open_target("unlock", timeout=15.0)
     _slp(1.2)
 
-    # Ensure ZizhanInstaller :8088 HTTP server is active
-    client.open_target("bundle:com.zizhan.installer", timeout=15.0)
-    _slp(2.5)
+    # Phase 1: Bring ZizhanInstaller to foreground and install ALL candidates continuously
+    # before switching to any third-party app (prevents RunningBoard from suspending :8088).
+    _ensure_installer(force_reopen=True, wake_before_reopen=False)
 
+    phase1_records: list[dict[str, Any]] = []
+    phase1_installed_ok = 0
+    phase1_skipped_already_installed = 0
+
+    for idx, cand in enumerate(candidates, start=1):
+        ipa_path = Path(str(cand["path"]))
+        bid = str(cand.get("bundle_id") or "")
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(cand.get("name") or ipa_path.stem)).strip("-") or f"app-{idx}"
+
+        if _budget_exceeded():
+            phase1_records.append(
+                {
+                    "idx": idx,
+                    "cand": cand,
+                    "ipa_path": ipa_path,
+                    "bid": bid,
+                    "slug": slug,
+                    "k0_install": 0,
+                    "up_http": 0,
+                    "inst_http": 0,
+                    "install_ok": False,
+                    "already_installed": False,
+                    "installer_reopened": False,
+                    "skipped_budget": True,
+                }
+            )
+            continue
+
+        # Probe :8088 readiness before each candidate; reopen ZizhanInstaller if suspended.
+        ready, _st_http, _st_doc, reopened = _ensure_installer(force_reopen=False, wake_before_reopen=True)
+
+        # Optional already-installed fast-skip when :8088 /status reports the bundle as installed.
+        if not force_reinstall and bid and bid in installed_bundles:
+            _wake_and_keepalive(480)
+            phase1_installed_ok += 1
+            phase1_skipped_already_installed += 1
+            phase1_records.append(
+                {
+                    "idx": idx,
+                    "cand": cand,
+                    "ipa_path": ipa_path,
+                    "bid": bid,
+                    "slug": slug,
+                    "k0_install": 0,
+                    "up_http": 0,
+                    "inst_http": 0,
+                    "install_ok": True,
+                    "already_installed": True,
+                    "installer_reopened": reopened,
+                    "skipped_budget": False,
+                }
+            )
+            continue
+
+        # Anti-auto-lock guard immediately BEFORE :8088 upload/install (<= 20s idle protection).
+        _wake_and_keepalive(480)
+        k0 = client.get_klog_cursor()
+        upload_wake_t = [clock_fn()]
+
+        def _upload_progress_wake() -> None:
+            now = clock_fn()
+            if (now - upload_wake_t[0]) >= AUTO_LOCK_WAKE_INTERVAL_S:
+                _wake_and_keepalive(480)
+                upload_wake_t[0] = clock_fn()
+
+        up_http, up_body = (0, "installer_not_ready")
+        if ready:
+            up_http, up_body = client.upload_ipa(ipa_path, timeout=120.0, progress_cb=_upload_progress_wake)
+        if up_http == 0 and (ready or not reopened) and not _budget_exceeded():
+            ready_retry, _st2_http, _st2_doc, reopened_retry = _ensure_installer(
+                force_reopen=True,
+                wake_before_reopen=True,
+            )
+            reopened = reopened or reopened_retry
+            if ready_retry:
+                _wake_and_keepalive(480)
+                up_http, up_body = client.upload_ipa(ipa_path, timeout=120.0, progress_cb=_upload_progress_wake)
+
+        inst_http, inst_body = (0, "")
+        if up_http == 200:
+            _wake_and_keepalive(480)
+            busy_delay = INSTALLER_BUSY_DELAY_S * max(0.0, float(settle_scale))
+            inst_http, inst_body = client.install_ipa(
+                ipa_path.name,
+                timeout=90.0,
+                busy_retries=INSTALLER_BUSY_RETRIES,
+                busy_delay_s=busy_delay,
+                sleep_fn=sleep_fn,
+            )
+            if inst_http == 0 and not _budget_exceeded():
+                ready_inst, _st3_http, _st3_doc, reopened_inst = _ensure_installer(
+                    force_reopen=True,
+                    wake_before_reopen=True,
+                )
+                reopened = reopened or reopened_inst
+                if ready_inst:
+                    _wake_and_keepalive(480)
+                    inst_http, inst_body = client.install_ipa(
+                        ipa_path.name,
+                        timeout=90.0,
+                        busy_retries=INSTALLER_BUSY_RETRIES,
+                        busy_delay_s=busy_delay,
+                        sleep_fn=sleep_fn,
+                    )
+            _slp(1.0)
+        # Anti-auto-lock guard AFTER :8088 install so :8088 / :8089 stay online.
+        _wake_and_keepalive(480)
+
+        k_inst, _ = client.fetch_klog(k0, max_bytes=512 * 1024, timeout=20.0)
+        install_ok = (
+            up_http == 200
+            and inst_http == 200
+            and (f"INSTALL bundle={bid} ok=1" in k_inst or "ok=1" in k_inst or f"INSTALLED:{bid}" in inst_body)
+        )
+        if install_ok:
+            phase1_installed_ok += 1
+            if bid:
+                installed_bundles.add(bid)
+
+        phase1_records.append(
+            {
+                "idx": idx,
+                "cand": cand,
+                "ipa_path": ipa_path,
+                "bid": bid,
+                "slug": slug,
+                "k0_install": k0,
+                "up_http": up_http,
+                "inst_http": inst_http,
+                "install_ok": install_ok,
+                "already_installed": False,
+                "installer_reopened": reopened,
+                "skipped_budget": False,
+            }
+        )
+
+    # Phase 2: Sequentially cold-launch all installed apps, capture first & secondary shots,
+    # and run per-app crash attribution.
     app_results: list[dict[str, Any]] = []
     all_shots: list[dict[str, Any]] = []
 
-    for idx, cand in enumerate(candidates, start=1):
-        if budget_deadline is not None and clock_fn() >= budget_deadline:
+    for rec in phase1_records:
+        idx = int(rec["idx"])
+        cand = rec["cand"]
+        ipa_path = rec["ipa_path"]
+        bid = str(rec["bid"])
+        slug = str(rec["slug"])
+        up_http = int(rec["up_http"])
+        inst_http = int(rec["inst_http"])
+        install_ok = bool(rec["install_ok"])
+        already_installed = bool(rec["already_installed"])
+        reopened = bool(rec["installer_reopened"])
+
+        if rec["skipped_budget"]:
             app_results.append(
                 {
                     "name": cand.get("name"),
-                    "bundle_id": cand.get("bundle_id"),
+                    "bundle_id": bid,
                     "version": cand.get("version"),
                     "category": cand.get("category"),
                     "tech_stack": cand.get("tech_stack"),
+                    "ipa_filename": ipa_path.name,
+                    "upload_http": 0,
+                    "install_http": 0,
+                    "open_http": 0,
                     "install_ok": False,
+                    "already_installed": False,
+                    "installer_reopened": False,
                     "first_shot_ok": False,
                     "secondary_shot_ok": False,
                     "nonblack_rate": 0.0,
@@ -1040,55 +1376,78 @@ def run_wave_session(
             )
             continue
 
-        # Anti-auto-lock guard BEFORE :8088 upload/install (10+ IPAs exceed 120s iPadOS idle timer)
+        if not install_ok or not bid:
+            k_fail, _ = client.fetch_klog(int(rec["k0_install"]), max_bytes=512 * 1024, timeout=20.0)
+            raw_fail_crashes = triage_mod.parse_log_crashes(k_fail, source_name=f"app-{slug}")
+            triage_fail = triage_mod.triage_records(raw_fail_crashes, triage_mod.AdaptiveSymbolizer())
+            blocking = int(triage_fail.get("blocking_crash_count", 0))
+            app_results.append(
+                {
+                    "name": cand.get("name"),
+                    "bundle_id": bid,
+                    "version": cand.get("version"),
+                    "category": cand.get("category"),
+                    "tech_stack": cand.get("tech_stack"),
+                    "ipa_filename": ipa_path.name,
+                    "upload_http": up_http,
+                    "install_http": inst_http,
+                    "open_http": 0,
+                    "install_ok": False,
+                    "already_installed": False,
+                    "installer_reopened": reopened,
+                    "first_shot_ok": False,
+                    "secondary_shot_ok": False,
+                    "nonblack_rate": 0.0,
+                    "blocking_crashes": blocking,
+                    "recommended_status": "FAIL_INSTALL",
+                    "note": f":8088 安装失败 (upload={up_http}, install={inst_http})",
+                    "ok": False,
+                }
+            )
+            continue
+
+        if _budget_exceeded():
+            app_results.append(
+                {
+                    "name": cand.get("name"),
+                    "bundle_id": bid,
+                    "version": cand.get("version"),
+                    "category": cand.get("category"),
+                    "tech_stack": cand.get("tech_stack"),
+                    "ipa_filename": ipa_path.name,
+                    "upload_http": up_http,
+                    "install_http": inst_http,
+                    "open_http": 0,
+                    "install_ok": True,
+                    "already_installed": already_installed,
+                    "installer_reopened": reopened,
+                    "first_shot_ok": False,
+                    "secondary_shot_ok": False,
+                    "nonblack_rate": 0.0,
+                    "blocking_crashes": 0,
+                    "recommended_status": "SKIPPED_BUDGET",
+                    "note": "阶段一安装完成，但阶段二冷启前预算耗尽提前安全回程",
+                    "ok": False,
+                }
+            )
+            continue
+
         _wake_and_keepalive(480)
-        ipa_path = Path(str(cand["path"]))
-        bid = str(cand.get("bundle_id") or "")
-        slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(cand.get("name") or ipa_path.stem)).strip("-") or f"app-{idx}"
+        k_launch0 = client.get_klog_cursor()
+        open_http = client.open_target(f"bundle:{bid}", timeout=15.0)
+        _slp(max(1.5, float(dwell_s)))
+        sh_first = client.capture_shot(shots_dir / f"{idx:02d}-{slug}-first.png", timeout=25.0)
+        all_shots.append(sh_first)
 
-        k0 = client.get_klog_cursor()
-        upload_wake_t = [clock_fn()]
+        # Secondary page interaction: tap middle-bottom / swipe to exercise secondary view rendering
+        client.tap(540, 860, scale=2, ms=55, timeout=12.0)
+        _slp(1.2)
+        client.swipe(540, 720, 540, 280, scale=2, ms=180, timeout=12.0)
+        _slp(1.2)
+        sh_second = client.capture_shot(shots_dir / f"{idx:02d}-{slug}-secondary.png", timeout=25.0)
+        all_shots.append(sh_second)
 
-        def _upload_progress_wake() -> None:
-            now = clock_fn()
-            if (now - upload_wake_t[0]) >= AUTO_LOCK_WAKE_INTERVAL_S:
-                _wake_and_keepalive(480)
-                upload_wake_t[0] = clock_fn()
-
-        up_http, up_body = client.upload_ipa(ipa_path, timeout=120.0, progress_cb=_upload_progress_wake)
-        inst_http, inst_body = (0, "")
-        if up_http == 200:
-            _wake_and_keepalive(480)
-            inst_http, inst_body = client.install_ipa(ipa_path.name, timeout=90.0)
-            _slp(1.5)
-        # Anti-auto-lock guard AFTER :8088 install so cold-launch & :8089 stay online
-        _wake_and_keepalive(480)
-
-        k_inst, _ = client.fetch_klog(k0, max_bytes=512 * 1024, timeout=20.0)
-        install_ok = (
-            up_http == 200
-            and inst_http == 200
-            and (f"INSTALL bundle={bid} ok=1" in k_inst or "ok=1" in k_inst or f"INSTALLED:{bid}" in inst_body)
-        )
-
-        sh_first: dict[str, Any] = {"name": f"{idx:02d}-{slug}-first.png", "ok": False}
-        sh_second: dict[str, Any] = {"name": f"{idx:02d}-{slug}-secondary.png", "ok": False}
-        open_http = 0
-        if install_ok and bid:
-            open_http = client.open_target(f"bundle:{bid}", timeout=15.0)
-            _slp(max(1.5, float(dwell_s)))
-            sh_first = client.capture_shot(shots_dir / f"{idx:02d}-{slug}-first.png", timeout=25.0)
-            all_shots.append(sh_first)
-
-            # Secondary page interaction: tap middle-bottom / swipe to exercise secondary view rendering
-            client.tap(540, 860, scale=2, ms=55, timeout=12.0)
-            _slp(1.2)
-            client.swipe(540, 720, 540, 280, scale=2, ms=180, timeout=12.0)
-            _slp(1.2)
-            sh_second = client.capture_shot(shots_dir / f"{idx:02d}-{slug}-secondary.png", timeout=25.0)
-            all_shots.append(sh_second)
-
-        k_app, _ = client.fetch_klog(k0, max_bytes=1024 * 1024, timeout=20.0)
+        k_app, _ = client.fetch_klog(k_launch0, max_bytes=1024 * 1024, timeout=20.0)
         raw_crashes = triage_mod.parse_log_crashes(k_app, source_name=f"app-{slug}")
         triage_app = triage_mod.triage_records(raw_crashes, triage_mod.AdaptiveSymbolizer())
         blocking = int(triage_app.get("blocking_crash_count", 0))
@@ -1097,21 +1456,21 @@ def run_wave_session(
         second_ok = bool(sh_second.get("ok"))
         nonblack_rate = round(((1 if first_ok else 0) + (1 if second_ok else 0)) / 2.0, 2)
 
-        if not install_ok:
-            rec_status = "FAIL_INSTALL"
-            note = f":8088 安装失败 (upload={up_http}, install={inst_http})"
-            app_ok = False
-        elif blocking > 0:
+        if blocking > 0:
             rec_status = "FAIL_CRASH"
             note = f"冷启/二级页触发 {blocking} 次崩溃"
             app_ok = False
         elif first_ok and second_ok:
             rec_status = "DEVICE_RENDER_PASS"
-            note = f":8088 直装 ok=1，冷启首屏与二级页面非黑渲染 PASS (0 崩溃)"
+            if already_installed:
+                note = "已安装快跳，冷启首屏与二级页面非黑渲染 PASS (0 崩溃)"
+            else:
+                note = ":8088 直装 ok=1，冷启首屏与二级页面非黑渲染 PASS (0 崩溃)"
             app_ok = True
         else:
             rec_status = "WARN_BLACK_OR_FROZEN"
-            note = f"直装 ok=1 但存在黑屏截图 (first={int(first_ok)}, secondary={int(second_ok)})"
+            prefix = "已安装快跳" if already_installed else "直装 ok=1"
+            note = f"{prefix} 但存在黑屏截图 (first={int(first_ok)}, secondary={int(second_ok)})"
             app_ok = False
 
         app_results.append(
@@ -1126,6 +1485,8 @@ def run_wave_session(
                 "install_http": inst_http,
                 "open_http": open_http,
                 "install_ok": install_ok,
+                "already_installed": already_installed,
+                "installer_reopened": reopened,
                 "first_shot_ok": first_ok,
                 "secondary_shot_ok": second_ok,
                 "nonblack_rate": nonblack_rate,
@@ -1179,6 +1540,9 @@ def run_wave_session(
         "schema": "zizhan-wave-ipa-batch-sideload-v1",
         "apps": app_results,
         "hid_keepalive_taps": hid_keepalive_taps,
+        "installer_reopens": installer_reopens,
+        "phase1_installed_ok": phase1_installed_ok,
+        "phase1_skipped_already_installed": phase1_skipped_already_installed,
         "matrix_export": matrix_export,
         "shots": all_shots,
         "health": health_text,
@@ -1303,6 +1667,11 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--max-apps", type=int, default=0, help="Optional cap on number of apps to process (0 = all)")
     ap.add_argument("--dwell-s", type=float, default=DEFAULT_DWELL_S, help="Cold launch dwell seconds per app")
     ap.add_argument("--batch-label", default=DEFAULT_BATCH_LABEL, help="Batch label for matrix_export.json")
+    ap.add_argument(
+        "--force-reinstall",
+        action="store_true",
+        help="Force re-upload and re-install even if :8088 /status reports the bundle as installed",
+    )
     ap.add_argument("--boot-via", choices=("usb-attach", "boot-sh", "esp-boot"), default=_resolve_boot_via_default())
     ap.add_argument("--return-via", choices=("fastboot", "reboot-android"), default=None)
     ap.add_argument("--boot-sh", default=str(REPO_ROOT / "tools/zizhan/mac/boot.sh"))
@@ -1568,6 +1937,7 @@ def run_wave_main(
             candidates=checked,
             dwell_s=float(args.dwell_s),
             batch_label=str(args.batch_label),
+            force_reinstall=bool(args.force_reinstall),
             settle_scale=float(args.settle_scale),
             budget_deadline=budget_deadline,
             zctl_health_fn=zctl_health_fn or _default_zctl_health,

@@ -1044,6 +1044,154 @@ def main() -> None:
             )
             assert cd_lock_cleared["safe_for_fastboot_without_replug"] is True, cd_lock_cleared
             assert cd_lock_cleared["physical_replug_evidence_source"] == "explicit_replug_marker", cd_lock_cleared
+
+            # Bounded Single-Shot Autonomous Self-Heal Gate (`.zizhan-self-heal-once.json`)
+            sh_root = root / "bounded-self-heal-once"
+            (sh_root / "logs").mkdir(parents=True, exist_ok=True)
+            (sh_root / "work").mkdir(parents=True, exist_ok=True)
+            t2 = 1800200000.0
+            nf1_mtime = t2 - 4200.0
+
+            sh_pass = sh_root / "logs/usb-attach-01-pass.json"
+            sh_pass.write_text(json.dumps({"status": "PASS", "reason": "READY", "entered": True}), encoding="utf-8")
+            os.utime(sh_pass, (t2 - 20000.0, t2 - 20000.0))
+
+            sh_nf1 = sh_root / "logs/usb-attach-02-nf1-high-uptime.json"
+            sh_nf1.write_text(json.dumps(doc_9a5), encoding="utf-8")
+            os.utime(sh_nf1, (nf1_mtime, nf1_mtime))
+
+            # 1) Single high-uptime NO_FASTBOOT WITHOUT .zizhan-self-heal-once.json MUST remain physical_replug_required
+            cd_sh_bare = lr_mod.assess_usb_cooldown(
+                sh_root,
+                now_ts=t2,
+                android_uptime_s=2600.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_sh_bare["consecutive_no_fastboot_count"] == 1, cd_sh_bare
+            assert cd_sh_bare["physical_replug_required"] is True, cd_sh_bare
+            assert cd_sh_bare["safe_for_fastboot_without_replug"] is False, cd_sh_bare
+            assert cd_sh_bare["recommended_action"] == "physical_replug_required", cd_sh_bare
+
+            # 1b) Stale marker (healed_at_epoch <= nf1_mtime + 1.0) or unverified marker MUST be rejected
+            sh_marker = sh_root / "work/.zizhan-self-heal-once.json"
+            sh_marker.write_text(
+                json.dumps(
+                    {
+                        "schema": "zizhan-self-heal-once-v1",
+                        "healed_at_epoch": nf1_mtime + 0.5,
+                        "forced_usb_reset_and_reboot": True,
+                        "post_reboot_verified": True,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cd_sh_stale = lr_mod.assess_usb_cooldown(
+                sh_root,
+                now_ts=t2,
+                android_uptime_s=2600.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_sh_stale["physical_replug_required"] is True, cd_sh_stale
+            assert cd_sh_stale["recommended_action"] == "physical_replug_required", cd_sh_stale
+
+            # 2) Valid .zizhan-self-heal-once.json (healed_at_epoch > nf1_mtime + 1.0) at short uptime (300s)
+            #    clears physical_replug_required via autonomous_self_heal_once but STILL enforces cooldown (action="wait")
+            sh_marker.write_text(
+                json.dumps(
+                    {
+                        "schema": "zizhan-self-heal-once-v1",
+                        "healed_at_epoch": nf1_mtime + 1200.0,
+                        "target_no_fastboot_mtime": nf1_mtime,
+                        "forced_usb_reset_and_reboot": True,
+                        "post_reboot_verified": True,
+                        "cc_edge_triggered": False,
+                        "cc_connection_delta": 0,
+                        "recommended_cooldown_s": 2520,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cd_sh_short = lr_mod.assess_usb_cooldown(
+                sh_root,
+                now_ts=nf1_mtime + 1500.0,
+                android_uptime_s=300.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_sh_short["consecutive_no_fastboot_count"] == 1, cd_sh_short
+            assert cd_sh_short["physical_replug_required"] is False, cd_sh_short
+            assert cd_sh_short["physical_replug_evidenced"] is True, cd_sh_short
+            assert cd_sh_short["physical_replug_evidence_source"] == "autonomous_self_heal_once", cd_sh_short
+            assert cd_sh_short["safe_for_fastboot_without_replug"] is False, cd_sh_short
+            assert cd_sh_short["recommended_action"] == "wait", cd_sh_short
+            assert cd_sh_short["recommended_wait_s"] >= 2100.0, cd_sh_short
+
+            # 3) Valid .zizhan-self-heal-once.json + full cooldown (android_uptime_s=2600, now - nf >= 3600, wired ADB)
+            #    returns safe=True with physical_replug_evidence_source="autonomous_self_heal_once"
+            cd_sh_ready = lr_mod.assess_usb_cooldown(
+                sh_root,
+                now_ts=t2,
+                android_uptime_s=2600.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_sh_ready["consecutive_no_fastboot_count"] == 1, cd_sh_ready
+            assert cd_sh_ready["physical_replug_required"] is False, cd_sh_ready
+            assert cd_sh_ready["physical_replug_evidenced"] is True, cd_sh_ready
+            assert cd_sh_ready["physical_replug_evidence_source"] == "autonomous_self_heal_once", cd_sh_ready
+            assert cd_sh_ready["safe_for_fastboot_without_replug"] is True, cd_sh_ready
+            assert cd_sh_ready["recommended_action"] == "ready", cd_sh_ready
+
+            # 3b) Explicit NEEDS_PHYSICAL_REPLUG in .device-wave.lock MUST NOT be bypassed by .zizhan-self-heal-once.json
+            sh_lock = sh_root / "work/.device-wave.lock"
+            sh_lock.write_text("PARKED_STOCK_ANDROID_NEEDS_PHYSICAL_REPLUG_AFTER_SELF_HEAL_EXHAUSTED\n", encoding="utf-8")
+            os.utime(sh_lock, (t2 - 500.0, t2 - 500.0))
+            cd_sh_lock = lr_mod.assess_usb_cooldown(
+                sh_root,
+                now_ts=t2,
+                android_uptime_s=2600.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_sh_lock["safe_for_fastboot_without_replug"] is False, cd_sh_lock
+            assert cd_sh_lock["physical_replug_required"] is True, cd_sh_lock
+            assert cd_sh_lock["recommended_action"] == "physical_replug_required", cd_sh_lock
+            sh_lock.unlink()
+
+            # 4) 2nd consecutive NO_FASTBOOT (count == 2) MUST strictly reject even a freshly refreshed self-heal marker
+            nf2_mtime = t2 + 100.0
+            sh_nf2 = sh_root / "logs/usb-attach-03-nf2.json"
+            sh_nf2.write_text(json.dumps(doc_9a5), encoding="utf-8")
+            os.utime(sh_nf2, (nf2_mtime, nf2_mtime))
+            sh_marker.write_text(
+                json.dumps(
+                    {
+                        "schema": "zizhan-self-heal-once-v1",
+                        "healed_at_epoch": nf2_mtime + 1200.0,
+                        "target_no_fastboot_mtime": nf2_mtime,
+                        "forced_usb_reset_and_reboot": True,
+                        "post_reboot_verified": True,
+                        "cc_edge_triggered": True,
+                        "cc_connection_delta": 2,
+                        "recommended_cooldown_s": 2520,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cd_sh_second = lr_mod.assess_usb_cooldown(
+                sh_root,
+                now_ts=nf2_mtime + 4200.0,
+                android_uptime_s=2800.0,
+                wired_adb_present=True,
+                ioaccessory_probe=_make_dual_ioacc(808, 1226, ["Port-USB-C@5", "Port-USB-C@6"]),
+            )
+            assert cd_sh_second["consecutive_no_fastboot_count"] == 2, cd_sh_second
+            assert cd_sh_second["safe_for_fastboot_without_replug"] is False, cd_sh_second
+            assert cd_sh_second["physical_replug_required"] is True, cd_sh_second
+            assert cd_sh_second["physical_replug_evidenced"] is False, cd_sh_second
+            assert cd_sh_second["recommended_action"] == "physical_replug_required", cd_sh_second
     finally:
         srv.shutdown()
         srv.server_close()

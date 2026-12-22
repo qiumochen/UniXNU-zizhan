@@ -482,7 +482,8 @@ class ZeroCooldownQueueTests(unittest.TestCase):
                     )
                 self.assertEqual(rc_lag, 0)
                 self.assertEqual(waves_run, ["run-wave-photos-edit.py", "run-wave-cc30-stress.py"])
-                self.assertEqual(lan_calls["post_step1"], 3)
+                # 3 post-step1 polls (2 transient fails + 1 ok) + 1 pre-step2 thermal/battery gate check = 4
+                self.assertEqual(lan_calls["post_step1"], 4)
                 qsum_lag = json.loads((out_root_lag / "queue-summary.json").read_text(encoding="utf-8"))
                 self.assertEqual(qsum_lag["steps"][0]["post_android_status"]["poll_attempts"], 3)
                 self.assertFalse(lock_file.exists())

@@ -905,6 +905,73 @@ class M4BootBRolloutTests(unittest.TestCase):
             self.assertLess(doc["esp_stage"]["usb_payload_b64_bytes"], 200)
             self.assertTrue((out / "rehearsal-receipt.json").is_file())
 
+    def test_10_enter_fastbootd_survives_menu_and_boot_getvar_timeouts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rollout-t10-") as td:
+            out = Path(td) / "fl-timeout-retry"
+            rec_path = out / "rehearsal-receipt.json"
+            self._write_valid_receipt(rec_path)
+            flashed = False
+            is_userspace_calls = 0
+            now = [100.0]
+
+            def fake_clock() -> float:
+                return now[0]
+
+            def fake_sleep(dt: float) -> None:
+                now[0] += dt
+
+            def fake_run_slow_fastbootd(cmd, *, timeout=120.0, env=None):
+                nonlocal flashed, is_userspace_calls
+                joined = " ".join(cmd)
+                if "boot_b" in joined and "sha256sum" in joined:
+                    h = self.candidate_sha if flashed else self.m3_sha
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{h}  -\n", stderr="")
+                if "boot_a" in joined and "sha256sum" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{self.boot_a_sha}  -\n", stderr="")
+                if "recovery_b" in joined and "sha256sum" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=f"{self.recovery_b_sha}  -\n", stderr="")
+                if cmd[0] == "adb" and cmd[1] == "devices":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="List of devices attached\nDEV0001\tdevice\n", stderr="")
+                if "reboot" in cmd and "fastboot" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                if "getvar" in cmd and "is-userspace" in cmd:
+                    is_userspace_calls += 1
+                    # Simulate 7 x 4s `< waiting for any device >` timeouts (~28s boot_b menu + recovery_b init)
+                    if is_userspace_calls <= 7:
+                        now[0] += float(timeout)
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="is-userspace: yes\n")
+                if "getvar" in cmd and "product" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="product: zizhan\n")
+                if "getvar" in cmd and "current-slot" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="current-slot: b\n")
+                if cmd[0] == "fastboot" and cmd[1] == "flash":
+                    flashed = True
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="Finished.\n")
+                if cmd[0] == "fastboot" and cmd[1] in ("set_active", "reboot"):
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="OKAY\n")
+                if "wait-android.py" in joined:
+                    return subprocess.CompletedProcess(cmd, 0, stdout="ANDROID_ONLINE\n", stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            rc, stdout, err = self._run_cli(
+                [
+                    "flash-fastbootd", *self._common_args(),
+                    "--out", str(out),
+                    "--rehearsal-receipt", str(rec_path),
+                    "--authorize-boot-b-flash",
+                ],
+                run_cmd=fake_run_slow_fastbootd,
+                clock=fake_clock,
+                sleep=fake_sleep,
+                env={},
+            )
+            self.assertEqual(rc, 0, err)
+            doc = json.loads(stdout)
+            self.assertEqual(doc["status"], "PASS")
+            self.assertEqual(doc["fastbootd"]["poll_attempts"], 8)
+            self.assertTrue(doc["boot_b_readback_verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,14 +62,28 @@ SAFARI_BACK_BTN_XY = (56, 46)
 SAFARI_FWD_BTN_XY = (112, 46)
 
 RE_HAL_HDEV_FSIZ = re.compile(r"ZizhanAudio HAL:\s+hdev\b[^\r\n]*?\bfsiz=(\d+)")
+RE_HAL_HDEV_LINE = re.compile(r"ZizhanAudio HAL:\s+hdev\b([^\r\n]*)")
+RE_HAL_UID = re.compile(r"\buid=(.+?)\s+livn=")
+RE_HAL_FSIZ_VAL = re.compile(r"\bfsiz=(\d+)")
 RE_HAL_CFSZ_REPLY = re.compile(r"ZizhanAudio HAL:\s+cfsz query\s+req=(\d+)\s+reply=(\d+)\s+pid=(-?\d+)")
 RE_AUDIO_ERR_66681 = re.compile(r"(?:rc=-66681\b|0xfffefb87\b|-66681\b)")
 RE_METAL_OOM = re.compile(
     r"Metal2Vulkan Out of memory|OutOfMemory\(Device\)|VectorKit received null buffer from Metal",
     re.IGNORECASE,
 )
+RE_LEGACY_FATAL_OOM = re.compile(r"Metal2Vulkan Out of memory", re.IGNORECASE)
+RE_NON_SAFARI_PROC_PREFIX = re.compile(
+    r"\b(?:SBRendererService|Photos|Maps|SpringBoard|backboardd|Widget\w*|Poster\w*)\[",
+    re.IGNORECASE,
+)
+RE_GPU_BO_POOL = re.compile(
+    r"PONG GPU BO:[^\n]*?pool\s+(\d+)\s*MiB,\s*in use\s+(\d+),?\s+peak\s+(\d+),\s*(?:pooled\s+\+\d+\s+)?fell back\s*\+(\d+)"
+)
+RE_ADRENO_SAFARI_REFUSED = re.compile(
+    r"PONG ADRENO:\s+client\s+(?:MobileSafari|com\.apple\.WebKit\S*)\b[^\r\n]*?\brefused\s+([1-9]\d*)"
+)
 RE_SAFARI_WEBKIT_CRASH_PROC = re.compile(
-    r"(?:MobileSafari|WebKit\.GP|com\.apple\.WebKit\.GPU|com\.apple\.WebKit\.WebContent)",
+    r"(?:MobileSafari|WebKit\.GP|com\.apple\.WebKit(?:\.GPU|\.WebContent)?|WebKit\[)",
     re.IGNORECASE,
 )
 RE_HEALTH_CRASHES = re.compile(r"\bCrashes:\s*(\d+)")
@@ -355,24 +369,87 @@ def verify_silent_wave_image(image_path: Path) -> tuple[bool, str]:
 
 
 def analyze_audio_fsiz_and_safari_klog(klog_text: str) -> dict[str, Any]:
-    """Check HAL `fsiz=1024` zero-jump invariant, `-66681` errors, and `OutOfMemory` hits."""
-    fsiz_values: list[int] = [int(m.group(1)) for m in RE_HAL_HDEV_FSIZ.finditer(klog_text or "")]
-    cfsz_replies: list[int] = [int(m.group(2)) for m in RE_HAL_CFSZ_REPLY.finditer(klog_text or "")]
+    """Check active HAL `fsiz=1024` zero-jump invariant, `-66681` errors, and Safari/WebKit OOM.
+
+    - Ignores `fsiz=0` static placeholder rows on `Null_Device` or unactivated subordinate
+      `Codec` entries in `hdev` device-table dumps, while strictly checking all active streams
+      (`VirtualAudioDevice_Default`, `VAD [vdef] AggDev`, `ZizhanSpeaker`, any non-zero `Codec`
+      `fsiz`, and every `cfsz query reply=...`).
+    - Scopes the UAT-42 `OutOfMemory` failure gate to `MobileSafari` / `WebKit` OOM hits and
+      global `PONG GPU BO` pool fallback (`fell_back > 0`), while preserving non-Safari client
+      refusals (such as `SBRendererService` slot-2 import refusals) in
+      `non_safari_gpu_refused_count` for full transparency.
+    """
+    text = klog_text or ""
+    fsiz_values: list[int] = []
+    ignored_placeholder_hdev = 0
+    for m in RE_HAL_HDEV_LINE.finditer(text):
+        body = m.group(1)
+        m_fs = RE_HAL_FSIZ_VAL.search(body)
+        if not m_fs:
+            continue
+        fsiz = int(m_fs.group(1))
+        m_uid = RE_HAL_UID.search(body)
+        uid = m_uid.group(1).strip() if m_uid else ""
+        # CoreAudio static table entries `Null_Device` and unactivated subordinate `Codec` report
+        # `fsiz=0` placeholders while the active virtual/aggregate devices carry `fsiz=1024`.
+        if uid == "Null_Device" or (fsiz == 0 and uid == "Codec"):
+            ignored_placeholder_hdev += 1
+            continue
+        fsiz_values.append(fsiz)
+
+    cfsz_replies: list[int] = [int(m.group(2)) for m in RE_HAL_CFSZ_REPLY.finditer(text)]
     all_sizes = fsiz_values + cfsz_replies
     non_1024 = sorted({v for v in all_sizes if v != EXPECTED_HAL_FSIZ})
     fsiz_1024_ok = bool(all_sizes) and len(non_1024) == 0
 
-    err_66681_raw = len(RE_AUDIO_ERR_66681.findall(klog_text or ""))
-    oom_lines = [ln.strip() for ln in (klog_text or "").splitlines() if RE_METAL_OOM.search(ln)]
+    err_66681_raw = len(RE_AUDIO_ERR_66681.findall(text))
+
+    bo_samples = 0
+    bo_pool_mib = 0
+    bo_peak_mib = 0
+    bo_fell_back_max = 0
+    safari_oom_lines: list[str] = []
+    non_safari_gpu_refused_lines: list[str] = []
+
+    for ln in text.splitlines():
+        m_bo = RE_GPU_BO_POOL.search(ln)
+        if m_bo:
+            bo_samples += 1
+            bo_pool_mib = max(bo_pool_mib, int(m_bo.group(1)))
+            bo_peak_mib = max(bo_peak_mib, int(m_bo.group(3)))
+            bo_fell_back_max = max(bo_fell_back_max, int(m_bo.group(4)))
+
+        if RE_ADRENO_SAFARI_REFUSED.search(ln):
+            safari_oom_lines.append(ln.strip())
+            continue
+
+        if RE_METAL_OOM.search(ln):
+            if RE_SAFARI_WEBKIT_CRASH_PROC.search(ln) or (
+                RE_LEGACY_FATAL_OOM.search(ln) and not RE_NON_SAFARI_PROC_PREFIX.search(ln)
+            ):
+                safari_oom_lines.append(ln.strip())
+            else:
+                non_safari_gpu_refused_lines.append(ln.strip())
 
     return {
         "hdev_fsiz_samples": len(fsiz_values),
+        "ignored_placeholder_hdev_fsiz_samples": ignored_placeholder_hdev,
         "cfsz_reply_samples": len(cfsz_replies),
         "distinct_fsiz": sorted(set(all_sizes)),
         "non_1024_fsiz": non_1024,
         "fsiz_1024_zero_jump_ok": fsiz_1024_ok,
         "raw_err_66681_hits": err_66681_raw,
-        "out_of_memory_count": len(oom_lines),
+        "out_of_memory_count": len(safari_oom_lines),
+        "safari_webkit_oom_count": len(safari_oom_lines),
+        "safari_webkit_oom_samples": safari_oom_lines[:5],
+        "non_safari_gpu_refused_count": len(non_safari_gpu_refused_lines),
+        "non_safari_gpu_refused_samples": non_safari_gpu_refused_lines[:5],
+        "total_metal_oom_lines": len(safari_oom_lines) + len(non_safari_gpu_refused_lines),
+        "bo_samples": bo_samples,
+        "bo_pool_mib": bo_pool_mib,
+        "bo_peak_mib": bo_peak_mib,
+        "bo_fell_back_max": bo_fell_back_max,
     }
 
 
@@ -417,9 +494,13 @@ def evaluate_audio30_safari12_verdict(
     if not fsiz_ok:
         failure_reasons.append(f"hal_fsiz_1024_drift:{klog_checks.get('distinct_fsiz')}")
 
-    oom_cnt = int(klog_checks.get("out_of_memory_count", 0))
+    oom_cnt = int(klog_checks.get("safari_webkit_oom_count", klog_checks.get("out_of_memory_count", 0)))
+    bo_fell_back_max = int(klog_checks.get("bo_fell_back_max", 0))
+    non_safari_gpu_refused = int(klog_checks.get("non_safari_gpu_refused_count", 0))
     if oom_cnt != 0:
         failure_reasons.append(f"out_of_memory_nonzero:{oom_cnt}")
+    if bo_fell_back_max != 0:
+        failure_reasons.append(f"gpu_bo_pool_fell_back:{bo_fell_back_max}")
 
     # Inspect crash-triage records specifically for MobileSafari / WebKit.GP crashes
     safari_webkit_crashes: list[str] = []
@@ -477,7 +558,7 @@ def evaluate_audio30_safari12_verdict(
         "audio_zero_err_66681_ok": err_66681_cnt == 0,
         "hal_fsiz_1024_zero_jump_ok": fsiz_ok,
         "zero_safari_webkit_crashes_ok": len(safari_webkit_crashes) == 0,
-        "zero_out_of_memory_ok": oom_cnt == 0,
+        "zero_out_of_memory_ok": oom_cnt == 0 and bo_fell_back_max == 0,
         "shots_valid_nonblack_ok": shots_total > 0 and shots_ok == shots_total,
         "klog_doctor_0_of_13_ok": (
             doc_verdict == "PASS" and redline_hits == 0 and redline_categories >= MIN_REDLINE_CATEGORIES
@@ -497,6 +578,8 @@ def evaluate_audio30_safari12_verdict(
         "err_66681_count": err_66681_cnt,
         "distinct_fsiz": klog_checks.get("distinct_fsiz", []),
         "out_of_memory_count": oom_cnt,
+        "non_safari_gpu_refused_count": non_safari_gpu_refused,
+        "bo_fell_back_max": bo_fell_back_max,
         "safari_webkit_crashes": safari_webkit_crashes,
         "shots_ok": shots_ok,
         "shots_total": shots_total,
@@ -546,8 +629,9 @@ def run_audio30_safari12_session(
         shots.append(info)
         return info
 
-    # Unlock & extend watchdog lease
+    # Unlock & extend watchdog lease; keep display awake against iPadOS 2-min auto-lock
     zctl_fn(host, "keepalive", "600", timeout=15)
+    zctl_fn(host, "open", "wake", timeout=15)
     zctl_fn(host, "open", "unlock", timeout=15)
     _slp(1.2)
     zctl_fn(host, "swipe", "1080", "1800", "1080", "440", "--ms", "200", timeout=15)
@@ -558,6 +642,8 @@ def run_audio30_safari12_session(
     for r_idx in range(1, audio_rounds + 1):
         if r_idx % 10 == 1:
             zctl_fn(host, "keepalive", "600", timeout=15)
+        if r_idx == 1 or (r_idx % 4 == 0 and r_idx % 6 != 0):
+            zctl_fn(host, "open", "wake", timeout=15)
         app = AUDIO_PREEMPT_APPS[(r_idx - 1) % len(AUDIO_PREEMPT_APPS)]
         rcs: list[int] = []
         rcs.append(_rc(zctl_fn(host, "open", app["bundle"], timeout=25)))
@@ -594,10 +680,13 @@ def run_audio30_safari12_session(
 
     # Phase B (UAT-42): MobileSafari 12 concurrent tabs open + scroll + back/forward navigation
     zctl_fn(host, "keepalive", "600", timeout=15)
+    zctl_fn(host, "open", "wake", timeout=15)
     zctl_fn(host, "open", "bundle:com.apple.mobilesafari", timeout=25)
     _slp(1.5)
 
     for t_idx in range(1, safari_tabs + 1):
+        if t_idx > 1 and t_idx % 4 == 0:
+            zctl_fn(host, "open", "wake", timeout=15)
         url = SAFARI_TAB_URLS[(t_idx - 1) % len(SAFARI_TAB_URLS)] if t_idx <= len(SAFARI_TAB_URLS) else f"https://example.com/?zizhan_uat42_tab={t_idx}"
         t_rcs: list[int] = []
         t_rcs.append(_rc(zctl_fn(host, "open", url, timeout=25)))

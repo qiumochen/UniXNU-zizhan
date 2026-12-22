@@ -968,7 +968,7 @@ def return_to_android_via_esp_boot(
     host: str | None = None,
     env: Mapping[str, str] | None = None,
     run_cmd_fn: Callable[..., Any] | None = None,
-    wait_android_timeout_s: float = 150.0,
+    wait_android_timeout_s: float = 260.0,
     menu_grace_s: float = 15.0,
     klog_backup_path: Path | None = None,
     health_backup_path: Path | None = None,

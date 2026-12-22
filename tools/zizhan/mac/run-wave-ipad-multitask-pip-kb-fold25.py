@@ -54,6 +54,8 @@ MIN_AUTORESET_S = 180
 MAX_AUTORESET_S = 3600
 RETURN_MARGIN_S = 85.0
 AUTO_LOCK_WAKE_INTERVAL_S = 25.0
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
 FOLD_POWER_REPEAT_MS = 900
 MIN_REDLINE_CATEGORIES = 13
 
@@ -569,12 +571,34 @@ class WaveDeviceClient:
         debugd_port: int = DEFAULT_DEBUGD_PORT,
         token: str = "",
         timeout: float = 15.0,
+        settle_scale: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.host = host
         self.debugd_port = int(debugd_port)
         self.token = token
         self.timeout = float(timeout)
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts: float | None = None
+        self._last_open_target: str = ""
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def configure_open_pacing(
+        self,
+        *,
+        settle_scale: float,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Configure pacing clock/sleep for single-slot `/api/open` anti-overwrite protection."""
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts = None
+        self._last_open_target = ""
 
     def debugd_request(
         self,
@@ -629,7 +653,19 @@ class WaveDeviceClient:
         return code
 
     def open_target(self, target: str, *, timeout: float = 15.0) -> int:
+        if self._open_settle_scale > 0.0 and self._last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if self._last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * self._open_settle_scale
+            elapsed = self._open_clock_fn() - self._last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                self._open_sleep_fn(req_gap - elapsed)
         code, _, _ = self.debugd_request("POST", "/api/open", {"target": target}, timeout=timeout)
+        self._last_open_ts = self._open_clock_fn()
+        self._last_open_target = str(target or "")
         return code
 
     def tap(self, x: int, y: int, *, scale: int = 2, ms: int = 55, panel: str = "inner", timeout: float = 12.0) -> int:
@@ -1369,6 +1405,9 @@ def run_wave_session(
 
     def _within_budget() -> bool:
         return budget_deadline is None or clock_fn() < budget_deadline
+
+    if hasattr(client, "configure_open_pacing"):
+        client.configure_open_pacing(settle_scale=settle_scale, sleep_fn=sleep_fn, clock_fn=clock_fn)
 
     client.keepalive(480, timeout=10.0)
     client.open_target("wake", timeout=15.0)

@@ -71,6 +71,9 @@ class _MockCamDevice:
         orient_lag_polls: int = 0,
         photos_ori1_black_first: bool = False,
         emit_auto_stop: bool = False,
+        segment_auto_stop_s: float | None = None,
+        segment_drifts_ms: list[float] | None = None,
+        clock_ref: list[float] | None = None,
     ) -> None:
         self.drift_ms = drift_ms
         self.tkhd_rot = tkhd_rot
@@ -81,6 +84,9 @@ class _MockCamDevice:
         self.orient_lag_polls = orient_lag_polls
         self.photos_ori1_black_first = photos_ori1_black_first
         self.emit_auto_stop = emit_auto_stop
+        self.segment_auto_stop_s = segment_auto_stop_s
+        self.segment_drifts_ms = list(segment_drifts_ms) if segment_drifts_ms is not None else None
+        self.clock_ref = clock_ref
         self.lock = threading.Lock()
         self.cur_ori = 4
         self.prev_ori = 4
@@ -88,9 +94,12 @@ class _MockCamDevice:
         self.in_video_mode = False
         self.recording = False
         self.auto_stopped = False
+        self.rec_seg_start_t = 0.0
+        self.seg_saved_count = 0
         self.mem_tick = 0
         self.video_shutter_taps = 0
         self.opened_targets: list[str] = []
+        self.opened_timestamps: list[tuple[str, float]] = []
         self.taps: list[tuple[int, int]] = []
         self.shot_count = 0
         self.ori1_photos_shots = 0
@@ -123,15 +132,36 @@ class _MockCamDevice:
                     with dev.lock:
                         dev.mem_tick += 1
                         used_mib = 510 + (dev.mem_tick * 15 if dev.mem_leak else (dev.mem_tick % 2))
-                        if dev.emit_auto_stop and dev.recording and not dev.auto_stopped and dev.mem_tick >= 3:
-                            dev.auto_stopped = True
+                        now_clk = float(dev.clock_ref[0]) if dev.clock_ref is not None else 0.0
+                        if (
+                            dev.segment_auto_stop_s is not None
+                            and dev.recording
+                            and (now_clk - dev.rec_seg_start_t) >= dev.segment_auto_stop_s
+                        ):
                             dev.recording = False
+                            dev.seg_saved_count += 1
+                            seg_drift = (
+                                dev.segment_drifts_ms[min(dev.seg_saved_count - 1, len(dev.segment_drifts_ms) - 1)]
+                                if dev.segment_drifts_ms
+                                else dev.drift_ms
+                            )
                             dev.klog_lines.append(
                                 "ZIZHAN_STOCK_CAMERA: VIDEO auto-stop reason=3 frames=900 elapsed_ms=60012 free_mib=8192"
                             )
                             dev.klog_lines.append(
                                 f"ZIZHAN_STOCK_CAMERA: VIDEO saved=2457600B frames=900 pcm_samples=2880000 "
-                                f"drift_ms={dev.drift_ms} lens=1 codec=sw-mjpeg-lpcm-passthrough count=1"
+                                f"drift_ms={seg_drift} lens=1 codec=sw-mjpeg-lpcm-passthrough count={dev.seg_saved_count}"
+                            )
+                        elif dev.emit_auto_stop and dev.recording and not dev.auto_stopped and dev.mem_tick >= 3:
+                            dev.auto_stopped = True
+                            dev.recording = False
+                            dev.seg_saved_count += 1
+                            dev.klog_lines.append(
+                                "ZIZHAN_STOCK_CAMERA: VIDEO auto-stop reason=3 frames=900 elapsed_ms=60012 free_mib=8192"
+                            )
+                            dev.klog_lines.append(
+                                f"ZIZHAN_STOCK_CAMERA: VIDEO saved=2457600B frames=900 pcm_samples=2880000 "
+                                f"drift_ms={dev.drift_ms} lens=1 codec=sw-mjpeg-lpcm-passthrough count={dev.seg_saved_count}"
                             )
                     klen = len(dev._klog_bytes())
                     body = json.dumps(
@@ -217,17 +247,24 @@ class _MockCamDevice:
                                 dev.video_shutter_taps += 1
                                 if not dev.recording:
                                     dev.recording = True
+                                    dev.rec_seg_start_t = float(dev.clock_ref[0]) if dev.clock_ref is not None else 0.0
                                     dev.klog_lines.append(
-                                        "ZIZHAN_STOCK_CAMERA: VIDEO start seq=1 lens=1 codec=sw-mjpeg-lpcm-passthrough"
+                                        f"ZIZHAN_STOCK_CAMERA: VIDEO start seq={dev.seg_saved_count + 1} lens=1 codec=sw-mjpeg-lpcm-passthrough"
                                     )
                                     dev.klog_lines.append(
                                         f"ZIZHAN_STOCK_CAMERA: VIDEO tkhd rot={dev.tkhd_rot} mirror=0 lid=0 win_ori=1 lens=1"
                                     )
                                 else:
                                     dev.recording = False
+                                    dev.seg_saved_count += 1
+                                    seg_drift = (
+                                        dev.segment_drifts_ms[min(dev.seg_saved_count - 1, len(dev.segment_drifts_ms) - 1)]
+                                        if dev.segment_drifts_ms
+                                        else dev.drift_ms
+                                    )
                                     dev.klog_lines.append(
-                                        f"ZIZHAN_STOCK_CAMERA: VIDEO saved=2457600B frames=2700 pcm_samples=8640000 "
-                                        f"drift_ms={dev.drift_ms} lens=1 codec=sw-mjpeg-lpcm-passthrough count=1"
+                                        f"ZIZHAN_STOCK_CAMERA: VIDEO saved=2457600B frames=900 pcm_samples=2880000 "
+                                        f"drift_ms={seg_drift} lens=1 codec=sw-mjpeg-lpcm-passthrough count={dev.seg_saved_count}"
                                     )
                             elif not dev.in_video_mode and (tx, ty) == expected_shutter.get(dev.cur_ori):
                                 ori = dev.cur_ori
@@ -249,6 +286,8 @@ class _MockCamDevice:
                         target = (qs.get("target") or [""])[0]
                         with dev.lock:
                             dev.opened_targets.append(target)
+                            if dev.clock_ref is not None:
+                                dev.opened_timestamps.append((target, float(dev.clock_ref[0])))
                             if target == "bundle:com.apple.mobileslideshow":
                                 dev.in_photos = True
                             elif target == "bundle:com.apple.camera":
@@ -477,6 +516,113 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
                 self.assertEqual(dev.video_shutter_taps, 1)
         finally:
             dev.stop()
+
+    def test_open_target_pacing_and_uat27_hid_keepalive_3_segment_continuation(self) -> None:
+        # 1. Direct single-slot `/api/open` anti-overwrite pacing check + 3-segment 180s recording
+        t_now = [0.0]
+
+        def _vsleep(sec: float) -> None:
+            t_now[0] += float(sec)
+
+        dev = _MockCamDevice(
+            drift_ms=2.0,
+            tkhd_rot=90,
+            emit_orient_status=True,
+            segment_auto_stop_s=60.0,
+            segment_drifts_ms=[1.8, 2.5, 3.1],
+            clock_ref=t_now,
+        )
+        dev.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cli = self.mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=dev.port,
+                    timeout=5.0,
+                    settle_scale=1.0,
+                    sleep_fn=_vsleep,
+                    clock_fn=lambda: t_now[0],
+                )
+                cli.open_target("wake")
+                t_after_wake = t_now[0]
+                cli.open_target("unlock")
+                self.assertGreaterEqual(t_now[0] - t_after_wake, self.mod.OPEN_TARGET_MIN_GAP_S - 1e-6)
+                cli.open_target("bundle:com.apple.camera")
+                t_after_bundle = t_now[0]
+                cli.open_target("orient-status")
+                self.assertGreaterEqual(
+                    t_now[0] - t_after_bundle,
+                    self.mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S - 1e-6,
+                )
+
+                # Reset clock and run full UAT-26 + 180s UAT-27 session
+                t_now[0] = 0.0
+                dev.opened_timestamps.clear()
+                rep = self.mod.run_wave_session(
+                    client=cli,
+                    out_dir=Path(td) / "wave-3seg",
+                    autoreset_s=3600,
+                    record_duration_s=180.0,
+                    settle_scale=1.0,
+                    sleep_fn=_vsleep,
+                    clock_fn=lambda: t_now[0],
+                )
+                self.assertTrue(rep["wave_verdict"]["ok"], rep["wave_verdict"])
+                st27 = rep["stages"]["uat27_avmux_3m"]
+                self.assertGreaterEqual(st27["hid_keepalive_taps"], 4)
+                self.assertIn(self.mod.HID_KEEPALIVE_TAP_XY, dev.taps)
+                self.assertEqual(st27["segment_restarts"], 2)
+                self.assertEqual(st27["segments_saved"], 3)
+                self.assertEqual(st27["tkhd_records_count"], 3)
+                self.assertTrue(st27["tkhd_ok"])
+                self.assertTrue(st27["drift_ok"])
+                # Verify EVERY consecutive `/api/open` obeyed single-slot pacing
+                for (prev_t, prev_ts), (_cur_t, cur_ts) in zip(dev.opened_timestamps, dev.opened_timestamps[1:]):
+                    req = (
+                        self.mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                        if prev_t.startswith("bundle:")
+                        else self.mod.OPEN_TARGET_MIN_GAP_S
+                    )
+                    self.assertGreaterEqual(
+                        cur_ts - prev_ts,
+                        req - 1e-6,
+                        f"open_target gap violated after {prev_t!r}: {cur_ts - prev_ts:.3f}s < {req}s",
+                    )
+        finally:
+            dev.stop()
+
+        # 2. Any single segment exceeding 40ms drift must fail drift_ok strictly even if final segment is clean
+        t_bad = [0.0]
+
+        def _vsleep_bad(sec: float) -> None:
+            t_bad[0] += float(sec)
+
+        dev_bad = _MockCamDevice(
+            drift_ms=1.5,
+            tkhd_rot=90,
+            segment_auto_stop_s=60.0,
+            segment_drifts_ms=[1.8, 52.0, 1.5],
+            clock_ref=t_bad,
+        )
+        dev_bad.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cli_bad = self.mod.WaveDeviceClient("127.0.0.1", debugd_port=dev_bad.port, timeout=5.0)
+                rep_bad = self.mod.run_wave_session(
+                    client=cli_bad,
+                    out_dir=Path(td) / "wave-bad-seg2",
+                    autoreset_s=3600,
+                    record_duration_s=180.0,
+                    skip_uat26=True,
+                    settle_scale=1.0,
+                    sleep_fn=_vsleep_bad,
+                    clock_fn=lambda: t_bad[0],
+                )
+                self.assertFalse(rep_bad["wave_verdict"]["ok"])
+                self.assertEqual(rep_bad["stages"]["uat27_avmux_3m"]["segments_saved"], 3)
+                self.assertFalse(rep_bad["stages"]["uat27_avmux_3m"]["drift_ok"])
+        finally:
+            dev_bad.stop()
 
 
 if __name__ == "__main__":

@@ -418,6 +418,31 @@ class TestRunWaveAudio30Safari12(unittest.TestCase):
             # Initial wake + periodic Phase A wakes + 5 sleep-wake rounds + Phase B initial + periodic tab wakes
             self.assertGreaterEqual(len(wake_calls), 15)
 
+            # Verify single-slot `/api/open` pacing under settle_scale=1.0 with virtual clock
+            t_now = [0.0]
+            open_ts: list[tuple[str, float]] = []
+
+            def _zctl_paced(host: str, *zargs: str, timeout: float = 30.0):
+                if zargs[0] == "open":
+                    open_ts.append((zargs[1], t_now[0]))
+                return _zctl(host, *zargs, timeout=timeout)
+
+            _, rep_p = mod.run_audio30_safari12_session(
+                host="127.0.0.1",
+                out_dir=Path(td) / "paced",
+                audio_rounds=4,
+                safari_tabs=4,
+                zctl_fn=_zctl_paced,
+                sleep_fn=lambda s: t_now.__setitem__(0, t_now[0] + float(s)),
+                clock_fn=lambda: t_now[0],
+                settle_scale=1.0,
+            )
+            self.assertTrue(rep_p["audio30_safari12_verdict"]["ok"])
+            self.assertGreaterEqual(len(open_ts), 10)
+            for (prev_t, prev_ts), (_cur_t, cur_ts) in zip(open_ts, open_ts[1:]):
+                req = mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S if prev_t.startswith("bundle:") else mod.OPEN_TARGET_MIN_GAP_S
+                self.assertGreaterEqual(cur_ts - prev_ts, req - 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

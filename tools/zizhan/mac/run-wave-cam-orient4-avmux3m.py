@@ -65,6 +65,17 @@ DEFAULT_MAX_MEM_SLOPE_MIB_PER_MIN = 18.0
 PCM_SAMPLE_RATE_HZ = 48000.0
 NOMINAL_SW_VIDEO_FPS = 15.0
 
+# Single-slot `ZIZHAN_DBG_CMD_NAME` (`/api/open`) pacing guards to prevent rapid follow-up
+# commands (`orient-status` / `wake`) from overwriting an unconsumed `bundle:` launch.
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
+
+# Harmless edge tap in `--scale 2` (1080x958) physical framebuffer space to reset iPadOS 18's
+# 2-minute IOHIDSystem idle-sleep timer (pure black left viewfinder edge, clear of all controls).
+HID_KEEPALIVE_TAP_XY = (8, 480)
+HID_KEEPALIVE_INTERVAL_S = 25.0
+SEGMENT_RESTART_MIN_REMAINING_S = 18.0
+
 # 4-way accelerometer vectors aligned with `run-wave-cc30-stress.py` (`ori=1, 2, 3, 4`).
 # Coordinates are in `--scale 2` (1080x958) physical framebuffer space, matching both
 # `userland/zizhan-stock-camera18.h` (`zscam_vc_layout`: dock_h=152, sh_y=60, shutter center
@@ -777,12 +788,34 @@ class WaveDeviceClient:
         debugd_port: int = DEFAULT_DEBUGD_PORT,
         token: str = "",
         timeout: float = 15.0,
+        settle_scale: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.host = host
         self.debugd_port = int(debugd_port)
         self.token = token
         self.timeout = float(timeout)
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts: float | None = None
+        self._last_open_target: str = ""
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def configure_open_pacing(
+        self,
+        *,
+        settle_scale: float,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Configure pacing clock/sleep for single-slot `/api/open` anti-overwrite protection."""
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts = None
+        self._last_open_target = ""
 
     def debugd_request(
         self,
@@ -837,7 +870,19 @@ class WaveDeviceClient:
         return code
 
     def open_target(self, target: str, *, timeout: float = 15.0) -> int:
+        if self._open_settle_scale > 0.0 and self._last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if self._last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * self._open_settle_scale
+            elapsed = self._open_clock_fn() - self._last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                self._open_sleep_fn(req_gap - elapsed)
         code, _, _ = self.debugd_request("POST", "/api/open", {"target": target}, timeout=timeout)
+        self._last_open_ts = self._open_clock_fn()
+        self._last_open_target = str(target or "")
         return code
 
     def tap(self, x: int, y: int, *, scale: int = 2, ms: int = 55, panel: str = "inner", timeout: float = 12.0) -> int:
@@ -973,7 +1018,6 @@ def _run_uat26_orient4_photos(
         accel_http = client.inject_accel(ax, ay, az, timeout=10.0)
         _slp(0.6)
         cam_http = client.open_target("bundle:com.apple.camera", timeout=15.0)
-        client.open_target("wake", timeout=8.0)
         orient_st, orient_polls = poll_orient_settled(
             client,
             ori,
@@ -1120,12 +1164,14 @@ def _run_uat27_avmux_recording(
         wake_keepalive_calls += 1
         return client.open_target("wake", timeout=8.0)
 
-    # Normalize to portrait (ori=1), keep display awake, and open stock Camera.app in VIDEO mode
+    # Normalize to portrait (ori=1), keep display awake, and open stock Camera.app in VIDEO mode.
+    # Avoid an immediate follow-up `open wake` after `bundle:com.apple.camera` so the single-slot
+    # `ZIZHAN_DBG_CMD_NAME` command file is never overwritten before SpringBoard consumes it.
     _wake_keepalive()
     client.inject_accel(*ORIENT_ACCEL_SPEC[1]["accel"], timeout=10.0)
     _slp(0.6)
     cam_http = client.open_target("bundle:com.apple.camera", timeout=15.0)
-    _wake_keepalive()
+    _slp(2.2)
     ori1_st, _ = poll_orient_settled(
         client,
         1,
@@ -1134,37 +1180,61 @@ def _run_uat27_avmux_recording(
         settle_scale=settle_scale,
         sleep_fn=sleep_fn,
     )
-    if ori1_st is None:
-        _slp(2.0)
-    else:
+    if ori1_st is not None:
         _slp(0.8)
 
-    # Toggle photo -> video mode via `btn_mode` ("照片"/"录像"); if already video (toggled to photo), tap again.
-    mode_cursor = client.get_klog_cursor()
+    # Toggle photo -> video mode via `btn_mode` ("照片"/"录像"), verifying `MODE=video` in klog.
+    # If already video (toggled to photo), tap once more; if no MODE log appeared, boundedly
+    # re-focus Camera.app and tap once more so recording never starts outside Camera.app.
     vx, vy = ORIENT_ACCEL_SPEC[1]["mode_video_xy"]
+    mode_cursor = client.get_klog_cursor()
     mode_http = client.tap(vx, vy, scale=2, ms=55, timeout=12.0)
     _slp(1.0)
     mode_delta, _ = client.fetch_klog(mode_cursor, max_bytes=64 * 1024, timeout=10.0)
     mode_events = RE_CAMERA_MODE.findall(mode_delta)
-    if mode_events and mode_events[-1] == "photo":
+    if not mode_events:
+        client.open_target("bundle:com.apple.camera", timeout=15.0)
+        _slp(2.2)
+        mode_cursor = client.get_klog_cursor()
         mode_http = client.tap(vx, vy, scale=2, ms=55, timeout=12.0)
-        _slp(0.8)
+        _slp(1.0)
+        mode_delta, _ = client.fetch_klog(mode_cursor, max_bytes=64 * 1024, timeout=10.0)
+        mode_events = RE_CAMERA_MODE.findall(mode_delta)
+    if mode_events and mode_events[-1] == "photo":
+        mode_cursor = client.get_klog_cursor()
+        mode_http = client.tap(vx, vy, scale=2, ms=55, timeout=12.0)
+        _slp(0.9)
+        mode_delta, _ = client.fetch_klog(mode_cursor, max_bytes=64 * 1024, timeout=10.0)
+        mode_events = RE_CAMERA_MODE.findall(mode_delta) or mode_events
 
     sx, sy = ORIENT_ACCEL_SPEC[1]["shutter_xy"]
+    start_cursor = client.get_klog_cursor()
     start_http = client.tap(sx, sy, scale=2, ms=60, timeout=12.0)
     _slp(1.2)
+    start_delta, _ = client.fetch_klog(start_cursor, max_bytes=64 * 1024, timeout=10.0)
+    if not RE_VIDEO_START.search(start_delta):
+        start_http = client.tap(sx, sy, scale=2, ms=60, timeout=12.0)
+        _slp(1.2)
     sh_rec_start = client.capture_shot(shots_dir / "uat27-avmux-recording-start.png", timeout=25.0)
     shots.append(sh_rec_start)
 
-    # Periodic wake + keepalive + memory sampling across the recording window.
-    # Explicit `open wake` on every iteration prevents iPadOS 18's 2-minute auto-lock deep sleep
-    # (which otherwise drops Wi-Fi/:8089 around t~124s and blocks graceful return to Android).
+    # Periodic wake + keepalive + harmless edge HID tap + 60s segment auto-continuation across
+    # the recording window:
+    # - `open wake` (`preventIdleSleepForNumberOfSeconds:`) does NOT reset iPadOS 18's 2-minute
+    #   IOHIDSystem idle-sleep timer; tapping the pure-black left edge `(8, 480)` every ~25s
+    #   generates a real kernel `pong_touch_post` HID event without hitting any UI button.
+    # - `zizhan-stock-camera18.h` hard-caps each `.mov` segment at 60s (`VIDEO auto-stop reason=3`);
+    #   when a segment finishes with >= 18s remaining, wait 1.5s for disk flush and start the next.
     rec_t0 = clock_fn()
+    last_hid_tap_t = rec_t0
+    hid_keepalive_taps = 0
+    segment_active = True
+    segment_restarts = 0
     mem_samples: list[dict[str, float]] = []
     sample_interval = max(1.0, float(mem_sample_interval_s))
-    step_s = min(sample_interval, max(1.0, eff_dur_s / 6.0))
-    last_cursor = k0
-    max_iters = max(2, int(math.ceil(eff_dur_s / max(0.5, step_s))) + 4)
+    step_s = min(sample_interval, HID_KEEPALIVE_INTERVAL_S, max(1.0, eff_dur_s / 6.0))
+    last_cursor = start_cursor
+    max_iters = max(2, int(math.ceil(eff_dur_s / max(0.5, step_s))) + 8)
     saw_auto_stop = False
 
     for idx in range(max_iters):
@@ -1177,10 +1247,35 @@ def _run_uat27_avmux_recording(
 
         _wake_keepalive()
         client.keepalive(min(900, max(360, autoreset_s)), timeout=10.0)
+        if (clock_fn() - last_hid_tap_t) >= HID_KEEPALIVE_INTERVAL_S:
+            client.tap(HID_KEEPALIVE_TAP_XY[0], HID_KEEPALIVE_TAP_XY[1], scale=2, ms=20, timeout=12.0)
+            hid_keepalive_taps += 1
+            last_hid_tap_t = clock_fn()
         st_code, st_doc = client.debugd_status(timeout=5.0)
         chunk, last_cursor = client.fetch_klog(last_cursor, max_bytes=256 * 1024, timeout=15.0)
-        if RE_VIDEO_AUTO_STOP.search(chunk):
-            saw_auto_stop = True
+        seg_auto_stopped = bool(RE_VIDEO_AUTO_STOP.search(chunk))
+        seg_saved = bool(RE_VIDEO_SAVED.search(chunk))
+        if seg_auto_stopped or seg_saved:
+            if seg_auto_stopped:
+                saw_auto_stop = True
+            segment_active = False
+            rem_record_s = eff_dur_s - (clock_fn() - rec_t0)
+            rem_budget_ok = budget_deadline is None or (budget_deadline - clock_fn()) >= 35.0
+            if (
+                rem_record_s >= SEGMENT_RESTART_MIN_REMAINING_S
+                and rem_budget_ok
+                and (settle_scale > 0.0 or elapsed_rec >= 1.0)
+            ):
+                _slp(1.5)
+                # Drain any delayed `VIDEO saved=` from the just-ended segment so the next
+                # iteration cannot mistake it for the newly restarted segment ending early.
+                _, last_cursor = client.fetch_klog(last_cursor, max_bytes=256 * 1024, timeout=10.0)
+                restart_http = client.tap(sx, sy, scale=2, ms=60, timeout=12.0)
+                if restart_http == 200:
+                    segment_active = True
+                    segment_restarts += 1
+                    last_hid_tap_t = clock_fn()
+                _slp(0.8)
         used_mib = _extract_latest_mem_used_mib(chunk, st_doc if st_code == 200 else {})
         if used_mib is not None:
             mem_samples.append({"t_s": round(elapsed_rec, 2), "used_mib": round(used_mib, 2)})
@@ -1201,9 +1296,10 @@ def _run_uat27_avmux_recording(
             if idx >= 4:
                 break
 
-    # Keep screen awake before finalizing recording; avoid restarting a new clip if 60s segment cap auto-stopped.
+    # Keep screen awake before finalizing recording; avoid restarting a new clip if the final segment
+    # already auto-stopped with < 18s remaining.
     _wake_keepalive()
-    if saw_auto_stop:
+    if not segment_active:
         stop_http = 200
         _slp(1.0)
     else:
@@ -1216,15 +1312,17 @@ def _run_uat27_avmux_recording(
     avmux = parse_avmux_klog(klog_rec)
     mem_analysis = analyze_memory_slope(mem_samples, max_slope_mib_per_min=max_mem_slope_mib_per_min)
 
-    latest_tkhd = avmux["tkhd_records"][-1] if avmux["tkhd_records"] else None
-    latest_saved = avmux["saved_records"][-1] if avmux["saved_records"] else None
-    tkhd_ok = latest_tkhd is not None and bool(latest_tkhd.get("matrix_valid"))
-    drift_ok = (
-        latest_saved is not None
-        and int(latest_saved.get("bytes", 0)) > 0
-        and int(latest_saved.get("frames", 0)) > 0
-        and int(latest_saved.get("pcm_samples", 0)) > 0
-        and float(latest_saved.get("abs_drift_ms", 9999.0)) < float(max_av_drift_ms)
+    tkhd_records = avmux["tkhd_records"]
+    saved_records = avmux["saved_records"]
+    latest_tkhd = tkhd_records[-1] if tkhd_records else None
+    latest_saved = saved_records[-1] if saved_records else None
+    tkhd_ok = len(tkhd_records) >= 1 and all(bool(rec.get("matrix_valid")) for rec in tkhd_records)
+    drift_ok = len(saved_records) >= 1 and all(
+        int(rec.get("bytes", 0)) > 0
+        and int(rec.get("frames", 0)) > 0
+        and int(rec.get("pcm_samples", 0)) > 0
+        and float(rec.get("abs_drift_ms", 9999.0)) < float(max_av_drift_ms)
+        for rec in saved_records
     )
     no_video_fail = len(avmux["fail_lines"]) == 0
     shots_ok = all(bool(s.get("ok")) for s in shots)
@@ -1249,11 +1347,16 @@ def _run_uat27_avmux_recording(
             "duration_clamped_by_autoreset": bool(clamped),
             "max_av_drift_ms": float(max_av_drift_ms),
             "wake_keepalive_calls": wake_keepalive_calls,
+            "hid_keepalive_taps": hid_keepalive_taps,
+            "segment_restarts": segment_restarts,
+            "segments_saved": len(saved_records),
             "stopped_by_auto_stop": saw_auto_stop,
             "tkhd_ok": tkhd_ok,
+            "tkhd_records_count": len(tkhd_records),
             "tkhd": latest_tkhd,
             "drift_ok": drift_ok,
             "saved_video": latest_saved,
+            "saved_videos": saved_records,
             "auto_stops": avmux["auto_stops"],
             "fail_lines": avmux["fail_lines"],
             "memory_samples": mem_samples,
@@ -1393,6 +1496,9 @@ def run_wave_session(
 
     def _within_budget() -> bool:
         return budget_deadline is None or clock_fn() < budget_deadline
+
+    if hasattr(client, "configure_open_pacing"):
+        client.configure_open_pacing(settle_scale=settle_scale, sleep_fn=sleep_fn, clock_fn=clock_fn)
 
     client.keepalive(min(900, max(360, autoreset_s)), timeout=10.0)
     client.open_target("wake", timeout=8.0)

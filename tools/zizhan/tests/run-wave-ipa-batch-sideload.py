@@ -217,6 +217,10 @@ class _MockBatchDevice:
                         dev.events.append(f"open:{(qs.get('target') or [''])[0]}")
                     elif parsed.path == "/api/keepalive":
                         dev.events.append(f"keepalive:{(qs.get('seconds') or ['0'])[0]}")
+                    elif parsed.path == "/api/input" and (qs.get("op") or [""])[0] == "tap":
+                        tx = int((qs.get("x") or ["0"])[0]) // 2
+                        ty = int((qs.get("y") or ["0"])[0]) // 2
+                        dev.events.append(f"tap:{tx},{ty}")
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -380,13 +384,35 @@ class TestWaveIpaBatchSideload(unittest.TestCase):
                 self.assertEqual(len(upload_idxs), 3)
                 self.assertEqual(len(install_idxs), 3)
                 for u_i, ins_i in zip(upload_idxs, install_idxs):
-                    self.assertIn("open:wake", events[max(0, u_i - 3) : u_i], f"missing pre-upload wake: {events}")
+                    self.assertIn("open:wake", events[max(0, u_i - 4) : u_i], f"missing pre-upload wake: {events}")
                     self.assertTrue(
-                        any(e.startswith("keepalive:") for e in events[max(0, u_i - 3) : u_i]),
+                        any(e.startswith("keepalive:") for e in events[max(0, u_i - 4) : u_i]),
                         f"missing pre-upload keepalive: {events}",
                     )
                     self.assertIn("open:wake", events[u_i + 1 : ins_i], f"missing pre-install wake: {events}")
-                    self.assertIn("open:wake", events[ins_i + 1 : ins_i + 4], f"missing post-install wake: {events}")
+                    self.assertIn("open:wake", events[ins_i + 1 : ins_i + 5], f"missing post-install wake: {events}")
+                edge_ev = f"tap:{self.mod.HID_KEEPALIVE_TAP_XY[0]},{self.mod.HID_KEEPALIVE_TAP_XY[1]}"
+                self.assertGreaterEqual(events.count(edge_ev), 6, f"missing HID keepalive edge taps: {events}")
+
+                # Verify single-slot `/api/open` pacing
+                t_p = [0.0]
+                cli_p = self.mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=dev.dbg_port,
+                    installer_port=dev.inst_port,
+                    timeout=5.0,
+                    settle_scale=1.0,
+                    sleep_fn=lambda s: t_p.__setitem__(0, t_p[0] + float(s)),
+                    clock_fn=lambda: t_p[0],
+                )
+                cli_p.open_target("wake")
+                t_a = t_p[0]
+                cli_p.open_target("unlock")
+                self.assertGreaterEqual(t_p[0] - t_a, self.mod.OPEN_TARGET_MIN_GAP_S - 1e-6)
+                cli_p.open_target("bundle:org.example.pkg1")
+                t_b = t_p[0]
+                cli_p.open_target("wake")
+                self.assertGreaterEqual(t_p[0] - t_b, self.mod.OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S - 1e-6)
         finally:
             dev.stop()
 

@@ -53,6 +53,9 @@ MIN_AUTORESET_S = 180
 MAX_AUTORESET_S = 3600
 RETURN_MARGIN_S = 85.0
 AUTO_LOCK_WAKE_INTERVAL_S = 25.0
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
+HID_KEEPALIVE_TAP_XY = (8, 480)
 MIN_REDLINE_CATEGORIES = 13
 
 DEFAULT_DEBUGD_PORT = 8089
@@ -692,12 +695,34 @@ class WaveDeviceClient:
         debugd_port: int = DEFAULT_DEBUGD_PORT,
         token: str = "",
         timeout: float = 15.0,
+        settle_scale: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.host = host
         self.debugd_port = int(debugd_port)
         self.token = token
         self.timeout = float(timeout)
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts: float | None = None
+        self._last_open_target: str = ""
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def configure_open_pacing(
+        self,
+        *,
+        settle_scale: float,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Configure pacing clock/sleep for single-slot `/api/open` anti-overwrite protection."""
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts = None
+        self._last_open_target = ""
 
     def debugd_request(
         self,
@@ -752,7 +777,19 @@ class WaveDeviceClient:
         return code
 
     def open_target(self, target: str, *, timeout: float = 15.0) -> int:
+        if self._open_settle_scale > 0.0 and self._last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if self._last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * self._open_settle_scale
+            elapsed = self._open_clock_fn() - self._last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                self._open_sleep_fn(req_gap - elapsed)
         code, _, _ = self.debugd_request("POST", "/api/open", {"target": target}, timeout=timeout)
+        self._last_open_ts = self._open_clock_fn()
+        self._last_open_target = str(target or "")
         return code
 
     def tap(self, x: int, y: int, *, scale: int = 2, ms: int = 55, panel: str = "inner", timeout: float = 12.0) -> int:
@@ -875,6 +912,7 @@ def _sleep_with_wake_guard(
         rem -= chunk
         if rem > 0.0:
             client.open_target("wake", timeout=12.0)
+            client.tap(HID_KEEPALIVE_TAP_XY[0], HID_KEEPALIVE_TAP_XY[1], scale=2, ms=20, timeout=12.0)
             client.keepalive(keepalive_s, timeout=10.0)
 
 
@@ -1041,6 +1079,7 @@ def _run_uat50_bt_h4_ibs(
     cycles = max(1, int(bt_cycles))
     http_rcs: list[int] = []
     last_wake_t = clock_fn()
+    hid_keepalive_taps = 0
     completed_cycles = 0
     for idx in range(cycles):
         if budget_deadline is not None and clock_fn() >= budget_deadline:
@@ -1049,6 +1088,8 @@ def _run_uat50_bt_h4_ibs(
         if idx == 0 or (idx % 3 == 0) or (now - last_wake_t) >= AUTO_LOCK_WAKE_INTERVAL_S:
             client.keepalive(480, timeout=10.0)
             client.open_target("wake", timeout=12.0)
+            client.tap(HID_KEEPALIVE_TAP_XY[0], HID_KEEPALIVE_TAP_XY[1], scale=2, ms=20, timeout=12.0)
+            hid_keepalive_taps += 1
             last_wake_t = clock_fn()
         http_rcs.append(client.open_target("zizhancompat://bleprobe", timeout=15.0))
         _slp(1.0)
@@ -1084,6 +1125,7 @@ def _run_uat50_bt_h4_ibs(
             "status": "PASS" if ok else "FAIL",
             "ok": ok,
             "cycles": completed_cycles,
+            "hid_keepalive_taps": hid_keepalive_taps,
             "bt_metrics": bt,
             "bluetoothd_crash_count": len(bt_crashes),
             "shots_ok": shots_ok,
@@ -1133,15 +1175,18 @@ def _run_uat52_thermal_dual_cluster(
     t0 = clock_fn()
     last_wake_t = t0
     wake_count = 0
+    hid_keepalive_taps = 0
 
     def _pulse_wake(*, force: bool = False) -> None:
-        nonlocal last_wake_t, wake_count
+        nonlocal last_wake_t, wake_count, hid_keepalive_taps
         now = clock_fn()
         if force or (now - last_wake_t) >= AUTO_LOCK_WAKE_INTERVAL_S:
             client.open_target("wake", timeout=12.0)
+            client.tap(HID_KEEPALIVE_TAP_XY[0], HID_KEEPALIVE_TAP_XY[1], scale=2, ms=20, timeout=12.0)
             client.keepalive(480, timeout=10.0)
             last_wake_t = clock_fn()
             wake_count += 1
+            hid_keepalive_taps += 1
 
     # Baseline wake + status sample
     _pulse_wake(force=True)
@@ -1218,6 +1263,7 @@ def _run_uat52_thermal_dual_cluster(
             "effective_load_s": eff_load_s,
             "effective_cooldown_s": eff_cool_s,
             "wake_pulses": wake_count,
+            "hid_keepalive_taps": hid_keepalive_taps,
             "status_curve_points": len(status_curve),
             "status_curve": status_curve,
             "thermal_metrics": therm,
@@ -1358,6 +1404,9 @@ def run_wave_session(
 
     def _within_budget() -> bool:
         return budget_deadline is None or clock_fn() < budget_deadline
+
+    if hasattr(client, "configure_open_pacing"):
+        client.configure_open_pacing(settle_scale=settle_scale, sleep_fn=sleep_fn, clock_fn=clock_fn)
 
     client.keepalive(480, timeout=10.0)
     client.open_target("wake", timeout=15.0)

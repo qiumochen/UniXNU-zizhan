@@ -68,6 +68,10 @@ DEFAULT_WAKE_ROUNDS = 10
 DEFAULT_WAKE_SLEEP_S = 2.5
 DEFAULT_WAKE_MAX_MS = 3000.0
 DEFAULT_WAKE_POLL_TIMEOUT_S = 8.0
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
+SLEEP_KEY_409_MAX_RETRIES = 2
+SLEEP_KEY_409_RETRY_DELAY_S = 0.6
 
 DEFAULT_HEAVY_APPS: tuple[dict[str, Any], ...] = (
     {
@@ -665,13 +669,35 @@ class WaveDeviceClient:
         installer_port: int = DEFAULT_INSTALLER_PORT,
         token: str = "",
         timeout: float = 15.0,
+        settle_scale: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.host = host
         self.debugd_port = int(debugd_port)
         self.installer_port = int(installer_port)
         self.token = token
         self.timeout = float(timeout)
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts: float | None = None
+        self._last_open_target: str = ""
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def configure_open_pacing(
+        self,
+        *,
+        settle_scale: float,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Configure pacing clock/sleep for single-slot `/api/open` anti-overwrite protection."""
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts = None
+        self._last_open_target = ""
 
     def debugd_request(
         self,
@@ -732,7 +758,19 @@ class WaveDeviceClient:
         return code
 
     def open_target(self, target: str, *, timeout: float = 15.0) -> int:
+        if self._open_settle_scale > 0.0 and self._last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if self._last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * self._open_settle_scale
+            elapsed = self._open_clock_fn() - self._last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                self._open_sleep_fn(req_gap - elapsed)
         code, _, _ = self.debugd_request("POST", "/api/open", {"target": target}, timeout=timeout)
+        self._last_open_ts = self._open_clock_fn()
+        self._last_open_target = str(target or "")
         return code
 
     def tap(self, x: int, y: int, *, scale: int = 2, ms: int = 55, panel: str = "inner", timeout: float = 12.0) -> int:
@@ -1693,12 +1731,23 @@ def _run_uat48_wifi_wake_rounds(
             client.keepalive(480, timeout=10.0)
 
         sleep_ms_device = max(1000, min(15000, int(round(float(sleep_s) * 1000.0))))
+        sleep_code = 0
+        sleep_retries = 0
+        for attempt in range(SLEEP_KEY_409_MAX_RETRIES + 1):
+            if settle_scale > 0.0:
+                # Device-local repeat_after_ms ensures reliable wake even when Wi-Fi enters deep power-save
+                sleep_code = client.press_key("power", ms=70, repeat_after_ms=sleep_ms_device, timeout=12.0)
+            else:
+                sleep_code = client.press_key("power", ms=70, timeout=12.0)
+            if sleep_code != 409 or attempt >= SLEEP_KEY_409_MAX_RETRIES:
+                break
+            sleep_retries += 1
+            if settle_scale > 0.0:
+                sleep_fn(SLEEP_KEY_409_RETRY_DELAY_S * float(settle_scale))
+            else:
+                sleep_fn(0.0)
         if settle_scale > 0.0:
-            # Device-local repeat_after_ms ensures reliable wake even when Wi-Fi enters deep power-save
-            sleep_code = client.press_key("power", ms=70, repeat_after_ms=sleep_ms_device, timeout=12.0)
             sleep_fn(float(sleep_s) * float(settle_scale))
-        else:
-            sleep_code = client.press_key("power", ms=70, timeout=12.0)
 
         t_wake = clock_fn()
         wake_code = client.open_target("wake", timeout=4.0)
@@ -1756,6 +1805,7 @@ def _run_uat48_wifi_wake_rounds(
             {
                 "round": idx,
                 "sleep_key_http": sleep_code,
+                "sleep_key_retries": sleep_retries,
                 "wake_open_http": wake_code,
                 "reachable": reachable,
                 "probe_http": probe_http,
@@ -2012,6 +2062,9 @@ def run_wave_session(
 
     def _within_budget() -> bool:
         return budget_deadline is None or clock_fn() < budget_deadline
+
+    if hasattr(client, "configure_open_pacing"):
+        client.configure_open_pacing(settle_scale=settle_scale, sleep_fn=sleep_fn, clock_fn=clock_fn)
 
     # Wake, unlock & keepalive before starting (avoid `wori=4` Today-View swipe)
     client.keepalive(480, timeout=10.0)

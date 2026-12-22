@@ -83,6 +83,9 @@ DEFAULT_KERNEL_BOOT_GRACE_S = 90
 SAFE_USERSPACE_REPEAT_MAX_MS = 2500
 STANDBY_WINDOW_OVERHEAD_S = 35.0
 VRR_MAX_IDLE_SLICE_S = 30.0
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
+HID_KEEPALIVE_TAP_XY = (8, 480)
 
 DEFAULT_BRIGHTNESS_BANDS: tuple[float, ...] = (0.15, 0.35, 0.65, 0.90)
 LOW_BRIGHTNESS_LOCK_THRESHOLD = 0.35
@@ -1185,6 +1188,9 @@ class LongSoakClient:
         token: str = "",
         timeout: float = 15.0,
         max_consec_fail: int = 3,
+        settle_scale: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.host = host
         self.debugd_port = int(debugd_port)
@@ -1192,7 +1198,26 @@ class LongSoakClient:
         self.timeout = float(timeout)
         self.max_consec_fail = int(max_consec_fail)
         self.consec_fail = 0
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts: float | None = None
+        self._last_open_target: str = ""
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def configure_open_pacing(
+        self,
+        *,
+        settle_scale: float,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Configure pacing clock/sleep for single-slot `/api/open` anti-overwrite protection."""
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts = None
+        self._last_open_target = ""
 
     def request(
         self,
@@ -1254,7 +1279,28 @@ class LongSoakClient:
         return code
 
     def open_target(self, target: str, *, timeout: float = 15.0) -> int:
+        if self._open_settle_scale > 0.0 and self._last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if self._last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * self._open_settle_scale
+            elapsed = self._open_clock_fn() - self._last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                self._open_sleep_fn(req_gap - elapsed)
         code, _, _ = self.request("POST", "/api/open", {"target": target}, timeout=timeout)
+        self._last_open_ts = self._open_clock_fn()
+        self._last_open_target = str(target or "")
+        return code
+
+    def tap(self, x: int, y: int, *, scale: int = 2, ms: int = 20, panel: str = "inner", timeout: float = 12.0) -> int:
+        code, _, _ = self.request(
+            "POST",
+            "/api/input",
+            {"op": "tap", "panel": panel, "x": int(x) * scale, "y": int(y) * scale, "ms": int(ms)},
+            timeout=timeout,
+        )
         return code
 
     def swipe(
@@ -1567,6 +1613,9 @@ def run_vrr60_session(
         if settle_scale > 0.0 and sec > 0.0:
             sleep_fn(sec * settle_scale)
 
+    if hasattr(client, "configure_open_pacing"):
+        client.configure_open_pacing(settle_scale=settle_scale, sleep_fn=sleep_fn, clock_fn=clock_fn)
+
     client.keepalive(3600, timeout=10.0)
     client.open_target("wake", timeout=15.0)
     client.open_target("unlock", timeout=15.0)
@@ -1584,6 +1633,7 @@ def run_vrr60_session(
     abort_reason = ""
     total_rounds_done = 0
     vrr_wake_pulses = 1
+    hid_keepalive_taps = 0
 
     def _sleep_vrr_idle_guarded(
         total_s: float,
@@ -1592,8 +1642,8 @@ def run_vrr60_session(
         round_idx: int,
         stop_quietly_on_budget: bool = False,
     ) -> str:
-        """Dwell in <=30s slices (preserving >=4..10s VRR 120->60 Hz windows) with `open wake` anti-autolock."""
-        nonlocal vrr_wake_pulses
+        """Dwell in <=30s slices (preserving >=8s pure idle windows for 120->60Hz VRR) with edge HID keepalive."""
+        nonlocal vrr_wake_pulses, hid_keepalive_taps
         if settle_scale <= 0.0 or total_s <= 0.0:
             return ""
         rem = float(total_s)
@@ -1610,9 +1660,12 @@ def run_vrr60_session(
             sleep_fn(slice_s * settle_scale)
             rem -= slice_s
             since_keepalive += slice_s
-            # Non-swipe backlight wake resets iPadOS 18 2-min idle timer without disrupting VRR dwell
+            # Pulse wake + harmless left-edge HID tap AFTER completing the >=8s idle slice so
+            # 120->60Hz VRR downshift completes undisturbed while resetting iPadOS 2-min idle timer.
             client.open_target("wake", timeout=12.0)
+            client.tap(HID_KEEPALIVE_TAP_XY[0], HID_KEEPALIVE_TAP_XY[1], scale=2, ms=20, timeout=12.0)
             vrr_wake_pulses += 1
+            hid_keepalive_taps += 1
             if since_keepalive >= 90.0:
                 client.keepalive(1800, timeout=10.0)
                 since_keepalive = 0.0
@@ -1776,6 +1829,7 @@ def run_vrr60_session(
         "rounds_completed": total_rounds_done,
         "rounds_target": len(brightness_bands) * max(1, int(rounds_per_band)),
         "wake_pulses": vrr_wake_pulses,
+        "hid_keepalive_taps": hid_keepalive_taps,
         "abort_reason": abort_reason,
         "klog_bytes": len(full_klog),
         "vrr_metrics": overall_vrr,
@@ -1822,6 +1876,9 @@ def run_standby120_session(
     def _slp(sec: float) -> None:
         if settle_scale > 0.0 and sec > 0.0:
             sleep_fn(sec * settle_scale)
+
+    if hasattr(client, "configure_open_pacing"):
+        client.configure_open_pacing(settle_scale=settle_scale, sleep_fn=sleep_fn, clock_fn=clock_fn)
 
     k_wake_s = max(0, int(kernel_sleep_wake_s))
     k_autosleep_s = max(1, int(autosleep_s))

@@ -55,6 +55,9 @@ MIN_AUTORESET_S = 180
 MAX_AUTORESET_S = 3600
 RETURN_MARGIN_S = 85.0
 AUTO_LOCK_WAKE_INTERVAL_S = 25.0
+OPEN_TARGET_MIN_GAP_S = 0.65
+OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S = 1.5
+HID_KEEPALIVE_TAP_XY = (8, 480)
 MIN_REDLINE_CATEGORIES = 13
 
 DEFAULT_INSTALLER_PORT = 8088
@@ -512,13 +515,35 @@ class WaveDeviceClient:
         installer_port: int = DEFAULT_INSTALLER_PORT,
         token: str = "",
         timeout: float = 15.0,
+        settle_scale: float = 1.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self.host = host
         self.debugd_port = int(debugd_port)
         self.installer_port = int(installer_port)
         self.token = token
         self.timeout = float(timeout)
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts: float | None = None
+        self._last_open_target: str = ""
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    def configure_open_pacing(
+        self,
+        *,
+        settle_scale: float,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Configure pacing clock/sleep for single-slot `/api/open` anti-overwrite protection."""
+        self._open_settle_scale = float(settle_scale)
+        self._open_sleep_fn = sleep_fn
+        self._open_clock_fn = clock_fn
+        self._last_open_ts = None
+        self._last_open_target = ""
 
     def debugd_request(
         self,
@@ -573,7 +598,19 @@ class WaveDeviceClient:
         return code
 
     def open_target(self, target: str, *, timeout: float = 15.0) -> int:
+        if self._open_settle_scale > 0.0 and self._last_open_ts is not None:
+            min_gap = (
+                OPEN_TARGET_AFTER_BUNDLE_MIN_GAP_S
+                if self._last_open_target.startswith("bundle:")
+                else OPEN_TARGET_MIN_GAP_S
+            )
+            req_gap = min_gap * self._open_settle_scale
+            elapsed = self._open_clock_fn() - self._last_open_ts
+            if 0.0 <= elapsed < req_gap:
+                self._open_sleep_fn(req_gap - elapsed)
         code, _, _ = self.debugd_request("POST", "/api/open", {"target": target}, timeout=timeout)
+        self._last_open_ts = self._open_clock_fn()
+        self._last_open_target = str(target or "")
         return code
 
     def tap(self, x: int, y: int, *, scale: int = 2, ms: int = 55, panel: str = "inner", timeout: float = 12.0) -> int:
@@ -937,8 +974,13 @@ def run_wave_session(
 
     doctor_mod = _load_sibling_module("zizhan-klog-doctor.py")
     triage_mod = _load_sibling_module("zizhan-crash-triage.py")
+    if hasattr(client, "configure_open_pacing"):
+        client.configure_open_pacing(settle_scale=settle_scale, sleep_fn=sleep_fn, clock_fn=clock_fn)
+
+    hid_keepalive_taps = 0
 
     def _slp(sec: float) -> None:
+        nonlocal hid_keepalive_taps
         if settle_scale <= 0.0 or sec <= 0.0:
             return
         rem = float(sec) * float(settle_scale)
@@ -955,11 +997,16 @@ def run_wave_session(
             rem -= chunk
             if rem > 0.0:
                 client.open_target("wake", timeout=12.0)
+                client.tap(HID_KEEPALIVE_TAP_XY[0], HID_KEEPALIVE_TAP_XY[1], scale=2, ms=20, timeout=12.0)
+                hid_keepalive_taps += 1
                 client.keepalive(480, timeout=10.0)
 
     def _wake_and_keepalive(seconds: int = 480) -> None:
+        nonlocal hid_keepalive_taps
         client.keepalive(seconds, timeout=10.0)
         client.open_target("wake", timeout=12.0)
+        client.tap(HID_KEEPALIVE_TAP_XY[0], HID_KEEPALIVE_TAP_XY[1], scale=2, ms=20, timeout=12.0)
+        hid_keepalive_taps += 1
 
     _wake_and_keepalive(480)
     client.open_target("unlock", timeout=15.0)
@@ -1131,6 +1178,7 @@ def run_wave_session(
     return {
         "schema": "zizhan-wave-ipa-batch-sideload-v1",
         "apps": app_results,
+        "hid_keepalive_taps": hid_keepalive_taps,
         "matrix_export": matrix_export,
         "shots": all_shots,
         "health": health_text,

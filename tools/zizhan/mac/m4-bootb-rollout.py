@@ -881,14 +881,17 @@ def _query_fastboot_var(
     env: Mapping[str, str] | None = None,
 ) -> str | None:
     fb_mod = _fastbootd_mod()
-    res = run_guarded_flash_fastboot(
-        ["getvar", var_name],
-        fastboot_bin=fastboot_bin,
-        serial=serial,
-        timeout=timeout,
-        run_cmd=run_cmd,
-        env=env,
-    )
+    try:
+        res = run_guarded_flash_fastboot(
+            ["getvar", var_name],
+            fastboot_bin=fastboot_bin,
+            serial=serial,
+            timeout=timeout,
+            run_cmd=run_cmd,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     combined = "\n".join(p for p in (res.stdout, res.stderr) if p)
     if res.returncode != 0:
         return None
@@ -900,7 +903,7 @@ def _enter_and_verify_fastbootd(
     adb_bin: str = "adb",
     fastboot_bin: str = "fastboot",
     serial: str | None = None,
-    wait_timeout_s: float = 45.0,
+    wait_timeout_s: float = 90.0,
     poll_interval_s: float = 1.0,
     run_cmd: Callable[..., subprocess.CompletedProcess[str]] = _default_run_cmd,
     clock: Callable[[], float] = time.monotonic,
@@ -921,7 +924,15 @@ def _enter_and_verify_fastbootd(
     attempts = 0
     while True:
         attempts += 1
-        val = _query_fastboot_var("is-userspace", fastboot_bin=fastboot_bin, serial=serial, timeout=8.0, run_cmd=run_cmd, env=env)
+        probe_timeout = min(4.0, max(1.0, deadline - clock()))
+        val = _query_fastboot_var(
+            "is-userspace",
+            fastboot_bin=fastboot_bin,
+            serial=serial,
+            timeout=probe_timeout,
+            run_cmd=run_cmd,
+            env=env,
+        )
         if val is not None:
             is_userspace = val.strip().lower()
             break
@@ -2228,7 +2239,7 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     p_fl.add_argument("--expected-recovery-b-sha256", default=EXPECTED_RECOVERY_B_SHA256)
     p_fl.add_argument("--always-export-boot-b", action="store_true", help="Always export live boot_b before flashing")
     p_fl.add_argument("--no-auto-rollback", action="store_true", help="Disable automatic fastbootd rollback on mismatch")
-    p_fl.add_argument("--fastbootd-timeout-s", type=float, default=45.0)
+    p_fl.add_argument("--fastbootd-timeout-s", type=float, default=90.0)
     p_fl.add_argument("--poll-interval-s", type=float, default=1.0)
     p_fl.add_argument("--wait-android-timeout-s", type=float, default=150.0)
     p_fl.add_argument("--menu-grace-s", type=float, default=15.0)

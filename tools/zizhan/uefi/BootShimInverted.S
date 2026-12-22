@@ -1,17 +1,28 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
- * DU-804: Zizhan M4 Route 2 Inverted BootShim (0 ms default stock Android).
+ * DU-804 / M4 ESP A': Zizhan Inverted BootShim (0 ms default stock Android).
  *
- * Unlike M3 (which defaulted to UEFI and required RAM magic 0x5241 to enter
- * Android — causing warm-reset loops whenever RAM magic was lost), M4 inverts
- * the polarity:
+ * Unlike M3 (which defaulted to UEFI and required RAM magic to enter Android —
+ * causing warm-reset loops whenever RAM magic was lost), M4 inverts polarity:
  *   - Default (no trigger): 0 ms straight jump to stock Android Image
  *     (x0 = ABL FDT untouched, x1=x2=x3=0, stock initrd preserved).
- *   - One-shot trigger (high-RAM 0x880000000 or low-RAM 0x85600000 filled with
- *     128 x 0x494F "IO" magic, or ZIZHAN_FORCE_UEFI=1 for RAM rehearsal):
- *     clear & dc civac both trigger regions BEFORE jumping, arm 120 s Gunyah
- *     WDT, record Android direct handoff at 0xA75FF000, patch /chosen initrd
- *     if PONGFAT size > 0, and enter UEFI FD at FD_BASE.
+ *   - One-shot trigger:
+ *       1) High-RAM 0x880000000 or low-RAM 0x85600000 filled with 128 x 0x494F ("IO")
+ *          (cleared + dc civac BEFORE jumping), OR
+ *       2) PMIC sdam@7100 offset 0x54 == 0xA5 or 0x5A via SPMI v7 arbiter
+ *          (0x0c400000 / BootResetCore.h; cleared to 0x00 and read-back verified
+ *          BEFORE jumping; any unexpected value or SPMI/clear error falls back 0 ms
+ *          to stock Android!), OR
+ *       3) ZIZHAN_FORCE_UEFI=1 compile-time switch for pure-RAM rehearsal images.
+ *   - On UEFI entry: arm 120 s Gunyah WDT, record stock Android direct handoff at
+ *     0xA75FF000, patch ABL FDT /chosen initrd to the embedded 4 MiB kernel-less
+ *     Stage-1 PONGFAT1 (ZizhanSliceChain.efi -> userdata [[block_slice]] esp.img),
+ *     copy UEFI FD to FD_BASE, and jump to FD_BASE.
  */
+#ifndef ZIZHAN_SDAM_TRIGGER
+#define ZIZHAN_SDAM_TRIGGER 0
+#endif
+
+.section .text.BootShim, "ax"
 .global _Head
 _Head:
   adr   x1, _Payload
@@ -34,7 +45,12 @@ _Start:
 #if ZIZHAN_FORCE_UEFI == 1
   b     _EnterUefi
 #endif
-  /* Check one-shot iPadOS/UEFI trigger magic 0x494F ("IO") x 128 at 0x880000000 */
+  /* Preserve ABL FDT (x0), _Payload (x1), and SP across trigger checks. */
+  mov   x19, x0
+  mov   x20, x1
+  mov   x21, sp
+
+  /* 1. Check one-shot high-RAM (0x880000000) / low-RAM (0x85600000) magic 0x494F x 128 */
   mov   w7, #0x494F
   ldr   x4, =0x880000000
   mov   x6, #128
@@ -52,12 +68,12 @@ _TrigLow:
 _TrigLoopLow:
   ldrh  w5, [x4], #2
   cmp   w5, w7
-  b.ne  _AndroidDefault
+  b.ne  _CheckSdam
   subs  x6, x6, #1
   b.ne  _TrigLoopLow
 
 _ClearAndEnterUefi:
-  /* Clear BOTH one-shot trigger copies BEFORE entering UEFI so any crash or
+  /* Clear BOTH one-shot RAM trigger copies BEFORE entering UEFI so any crash or
    * warm reset automatically falls back to stock Android in 0 ms. */
   ldr   x4, =0x880000000
   mov   x10, #2
@@ -78,6 +94,29 @@ _ClearWords:
   subs  x10, x10, #1
   b.ne  _ClearCopy
   dsb   sy
+  mov   sp, x21
+  mov   x0, x19
+  mov   x1, x20
+  b     _EnterUefi
+
+_CheckSdam:
+#if ZIZHAN_SDAM_TRIGGER == 1
+  /* 2. Check one-shot PMIC sdam@7100 offset 0x54 (0xA5 / 0x5A) using an internal
+   *    BootShim stack so zero external DRAM is dirtied on the 0 ms Android path. */
+  adr   x9, _ShimStackTop
+  mov   sp, x9
+  bl    zizhan_sdam_check_and_clear
+  mov   w22, w0
+  mov   sp, x21
+  mov   x0, x19
+  mov   x1, x20
+  cbnz  w22, _EnterUefi
+#else
+  mov   sp, x21
+  mov   x0, x19
+  mov   x1, x20
+#endif
+  b     _AndroidDefault
 
 _EnterUefi:
   mov   x19, x0                 /* ABL FDT */
@@ -147,19 +186,33 @@ _AndroidDefault:
   add   x5, x5, x6
   br    x5
 
-.text
 .align 4
 .align 3
+.global _AndroidOffset
 _AndroidOffset:
   .quad 0x1111111111111111
+.global _PongFatOffset
 _PongFatOffset:
   .quad 0x2222222222222222
+.global _PongFatSize
 _PongFatSize:
   .quad 0x3333333333333333
+.global _FdOffset
 _FdOffset:
   .quad 0x4444444444444444
+.global _AndroidSize
 _AndroidSize:
   .quad 0
+.global _AndroidCrc
 _AndroidCrc:
   .quad 0
 .ltorg
+
+#if ZIZHAN_SDAM_TRIGGER == 1
+.section .data.BootShimStack, "aw", %progbits
+.align 4
+_ShimStackBottom:
+  .space 1024
+.align 4
+_ShimStackTop:
+#endif

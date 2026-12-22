@@ -15,6 +15,7 @@ Paths in the notes refer to the author's workspace:
 
 ## 最新交接
 
+- [2026-12-22 Phase 104 Carbon 门禁 #11 全绿、`UAT-24` 锁流验真与 `UAT-68` 候选包就绪](2026-12-22-phase104-gate11-pass-and-v71-v103-candidate.md)：PR #91 单次有界 `NO_FASTBOOT` 自救合入后，`v71` + `v103-64g` 独立 Carbon 门禁 #11（`UAT-67`）三波次机审 `MACHINE_PASS` + `100/100` 张 PNG 逐帧目视全绿签发 `DELIVERY_GATE_PASS`；波次 3 同步完成 `UAT-24`（`IMX766 C-PHY LOCKED` `3/3`、实拍入库 `Photos 107 -> 108`）；纯主机离线封装 `UAT-68` 8 核在场有声候选包 `delivery-20261222-v71-v103-attended`（`f8344dfa2ffc…`，防误启 `rc=2`）。
 - [2026-12-22 Phase 103B `UAT-11` M4 无内核壳体实机挂载与门禁 #11 波次 1 全绿](2026-12-22-phase103b-uat11-m4-and-gate11-wave1.md)：`5.82 MiB` 无内核 RAM 壳 `0.437 s` 挂载裸 UFS 连续段 `esp.img` 进 8 核 `v71`（`0/13` 红线、`locked: 1 -> 0`）与门禁 #11 波次 1 `OBS-15/16`（`14/14` + `15/15` PNG 目视）实机通过；补齐 `UAT-12` CC 软翻转探测、`UAT-36/51` 长稳执行器及最后 4 套 8 核 `v71` 静音镜像，波次 2 因第 4 轮热切 `NO_FASTBOOT` 安全停放待重插。
 - [2026-12-21 Phase 103 `v70` 首轮实机突破](2026-12-21-phase103-v70-livewindow-maps-residency.md)：`UAT-10` `/data/hackios/esp.img` 增量同步（`125/256` 块、`ab645028725b…`）、`UAT-15`/`UAT-19` `LiveWindow` 与 `backboardd 640 MiB`（10/10 门禁全绿、`0/12` 红线）及 `UAT-23` `Maps` `108.4+ s` 零 `SIGABRT` 全部实机验真；保留 `Maps` 中央瓦片单次纹理拒绝（待测 `512 MiB`）与 Carbon 门禁 #11 待重插边界。
 - [2026-12-03 日用收敛候选终验 `daily-polish-1203`](2026-12-03-daily-polish-1203.md)：`430385d3` 双配置编译、64G 根卷刷新为 `daily-polish-v37-64g`、全静音真机实测 `PASS`（GPU 池 1024 MiB、Stages 1..11、深睡 219.6 s、8/8 红线 0）；在场镜像 `next-daily-polish-attended-1203` 仅离线打包。

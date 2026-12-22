@@ -1,6 +1,22 @@
 # 待人工验证清单
 
-> **✅ 2026-12-22 Phase 104（`v71` 8 核 + `fix-unattended-v70-gpu-apps-v103-64g`，Carbon 门禁 #11 `DELIVERY_GATE_PASS`）最新在场有声候选包就绪**：
+> **✅ 2026-12-23 Phase 106（`v71` 8 核 + `fix-unattended-v71-turnip0007-v104-64g`，130 款应用，Carbon 门禁 #12 `DELIVERY_GATE_PASS`）当前推荐在场有声候选包就绪**：
+> - **门禁结论**：独立 Carbon 交付门禁 #12（`UAT-67`）在 8 核 `v71` + 64 GiB 活动根卷 `v104-64g`（Mesa `0007`、130 款应用）上经 M4 `boot_b` 零冷静窗完成 3 波 100% 静音实机回归。机审 `MACHINE_PASS`（`blocking_failure_count=0`、`0/13` 红线），Carbon 逐帧目视审完 `96/96` 张 R2 PNG 与 `15/15` 张 R1 PNG 全绿，详见 [Phase 106 门禁 #12 与 130 应用归档](2026-12-23-phase106-gate12-pass-130apps-and-wave-completion.md)。
+> - **当前推荐 8 核在场有声候选包（`UAT-68` 纯主机离线封装，严禁无人值守启动）**：
+>   - 路径：`$ZIZHAN_SRC/out/delivery-20261223-v71-v104-attended/pong-xnu-initial.img`（`102,572,032 B`，SHA-256 `8cafe8f5fb295d04848fb9f34bf821ef47c4798df5be0dc260b1b70148a0ed7d`，预链 `kernel.macho` `751be56bb70a…` 与门禁 #12 静音包逐字节一致，随包 `DELIVERY_MANIFEST.json`）。
+>   - 参数与防误启边界：`cmdline = 959 B <= 1020 B`（显式 `pong_autoreset=0`），`/chosen zizhan-boot-args = 163 B`（含 `zizhan_audio_attended=1 zizhan_amp_lvl=1 zizhan_haptics_dry=0 zizhan_user_present=1`，零 `zizhan_debugd=1`）；`daily-use-regression.py --mode smoke --require-silent-bootargs --dry-run` 返回 `rc=2` 硬拒绝无人脚本误启，`zizhan-delivery-gate-audit.py` 复验 `unauthorized_attended_packages=[]`。
+>   - 本人在场一键临时引导命令（严格零分区写入，原厂 Android 与双根卷原封不动）：
+>     ```bash
+>     export ZIZHAN_SRC="$PWD/src.noindex"
+>     ZIZHAN_USER_PRESENT=yes bash "$ZIZHAN_SRC/wt-fix-cb-cm-wifi/tools/zizhan/mac/boot.sh" \
+>       "$ZIZHAN_SRC/out/delivery-20261223-v71-v104-attended/pong-xnu-initial.img"
+>     ```
+> - **回退候选包**：保留门禁 #11 已签收的 `$ZIZHAN_SRC/out/delivery-20261222-v71-v103-attended/pong-xnu-initial.img`（`f8344dfa2ffc…`）作上一版本在场回退包。
+> - **人工阻塞项状态**：核心主力机路径全部保持全绿，**当前无阻塞人工项**；仅保留实验性 `zizhan_cam_ife0=1` 白天画质对比、蓝牙外设配对（`PARK-05`）与室外搜星（`PARK-03`）按需选做。
+
+---
+
+> **📜 历史回退包：2026-12-22 Phase 104（`v71` 8 核 + `fix-unattended-v70-gpu-apps-v103-64g`，Carbon 门禁 #11 `DELIVERY_GATE_PASS`）**：
 > - **门禁结论**：独立 Carbon 交付门禁 #11（`UAT-67`，同步覆盖 `UAT-24`）在 8 核 `v71` + 64 GiB 活动 OS `fix-unattended-v70-gpu-apps-v103-64g` 上完成三波次 100% 静音实机回归、联合机审 `MACHINE_PASS`（`blocking_failure_count=0`）与 `100/100` 张 PNG 逐帧目视全绿（波次 1 `OBS-15/16` `14/14` + `15/15` PNG、波次 2 `18/18` 应用/音画/外屏深睡 `42/42` PNG、波次 3 `IMX766 C-PHY LOCKED 3/3` + 实拍入库 `Photos 107 -> 108` `43/43` PNG），详见 [Phase 104 门禁 #11 与 `UAT-68` 归档](2026-12-22-phase104-gate11-pass-and-v71-v103-candidate.md)。
 > - **最新 8 核在场有声候选包（`UAT-68` 纯主机离线封装，严禁无人值守启动）**：
 >   - 路径：`$ZIZHAN_SRC/out/delivery-20261222-v71-v103-attended/pong-xnu-initial.img`（`102,572,032 B`，SHA-256 `f8344dfa2ffc…` / `f8344dfa2ffcd3eda81da7aed9329dc9ef36022f133b28e26d45d12bc1338eef`，预链 `kernel.macho` `751be56bb70a…` 与门禁 #11 静音包逐字节一致，随包 `DELIVERY_MANIFEST.json`）。

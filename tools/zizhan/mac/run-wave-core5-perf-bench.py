@@ -49,6 +49,8 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
+RETURN_MARGIN_S = 85.0
+AUTO_LOCK_WAKE_INTERVAL_S = 25.0
 MIN_REDLINE_CATEGORIES = 13
 DEFAULT_COLD_RUNS = 3
 DEFAULT_SCROLL_SWIPES = 6
@@ -62,6 +64,10 @@ CORE5_APPS: tuple[dict[str, str], ...] = (
     {"key": "SenPlayer", "bundle": "bundle:com.wuziqi.SenPlayer", "klog_client": "SenPlayer"},
 )
 
+RE_BOOT_ARGS_ECHO = re.compile(
+    r"^\s*(?:boot-args\s*=|DARWINBOOT24:|kern\.(?:zizhan_)?bootargs\b|ZIZHAN_BOOT_ARGS:)",
+    re.IGNORECASE,
+)
 RE_GPU_BO_POOL = re.compile(
     r"PONG GPU BO:[^\n]*?pool\s+(\d+)\s*MiB,\s*in use\s+(\d+),?\s+peak\s+(\d+),\s*(?:pooled\s+\+\d+\s+)?fell back\s*\+(\d+)"
 )
@@ -377,9 +383,26 @@ def verify_silent_wave_image(image_path: Path) -> tuple[bool, str]:
     return True, f"ok ({', '.join(sources)})"
 
 
+def _extract_image_autoreset_s(image_path: Path, default_s: int = 420) -> int:
+    try:
+        guards = _load_boot_guards()
+        tokens, _sources = _extract_image_bootarg_tokens(image_path, guards)
+        ar = guards.parse_strict_darwinboot_autoreset(tokens)
+        if ar is not None and ar > 0:
+            return int(ar)
+    except Exception:
+        pass
+    return int(default_s)
+
+
+def _filter_non_bootargs_lines(klog_text: str) -> list[str]:
+    return [ln for ln in (klog_text or "").splitlines() if not RE_BOOT_ARGS_ECHO.search(ln)]
+
+
 def parse_latest_zc_counters(klog_text: str) -> dict[str, int] | None:
     """Parse latest `PONG ZC: frames=... fence_timeouts=... latch_timeouts=...` counters."""
-    matches = list(RE_PONG_ZC_FRAMES.finditer(klog_text or ""))
+    clean = "\n".join(_filter_non_bootargs_lines(klog_text))
+    matches = list(RE_PONG_ZC_FRAMES.finditer(clean))
     if not matches:
         return None
     m = matches[-1]
@@ -397,7 +420,7 @@ def parse_gpu_bo_pool_metrics(klog_text: str) -> dict[str, int]:
     peak_mib = 0
     last_in_use_mib = 0
     fell_back_max = 0
-    for line in (klog_text or "").splitlines():
+    for line in _filter_non_bootargs_lines(klog_text):
         m = RE_GPU_BO_POOL.search(line)
         if m:
             samples += 1
@@ -569,12 +592,14 @@ def run_core5_perf_bench_session(
     clock_fn: Callable[[], float] = time.monotonic,
     sleep_fn: Callable[[float], None] = time.sleep,
     settle_scale: float = 1.0,
+    budget_deadline: float | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Run UAT-59 Core-5 cold-launch latency & list scroll FPS benchmark against `:8089`."""
     shots_dir = out_dir / "shots"
     shots_dir.mkdir(parents=True, exist_ok=True)
     shots: list[dict[str, Any]] = []
     app_results: dict[str, dict[str, Any]] = {}
+    last_wake_t = clock_fn()
 
     def _slp(sec: float) -> None:
         if settle_scale > 0.0 and sec > 0.0:
@@ -582,6 +607,13 @@ def run_core5_perf_bench_session(
 
     def _rc(res: Any) -> int:
         return int(getattr(res, "returncode", 1))
+
+    def _ensure_wake(*, force: bool = False) -> None:
+        nonlocal last_wake_t
+        now = clock_fn()
+        if force or (now - last_wake_t) >= AUTO_LOCK_WAKE_INTERVAL_S:
+            zctl_fn(host, "open", "wake", timeout=15)
+            last_wake_t = clock_fn()
 
     def _cap(name: str) -> dict[str, Any]:
         path = shots_dir / name
@@ -598,18 +630,41 @@ def run_core5_perf_bench_session(
         res = zctl_fn(host, "log", "--since", "-1", "--tail", "32768", timeout=20)
         return parse_latest_zc_counters(getattr(res, "stdout", "") or "")
 
-    # Pre-step: keepalive & unlock to Home
+    # Pre-step: keepalive + wake + unlock to Home (avoid blind swipe across Today View under wori=4)
     zctl_fn(host, "keepalive", "600", timeout=15)
+    _ensure_wake(force=True)
     zctl_fn(host, "open", "unlock", timeout=15)
     _slp(1.2)
-    zctl_fn(host, "swipe", "1080", "1800", "1080", "440", "--ms", "200", timeout=15)
-    _slp(1.0)
     _cap("00-home-baseline.png")
 
     for app_idx, app in enumerate(CORE5_APPS, start=1):
         key = app["key"]
         bundle = app["bundle"]
+        if budget_deadline is not None and clock_fn() >= budget_deadline:
+            app_results[key] = {
+                "bundle": bundle,
+                "klog_client": app["klog_client"],
+                "ok": False,
+                "skipped_budget": True,
+                "cold_launch_samples_ms": [],
+                "cold_launch_p50_ms": None,
+                "cold_launch_p90_ms": None,
+                "cold_launch_min_ms": None,
+                "cold_launch_max_ms": None,
+                "scroll_swipes": 0,
+                "scroll_wall_s": 0.0,
+                "scroll_frames_delta": 0,
+                "scroll_fps": 0.0,
+                "frame_time_p50_ms": None,
+                "frame_time_p90_ms": None,
+                "fence_timeouts_delta": 0,
+                "latch_timeouts_delta": 0,
+                "dropped_frames": 0,
+                "scroll_shot_ok": False,
+            }
+            continue
         zctl_fn(host, "keepalive", "600", timeout=15)
+        _ensure_wake(force=True)
 
         cold_samples_ms: list[float] = []
         cmd_rcs: list[int] = []
@@ -617,6 +672,9 @@ def run_core5_perf_bench_session(
 
         # 1. Cold-launch latency sampling (N runs)
         for run_i in range(1, max(1, cold_runs) + 1):
+            if budget_deadline is not None and clock_fn() >= budget_deadline:
+                break
+            _ensure_wake(force=False)
             cmd_rcs.append(_rc(zctl_fn(host, "key", "home", "--ms", "60", timeout=15)))
             _slp(0.8)
             t0 = clock_fn()
@@ -631,10 +689,14 @@ def run_core5_perf_bench_session(
             _slp(0.5)
 
         # 2. Regular vertical list-scroll FPS & frame-time sampling
+        _ensure_wake(force=False)
         zc_before = _read_zc()
         scroll_t0 = clock_fn()
         swipe_durations_ms: list[float] = []
         for sw_i in range(1, max(1, scroll_swipes) + 1):
+            if budget_deadline is not None and clock_fn() >= budget_deadline:
+                break
+            _ensure_wake(force=False)
             st0 = clock_fn()
             if sw_i % 2 == 1:
                 rc_sw = _rc(
@@ -681,7 +743,7 @@ def run_core5_perf_bench_session(
         app_results[key] = {
             "bundle": bundle,
             "klog_client": app["klog_client"],
-            "ok": all(rc == 0 for rc in cmd_rcs) and launch_shots_ok and bool(scroll_sh.get("ok")),
+            "ok": all(rc == 0 for rc in cmd_rcs) and bool(cold_samples_ms) and launch_shots_ok and bool(scroll_sh.get("ok")),
             "cold_launch_samples_ms": cold_samples_ms,
             "cold_launch_p50_ms": percentile_val(cold_samples_ms, 50.0),
             "cold_launch_p90_ms": percentile_val(cold_samples_ms, 90.0),
@@ -699,7 +761,9 @@ def run_core5_perf_bench_session(
             "scroll_shot_ok": bool(scroll_sh.get("ok")),
         }
 
-    # Final health + full klog + klog-doctor + crash-triage + GPU BO / LiveWindow extraction
+    # Final keepalive + wake + health + full klog + klog-doctor + crash-triage + GPU BO / LiveWindow extraction
+    _ensure_wake(force=True)
+    zctl_fn(host, "keepalive", "360", timeout=15)
     hl = zctl_fn(host, "health", timeout=25)
     health_text = (getattr(hl, "stdout", "") or "").strip()
     health_rc = _rc(hl)
@@ -1032,6 +1096,10 @@ def run_wave_main(
                 return 1
             booted_ios = True
 
+        autoreset_s = _extract_image_autoreset_s(img, default_s=420)
+        boot_started = clock_fn()
+        budget_deadline = boot_started + max(60.0, float(autoreset_s) - RETURN_MARGIN_S)
+
         if not host:
             host = active_discover(130.0)
         summary["debugd_host_ready"] = bool(host)
@@ -1049,6 +1117,7 @@ def run_wave_main(
             clock_fn=clock_fn,
             sleep_fn=sleep_fn,
             settle_scale=args.settle_scale,
+            budget_deadline=budget_deadline,
         )
         summary.update(session_rep)
         verdict_ok = bool((session_rep.get("core5_perf_verdict") or {}).get("ok"))

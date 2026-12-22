@@ -277,6 +277,79 @@ class TestRunWaveCore5PerfBench(unittest.TestCase):
             self.assertFalse(v["checks"]["gpu_bo_pool_zero_fallback_ok"])
             self.assertFalse(v["checks"]["live_window_zero_refused_ok"])
 
+    def test_6_open_wake_antiloc_budget_clamp_and_bootargs_filter(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / "wake-check"
+            zctl_calls: list[tuple[str, ...]] = []
+            t_now = [0.0]
+
+            def _vsleep(sec: float) -> None:
+                t_now[0] += float(sec)
+
+            def _zctl(host: str, *zargs: str, timeout: float = 30.0):
+                zctl_calls.append(tuple(zargs))
+                cmd = zargs[0]
+                if cmd == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 64, 64, (80, 140, 200))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "log":
+                    if "--since" in zargs and zargs[zargs.index("--since") + 1] == "0":
+                        return SimpleNamespace(returncode=0, stdout=_healthy_perf_klog(), stderr="")
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout="PONG ZC: frames=1800 fence_timeouts=0 latch_timeouts=0\n",
+                        stderr="",
+                    )
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep = mod.run_core5_perf_bench_session(
+                host="127.0.0.1",
+                out_dir=out_dir,
+                cold_runs=2,
+                scroll_swipes=3,
+                zctl_fn=_zctl,
+                sleep_fn=_vsleep,
+                clock_fn=lambda: t_now[0],
+                settle_scale=1.0,
+                budget_deadline=335.0,
+            )
+            self.assertTrue(rep["core5_perf_verdict"]["ok"], rep["core5_perf_verdict"])
+            wake_calls = [c for c in zctl_calls if c == ("open", "wake")]
+            self.assertGreaterEqual(len(wake_calls), 7)
+            self.assertIn(("open", "unlock"), zctl_calls)
+            self.assertFalse(
+                any(c[:5] == ("swipe", "1080", "1800", "1080", "440") for c in zctl_calls),
+                "must use open wake/unlock instead of blind unlock swipe",
+            )
+
+            # Tight budget_deadline stops before exhausting return margin
+            t_now[0] = 0.0
+            _, rep_tight = mod.run_core5_perf_bench_session(
+                host="127.0.0.1",
+                out_dir=Path(td) / "tight-budget",
+                cold_runs=2,
+                scroll_swipes=3,
+                zctl_fn=_zctl,
+                sleep_fn=_vsleep,
+                clock_fn=lambda: t_now[0],
+                settle_scale=1.0,
+                budget_deadline=12.0,
+            )
+            skipped = [k for k, v in rep_tight["benchmark"]["apps"].items() if v.get("skipped_budget")]
+            self.assertGreater(len(skipped), 0)
+            self.assertLessEqual(t_now[0], 18.0)
+
+        # boot-args echo line must not pollute ZC or GPU BO parsing
+        boot_echo = (
+            "boot-args = -v PONG ZC: frames=99999 fence_timeouts=9 latch_timeouts=9\n"
+            "boot-args = -v PONG GPU BO: m2 1 x 1 us (max 1); pool 1536 MiB, in use 1 peak 9999, pooled +0 fell back +99, scattered +0\n"
+        )
+        self.assertIsNone(mod.parse_latest_zc_counters(boot_echo))
+        self.assertEqual(mod.parse_gpu_bo_pool_metrics(boot_echo)["samples"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

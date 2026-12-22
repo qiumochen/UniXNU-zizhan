@@ -29,35 +29,45 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
+AUTO_LOCK_WAKE_INTERVAL_S = 25.0
 ATTENDED_PATH_RE = re.compile(r"(?:^|[-_/.])attended(?:$|[-_/.])", re.IGNORECASE)
+RE_BOOT_ARGS_ECHO = re.compile(
+    r"^\s*(?:boot-args\s*=|DARWINBOOT24:|kern\.(?:zizhan_)?bootargs\b|ZIZHAN_BOOT_ARGS:)",
+    re.IGNORECASE,
+)
+
+
+def _filter_non_bootargs_klog(klog: str) -> str:
+    return "\n".join(ln for ln in (klog or "").splitlines() if not RE_BOOT_ARGS_ECHO.search(ln))
 
 
 def analyze_o2_klog(klog: str) -> dict:
     """Extract structured DU-812 O-2 + Carbon R7 health telemetry from a klog snapshot."""
-    dispext_registered = "O-2 secondary dispext0 registered" in klog
-    dispext_opened_by = re.findall(r"O-2 dispext0 UserClient opened by ([^\s]+)", klog)
-    dispext_swaps = [int(m) for m in re.findall(r"O-2 dispext0 swap #(\d+)", klog)]
-    hotplug_events = re.findall(r"O-2 dispext0 hotplug connected=(\d+) sec=(\d+) hp=(\d+)", klog)
-    set_dev_indices = [int(m) for m in re.findall(r"O-2 dispext0 SetDisplayDevice idx=(\d+)", klog)]
-    digital_out_acks = len(re.findall(r"O-2 dispext0 SetDigitalOutMode ack", klog))
-    external0_seen = bool(re.search(r"\bexternal-0\b", klog))
+    clean_klog = _filter_non_bootargs_klog(klog)
+    dispext_registered = "O-2 secondary dispext0 registered" in clean_klog
+    dispext_opened_by = re.findall(r"O-2 dispext0 UserClient opened by ([^\s]+)", clean_klog)
+    dispext_swaps = [int(m) for m in re.findall(r"O-2 dispext0 swap #(\d+)", clean_klog)]
+    hotplug_events = re.findall(r"O-2 dispext0 hotplug connected=(\d+) sec=(\d+) hp=(\d+)", clean_klog)
+    set_dev_indices = [int(m) for m in re.findall(r"O-2 dispext0 SetDisplayDevice idx=(\d+)", clean_klog)]
+    digital_out_acks = len(re.findall(r"O-2 dispext0 SetDigitalOutMode ack", clean_klog))
+    external0_seen = bool(re.search(r"\bexternal-0\b", clean_klog))
     swap_dest_rects: list[str] = []
     for x, y, w, h in re.findall(
         r"(?:O-2 dispext0 swap #\d+|ZIZHAN_OUTER_NATIVE:\s+frame\s+#\d+)[^\r\n]*\bdst=(-?\d+),(-?\d+)\s+(\d+)x(\d+)",
-        klog,
+        clean_klog,
     ):
         rect = f"{{{x},{y},{w},{h}}}"
         if rect not in swap_dest_rects:
             swap_dest_rects.append(rect)
-    for x, y, w, h in re.findall(r"SWAP_DEST=\{(-?\d+),(-?\d+),(\d+),(\d+)\}", klog):
+    for x, y, w, h in re.findall(r"SWAP_DEST=\{(-?\d+),(-?\d+),(\d+),(\d+)\}", clean_klog):
         rect = f"{{{x},{y},{w},{h}}}"
         if rect not in swap_dest_rects:
             swap_dest_rects.append(rect)
-    o3_kills = len(re.findall(r"O-3 soft-reload backboardd", klog))
-    legacy_clock_flashes = len(re.findall(r"blank->clock|sleep-wake-clock", klog))
-    stray_sleep_bounces = len(re.findall(r"desktop-display-off|toggle desktop->clock", klog))
-    wifi_drops = len(re.findall(r"PONG WIFI: link down", klog))
-    native_frames = [int(m) for m in re.findall(r"ZIZHAN_OUTER_NATIVE: frame #(\d+)", klog)]
+    o3_kills = len(re.findall(r"O-3 soft-reload backboardd", clean_klog))
+    legacy_clock_flashes = len(re.findall(r"blank->clock|sleep-wake-clock", clean_klog))
+    stray_sleep_bounces = len(re.findall(r"desktop-display-off|toggle desktop->clock", clean_klog))
+    wifi_drops = len(re.findall(r"PONG WIFI: link down", clean_klog))
+    native_frames = [int(m) for m in re.findall(r"ZIZHAN_OUTER_NATIVE: frame #(\d+)", clean_klog)]
     return {
         "dispext0_registered": dispext_registered,
         "dispext0_clients": dispext_opened_by,
@@ -146,6 +156,10 @@ class OuterO2Client:
         _, _, data = self._req("GET", "/api/status")
         return json.loads(data.decode("utf-8"))
 
+    def keepalive(self, seconds: int = 480) -> dict:
+        _, _, data = self._req("POST", "/api/keepalive?" + urllib.parse.urlencode({"seconds": int(seconds)}))
+        return json.loads(data.decode("utf-8"))
+
     def open_action(self, target: str) -> dict:
         _, _, data = self._req("POST", "/api/open?" + urllib.parse.urlencode({"target": target}))
         return json.loads(data.decode("utf-8"))
@@ -188,6 +202,42 @@ class OuterO2Client:
         return b"".join(chunks).decode("utf-8", errors="replace")
 
 
+def _safe_keepalive(cli: Any, seconds: int = 480) -> None:
+    fn = getattr(cli, "keepalive", None)
+    if callable(fn):
+        try:
+            fn(int(seconds))
+        except Exception:
+            pass
+
+
+def _safe_open_action(cli: Any, target: str) -> None:
+    fn = getattr(cli, "open_action", None)
+    if callable(fn):
+        try:
+            fn(target)
+        except Exception:
+            pass
+
+
+def _sleep_with_wake_guard(
+    cli: Any,
+    duration_s: float,
+    *,
+    wake_interval_s: float = AUTO_LOCK_WAKE_INTERVAL_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    rem = max(0.0, float(duration_s))
+    interval = max(1.0, float(wake_interval_s))
+    while rem > 0.0:
+        chunk = min(rem, interval)
+        sleep_fn(chunk)
+        rem -= chunk
+        if rem > 0.0:
+            _safe_open_action(cli, "wake")
+            _safe_keepalive(cli, 480)
+
+
 def _write_json_atomic(path: Path, obj: dict) -> None:
     import tempfile
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -213,6 +263,7 @@ def run_wave_outer_o2(
     *,
     fold_hold_s: float = 5.0,
     settle_s: float = 2.5,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict:
     """Execute full O-2 fold/hold/unfold real-user-path verification and write o2-report.json."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -226,32 +277,37 @@ def run_wave_outer_o2(
     st_unfolded_2: dict = {}
     shot_unfolded: dict = {}
     zc_before_unfold = 0
+    folded_closed = False
 
     try:
+        _safe_keepalive(cli, 480)
         st0 = cli.status()
         sb_before = int(st0.get("hot_ui_sb_execs", st0.get("sb_execs", 0)))
         report["status_initial"] = st0
 
+        cli.open_action("wake")
         cli.open_action("unlock")
         if settle_s > 0:
-            time.sleep(settle_s)
+            _sleep_with_wake_guard(cli, settle_s, sleep_fn=sleep_fn)
         report["shot_initial"] = cli.screenshot(shots_dir / "01-o2-initial-inner.png", panel="inner")
 
         # Exercise dispext0 hotplug disconnect -> reconnect without killing backboardd
         report["hotplug_off"] = cli.sysctl_set("kern.zizhan_outer_mode", "1")
         if settle_s > 0:
-            time.sleep(settle_s)
+            _sleep_with_wake_guard(cli, settle_s, sleep_fn=sleep_fn)
         report["hotplug_on"] = cli.sysctl_set("kern.zizhan_outer_mode", "2")
         if settle_s > 0:
-            time.sleep(settle_s)
+            _sleep_with_wake_guard(cli, settle_s, sleep_fn=sleep_fn)
 
-        # Real-user fold -> unlock -> 5 s idle hold (O3-FAIL-03 guard)
+        # Real-user fold -> unlock -> idle hold (O3-FAIL-03 guard; chunks >25s with open wake)
+        folded_closed = True
         report["fold_closed"] = cli.fold("closed")
         if settle_s > 0:
-            time.sleep(settle_s)
+            _sleep_with_wake_guard(cli, settle_s, sleep_fn=sleep_fn)
+        cli.open_action("wake")
         cli.open_action("unlock")
         if fold_hold_s > 0:
-            time.sleep(fold_hold_s)
+            _sleep_with_wake_guard(cli, fold_hold_s, sleep_fn=sleep_fn)
         st_folded = cli.status()
         report["status_folded_after_hold"] = st_folded
         report["shot_folded_outer"] = cli.screenshot(shots_dir / "02-o2-folded-outer.png", panel="outer")
@@ -259,11 +315,13 @@ def run_wave_outer_o2(
         # Real-user unfold -> verify inner display alive & :8089 responsive (O3-FAIL-04 guard)
         zc_before_unfold = int(st_folded.get("zc_flipped_tag", st_folded.get("zc_tag", 0)))
         report["fold_open"] = cli.fold("open")
+        folded_closed = False
+        cli.open_action("wake")
         if settle_s > 0:
-            time.sleep(settle_s)
+            _sleep_with_wake_guard(cli, settle_s, sleep_fn=sleep_fn)
         st_unfolded_1 = cli.status()
         if settle_s > 0:
-            time.sleep(min(settle_s, 1.5))
+            _sleep_with_wake_guard(cli, min(settle_s, 1.5), sleep_fn=sleep_fn)
         st_unfolded_2 = cli.status()
         report["status_unfolded"] = st_unfolded_2
         shot_unfolded = cli.screenshot(shots_dir / "03-o2-unfolded-inner.png", panel="inner")
@@ -271,11 +329,20 @@ def run_wave_outer_o2(
     except Exception as exc:
         report["error"] = str(exc)
     finally:
-        # Restore hardware hall auto before finishing
+        # Restore unfolded Hall state + auto and keep inner display awake so :8089 stays online for return
+        if folded_closed:
+            try:
+                cli.fold("open")
+            except Exception:
+                pass
         try:
             cli.fold("auto")
         except Exception:
             pass
+        _safe_open_action(cli, "wake")
+        if folded_closed:
+            _safe_open_action(cli, "unlock")
+        _safe_keepalive(cli, 360)
 
         klog = ""
         try:

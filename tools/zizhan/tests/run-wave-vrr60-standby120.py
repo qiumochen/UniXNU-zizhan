@@ -86,6 +86,9 @@ class _MockLongSoakDevice:
         self.sleep_calls = 0
         self.vrr_to60 = 0
         self.vrr_to120 = 0
+        self.open_targets: list[str] = []
+        self.input_calls: list[dict[str, str]] = []
+        self.power_calls: list[dict[str, str]] = []
         self.klog_lines: list[str] = [
             "Darwin Kernel Version 24.6.0: arm64",
             "Pong RAM: 11 owned banks, 10207 MiB managed before kernel reservations, 4 KiB pages",
@@ -182,15 +185,24 @@ class _MockLongSoakDevice:
                     self._send(404, b'{"ok":false,"error":"readonly"}')
                     return
                 if parsed.path == "/api/power":
+                    with dev.lock:
+                        dev.power_calls.append({k: v[0] for k, v in qs.items() if v})
                     if not dev.support_api_power:
                         self._send(404, b'{"ok":false}')
                         return
                     dev._append_standby_window_klog()
                     self._send(200, b'{"ok":true,"scheduled_wake":true}')
                     return
+                if parsed.path == "/api/open":
+                    with dev.lock:
+                        dev.open_targets.append((qs.get("target") or [""])[0])
+                    self._send(200, b'{"ok":true}')
+                    return
                 if parsed.path == "/api/input":
                     op = (qs.get("op") or [""])[0]
                     name = (qs.get("name") or [""])[0]
+                    with dev.lock:
+                        dev.input_calls.append({k: v[0] for k, v in qs.items() if v})
                     if dev.mode == "vrr60" and op == "swipe":
                         with dev.lock:
                             dev.vrr_to120 += 1
@@ -619,6 +631,163 @@ class TestWaveVrr60Standby120(unittest.TestCase):
             self.assertNotIn("post_clean_reboot", summ)
             self.assertFalse(any("lan-rescue.py" in " ".join(c) and "reboot" in c for c in calls))
             self.assertFalse(any("usb-attach.py" in " ".join(c) or "usbkick.sh" in " ".join(c) for c in calls))
+
+    def test_vrr60_idle_dwell_slices_with_open_wake_antiloc(self) -> None:
+        dev = _MockLongSoakDevice(mode="vrr60", vrr_skips=0, vrr_res=0)
+        dev.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cli = self.mod.LongSoakClient("127.0.0.1", debugd_port=dev.port, timeout=5.0)
+                t_now = [0.0]
+                sleep_chunks: list[float] = []
+                wake_times: list[float] = []
+                orig_open = cli.open_target
+
+                def _tracked_open(target: str, *, timeout: float = 15.0) -> int:
+                    if target == "wake":
+                        wake_times.append(t_now[0])
+                    return orig_open(target, timeout=timeout)
+
+                def _vsleep(sec: float) -> None:
+                    sleep_chunks.append(float(sec))
+                    t_now[0] += float(sec)
+
+                cli.open_target = _tracked_open  # type: ignore[method-assign]
+                rep = self.mod.run_vrr60_session(
+                    client=cli,
+                    out_dir=Path(td) / "vrr-slices",
+                    brightness_bands=[0.65],
+                    rounds_per_band=1,
+                    round_s=300.0,
+                    active_swipes=2,
+                    idle_dwell_s=8.0,
+                    settle_scale=1.0,
+                    budget_deadline=3450.0,
+                    sleep_fn=_vsleep,
+                    clock_fn=lambda: t_now[0],
+                )
+                self.assertTrue(rep["wave_verdict"]["ok"], rep["wave_verdict"])
+                self.assertTrue(sleep_chunks)
+                self.assertLessEqual(max(sleep_chunks), self.mod.VRR_MAX_IDLE_SLICE_S)
+                self.assertTrue(any(c >= 8.0 for c in sleep_chunks), "must preserve >=8s idle dwell for 120->60Hz VRR")
+                self.assertGreaterEqual(rep["wake_pulses"], 10)
+                max_wake_gap = max(b - a for a, b in zip(wake_times, wake_times[1:]))
+                self.assertLessEqual(max_wake_gap, 35.0)
+        finally:
+            dev.stop()
+
+    def test_standby120_kernel_wake_alignment_and_live_safety_gates(self) -> None:
+        # 1. resolve_standby_sleep_plan truth table
+        plan_blocked = self.mod.resolve_standby_sleep_plan(
+            autoreset_s=7800,
+            return_margin_s=150.0,
+            windows=8,
+            requested_window_sleep_s=900.0,
+            kernel_sleep_wake_s=0,
+        )
+        self.assertEqual(plan_blocked["wake_mechanism"], "blocked_no_kernel_wake_timer")
+        self.assertFalse(plan_blocked["safe_for_unattended_live"])
+        self.assertGreaterEqual(plan_blocked["effective_return_margin_s"], 180.0)
+
+        plan_pre_ws = self.mod.resolve_standby_sleep_plan(
+            autoreset_s=3600,
+            return_margin_s=150.0,
+            windows=4,
+            requested_window_sleep_s=2.0,
+            kernel_sleep_wake_s=0,
+        )
+        self.assertEqual(plan_pre_ws["wake_mechanism"], "userspace_repeat_pre_willsleep")
+        self.assertTrue(plan_pre_ws["safe_for_unattended_live"])
+        self.assertEqual(plan_pre_ws["repeat_after_ms"], 2000)
+
+        plan_cntv = self.mod.resolve_standby_sleep_plan(
+            autoreset_s=7800,
+            return_margin_s=150.0,
+            windows=10,
+            requested_window_sleep_s=600.0,
+            kernel_sleep_wake_s=900,
+            autosleep_s=4,
+            boot_grace_s=90,
+        )
+        self.assertEqual(plan_cntv["wake_mechanism"], "kernel_cntv_timer")
+        self.assertTrue(plan_cntv["safe_for_unattended_live"])
+        self.assertEqual(plan_cntv["effective_window_sleep_s"], 900.0)
+        self.assertEqual(plan_cntv["effective_windows"], 8)
+        self.assertGreaterEqual(plan_cntv["effective_return_margin_s"], 180.0)
+
+        # 2. trigger_deep_sleep on real debugd (no /api/power endpoint -> 404)
+        dev_real_dbg = _MockLongSoakDevice(mode="standby120", support_api_power=False)
+        dev_real_dbg.start()
+        try:
+            cli = self.mod.LongSoakClient("127.0.0.1", debugd_port=dev_real_dbg.port, timeout=5.0)
+            refused = cli.trigger_deep_sleep(900.0, kernel_sleep_wake_s=0)
+            self.assertFalse(refused["ok"])
+            self.assertIn("refused_unbounded_deep_sleep", refused.get("error", ""))
+            self.assertEqual(dev_real_dbg.input_calls, [], "must never send un-wakable power key when sleep_wake_s=0")
+
+            short_ok = cli.trigger_deep_sleep(2.0, kernel_sleep_wake_s=0)
+            self.assertTrue(short_ok["ok"])
+            self.assertEqual(short_ok["method"], "api_input_power_repeat_pre_willsleep")
+            self.assertEqual(short_ok["repeat_after_ms"], 2000)
+
+            cntv_ok = cli.trigger_deep_sleep(900.0, kernel_sleep_wake_s=900)
+            self.assertTrue(cntv_ok["ok"])
+            self.assertEqual(cntv_ok["method"], "kernel_cntv_timer_power_key")
+            self.assertEqual(cntv_ok["repeat_after_ms"], 0)
+        finally:
+            dev_real_dbg.stop()
+
+        # 3. Live run_wave_main refuses image with zizhan_sleep_wake_s=0 before touching device
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sb_no_wake = _make_fake_boot_image(
+                root,
+                name="unattended-v71-standby120-silent",
+                toml_args="-v keepsyms=1 cpus=8 pong_autoreset=7800",
+            )
+            called_cmds: list[list[str]] = []
+
+            def _fake_cmd(cmd, *, env, timeout=60.0):
+                called_cmds.append(list(cmd))
+                return SimpleNamespace(returncode=0, stdout="DRY_RUN OK", stderr="")
+
+            rc_live = self.mod.run_wave_main(
+                ["--mode", "standby120", "--image", str(sb_no_wake), "--out", str(root / "live-blocked")],
+                run_cmd_fn=_fake_cmd,
+            )
+            self.assertEqual(rc_live, 2)
+            self.assertEqual(called_cmds, [], "live standby120 without zizhan_sleep_wake_s must refuse pre-boot")
+
+            # 4. CNTV timer session stops cleanly before intruding on >=180s return margin
+            dev_cntv = _MockLongSoakDevice(mode="standby120", support_api_power=False, standby_mw=350)
+            dev_cntv.start()
+            try:
+                t_now = [100.0]
+
+                def _vsleep(sec: float) -> None:
+                    t_now[0] += float(sec)
+
+                cli_c = self.mod.LongSoakClient("127.0.0.1", debugd_port=dev_cntv.port, timeout=5.0)
+                rep_c = self.mod.run_standby120_session(
+                    client=cli_c,
+                    out_dir=root / "cntv-margin",
+                    windows=8,
+                    window_sleep_s=900.0,
+                    kernel_sleep_wake_s=900,
+                    autosleep_s=4,
+                    boot_grace_s=90,
+                    settle_scale=1.0,
+                    budget_deadline=100.0 + 2100.0,
+                    sleep_fn=_vsleep,
+                    clock_fn=lambda: t_now[0],
+                )
+                self.assertTrue(rep_c["wave_verdict"]["ok"], rep_c["wave_verdict"])
+                self.assertEqual(rep_c["windows_completed"], 2)
+                self.assertTrue(rep_c["stopped_for_return_margin"])
+                self.assertTrue(all(w["planned_sleep_s"] == 900.0 for w in rep_c["windows"]))
+                self.assertLessEqual(t_now[0], 100.0 + 2100.0)
+            finally:
+                dev_cntv.stop()
 
 
 if __name__ == "__main__":

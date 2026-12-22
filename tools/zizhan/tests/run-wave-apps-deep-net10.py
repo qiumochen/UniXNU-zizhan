@@ -47,6 +47,50 @@ def _make_png_bytes(width: int, height: int, rgb: tuple[int, int, int]) -> bytes
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
 
 
+def _make_dark_mode_ui_png_bytes(width: int = 180, height: int = 160) -> bytes:
+    """Build a synthetic dark-mode Files.app PNG: ~98.5% black + crisp interior floating tab pill."""
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            # Interior floating dark-mode pill (outside 2.5% edge margin) with bright label pixels
+            if 6 <= x <= 12 and 52 <= y <= 108:
+                if 8 <= x <= 10 and (y % 4 != 0):
+                    rows.extend((150, 155, 160))
+                else:
+                    rows.extend((42, 44, 48))
+            elif x == width - 2 and 48 <= y <= 112:
+                rows.extend((220, 220, 220))
+            else:
+                rows.extend((0, 0, 0))
+    idat = zlib.compress(bytes(rows))
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+def _make_edge_only_blank_png_bytes(width: int = 180, height: int = 160) -> bytes:
+    """Build a blank sleep/splash PNG with ONLY top status bar & bottom home indicator."""
+    def _chunk(ctype: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(ctype + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + ctype + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)
+        for x in range(width):
+            if (y < 3 and (x < 25 or x > width - 20)) or (y >= height - 2 and 60 <= x <= 120):
+                rows.extend((200, 200, 200))
+            else:
+                rows.extend((0, 0, 0))
+    idat = zlib.compress(bytes(rows))
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
 def _make_minimal_arm64_macho(*, rpaths: tuple[str, ...] = ("/usr/lib/swift",)) -> bytes:
     """Build a minimal valid thin arm64 iOS Mach-O with 4K header padding for offline preflight tests."""
     # LC_SEGMENT_64 (__TEXT) with 1 section at offset 4096 (leaves ample header padding for 4K signing)
@@ -177,16 +221,32 @@ class _MockDeviceCluster:
         self,
         *,
         kobi_impeller_boundary: bool = False,
+        kobi_runtime_sigabrt: bool = False,
+        delta_no_jit_sigtrap: bool = False,
+        delta_sigsegv: bool = False,
+        ppsspp_black_canvas: bool = False,
+        files_dark_mode_ui: bool = False,
+        boot_args_ufs_echo: bool = False,
+        wake_display_lag_polls: int = 0,
         wake_fail_round: int | None = None,
         inject_redline: str | None = None,
         bo_fell_back: int = 0,
         inject_ufs_timeout: bool = False,
+        inject_ui_core_crash: bool = False,
     ) -> None:
         self.kobi_impeller_boundary = kobi_impeller_boundary
+        self.kobi_runtime_sigabrt = kobi_runtime_sigabrt
+        self.delta_no_jit_sigtrap = delta_no_jit_sigtrap
+        self.delta_sigsegv = delta_sigsegv
+        self.ppsspp_black_canvas = ppsspp_black_canvas
+        self.files_dark_mode_ui = files_dark_mode_ui
+        self.boot_args_ufs_echo = boot_args_ufs_echo
+        self.wake_display_lag_polls = wake_display_lag_polls
         self.wake_fail_round = wake_fail_round
         self.inject_redline = inject_redline
         self.bo_fell_back = bo_fell_back
         self.inject_ufs_timeout = inject_ufs_timeout
+        self.inject_ui_core_crash = inject_ui_core_crash
 
         self.lock = threading.Lock()
         self.uploaded: dict[str, bytes] = {}
@@ -194,6 +254,9 @@ class _MockDeviceCluster:
         self.opened: list[str] = []
         self.inputs: list[dict[str, str]] = []
         self.wake_count = 0
+        self.sleep_wake_round = 0
+        self.round_status_polls = 0
+        self.current_app = ""
         self.shot_seq = 0
         self.klog_lines: list[str] = [
             "Darwin Kernel Version 24.6.0: arm64",
@@ -202,10 +265,20 @@ class _MockDeviceCluster:
             f"PONG GPU BO: m2 120 x 140 us (max 1800); pool 1536 MiB, in use 480 peak 640, pooled +120 fell back +{bo_fell_back}, scattered +0",
             "PONG ZC: frames=1400 fence_timeouts=0 latch_timeouts=0 slot_none_free=0",
         ]
+        if boot_args_ufs_echo:
+            self.klog_lines.append(
+                "com.apple.xpc.launchd|2026-12-21 11:30:52.335087 <Notice>: boot-args = -v cpus=8 "
+                "pong_ufs_readwrite=1 ml-timeout-lock-panic-scale=40 pong_autoreset=420"
+            )
         if inject_redline:
             self.klog_lines.append(inject_redline)
         if inject_ufs_timeout:
             self.klog_lines.append("PongUFS: cmd timeout slot=3 req=0x12")
+        if inject_ui_core_crash:
+            self.klog_lines.append(
+                "com.apple.xpc.launchd|2026-12-22 15:56:40.100000 (system/com.apple.SpringBoard [7]) "
+                "<Notice>: exited due to SIGSEGV | sent by exc handler[7], ran for 95000ms"
+            )
 
         self.installer_srv: ThreadingHTTPServer | None = None
         self.debugd_srv: ThreadingHTTPServer | None = None
@@ -313,8 +386,18 @@ class _MockDeviceCluster:
                 qs = urllib.parse.parse_qs(parsed.query)
                 if parsed.path in ("/api/status", "/health"):
                     with cluster.lock:
-                        cur_wake = cluster.wake_count
-                    if cluster.wake_fail_round is not None and cur_wake == cluster.wake_fail_round:
+                        cur_round = cluster.sleep_wake_round
+                        cluster.round_status_polls += 1
+                        disp_pwr = (
+                            0
+                            if (
+                                cluster.wake_display_lag_polls > 0
+                                and cur_round > 0
+                                and cluster.round_status_polls <= cluster.wake_display_lag_polls
+                            )
+                            else 1
+                        )
+                    if cluster.wake_fail_round is not None and cur_round == cluster.wake_fail_round:
                         self.send_response(503)
                         self.end_headers()
                         return
@@ -325,7 +408,7 @@ class _MockDeviceCluster:
                             "uptime_ms": 95000,
                             "klog_total_bytes": klen,
                             "autoreset_rem_s": 320,
-                            "inner_display_pwr": 1,
+                            "inner_display_pwr": disp_pwr,
                         }
                     ).encode("utf-8")
                     self.send_response(200)
@@ -350,8 +433,14 @@ class _MockDeviceCluster:
                     with cluster.lock:
                         cluster.shot_seq += 1
                         seq = cluster.shot_seq
-                    rgb = (40 + (seq * 13) % 140, 90, 150)
-                    png = _make_png_bytes(48, 48, rgb)
+                        cur_app = cluster.current_app
+                    if cluster.ppsspp_black_canvas and cur_app == "bundle:org.ppsspp.ppsspp":
+                        png = _make_png_bytes(48, 48, (0, 0, 0))
+                    elif cluster.files_dark_mode_ui and cur_app == "bundle:com.apple.DocumentsApp":
+                        png = _make_dark_mode_ui_png_bytes(180, 160)
+                    else:
+                        rgb = (40 + (seq * 13) % 140, 90, 150)
+                        png = _make_png_bytes(48, 48, rgb)
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
                     self.send_header("Content-Length", str(len(png)))
@@ -373,6 +462,8 @@ class _MockDeviceCluster:
                         cluster.opened.append(target)
                         if target == "wake":
                             cluster.wake_count += 1
+                        elif target.startswith("bundle:"):
+                            cluster.current_app = target
                     if target == "bundle:opensource.kobi" and cluster.kobi_impeller_boundary:
                         cluster._append_klog(
                             "Runner[512]: Impeller opt-out unavailable.",
@@ -380,6 +471,25 @@ class _MockDeviceCluster:
                             "Pong UI crash: Runner[512] abort ns=10 code=0xdeadbeef "
                             "pc=0x104002222 lr=0x104002200 sp=0x16f000000 cache_slide=0x10000000 "
                             "why=FlutterDarwinContextMetalImpeller",
+                        )
+                    elif target == "bundle:opensource.kobi" and cluster.kobi_runtime_sigabrt:
+                        cluster._append_klog(
+                            "Pong Metal: real Vulkan-backed device created status=0x0",
+                            "com.apple.xpc.launchd|2026-12-22 15:56:15.163276 "
+                            "(user/501/UIKitApplication:opensource.kobi[c469][rb-legacy] [396]) "
+                            "<Notice>: exited due to SIGABRT | sent by Runner[396], ran for 3584ms",
+                        )
+                    elif target == "bundle:com.rileytestut.Delta" and cluster.delta_no_jit_sigtrap:
+                        cluster._append_klog(
+                            "com.apple.xpc.launchd|2026-12-22 15:56:30.331416 "
+                            "(user/501/UIKitApplication:com.rileytestut.Delta[0d30][rb-legacy] [407]) "
+                            "<Notice>: exited due to SIGTRAP | sent by exc handler[407], ran for 550ms",
+                        )
+                    elif target == "bundle:com.rileytestut.Delta" and cluster.delta_sigsegv:
+                        cluster._append_klog(
+                            "com.apple.xpc.launchd|2026-12-22 15:56:30.331416 "
+                            "(user/501/UIKitApplication:com.rileytestut.Delta[0d30][rb-legacy] [407]) "
+                            "<Notice>: exited due to SIGSEGV | sent by exc handler[407], ran for 550ms",
                         )
                     elif target == "zizhancompat://fileops":
                         cluster._append_klog(
@@ -399,7 +509,12 @@ class _MockDeviceCluster:
                 if parsed.path in ("/api/keepalive", "/api/input", "/api/reboot"):
                     if parsed.path == "/api/input":
                         with cluster.lock:
-                            cluster.inputs.append({k: v[0] for k, v in qs.items()})
+                            inp = {k: v[0] for k, v in qs.items()}
+                            cluster.inputs.append(inp)
+                            if inp.get("op") == "key" and inp.get("name") == "power":
+                                cluster.sleep_wake_round += 1
+                                cluster.round_status_polls = 0
+                                cluster.current_app = ""
                     body = b'{"ok":true}'
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
@@ -970,6 +1085,230 @@ class TestRunWaveAppsDeepNet10(unittest.TestCase):
                 mod._write_json_atomic(dest, {"bad": object()})
             self.assertEqual(json.loads(dest.read_text(encoding="utf-8"))["status"], "PASS")
             self.assertEqual([p.name for p in dest.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_10_ufs_bootargs_echo_ignored_while_real_ufs_timeout_caught(self) -> None:
+        mod = _load_mod()
+        boot_args_klog = (
+            "com.apple.xpc.launchd|2026-12-21 11:30:52.335087 <Notice>: boot-args = -v keepsyms=1 cpus=8 "
+            "pong_ufs_readwrite=1 ml-timeout-lock-panic-scale=40 pong_autoreset=420\n"
+            "PONG GPU BO: m2 10 x 100 us (max 500); pool 1536 MiB, in use 400 peak 500, pooled +10 fell back +0\n"
+        )
+        m_clean = mod.analyze_wave_klog_metrics(boot_args_klog)
+        self.assertEqual(m_clean["ufs_timeout_count"], 0)
+        self.assertEqual(m_clean["ufs_timeout_samples"], [])
+
+        m_real = mod.analyze_wave_klog_metrics(boot_args_klog + "PongUFS: cmd timeout slot=3 req=0x12\n")
+        self.assertEqual(m_real["ufs_timeout_count"], 1)
+
+    def test_11_dark_mode_files_ui_vs_blank_sleep_screen(self) -> None:
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p_dark = root / "files-dark.png"
+            p_dark.write_bytes(_make_dark_mode_ui_png_bytes(180, 160))
+            res_strict = mod.analyze_png(p_dark, allow_dark_mode_ui=False)
+            self.assertFalse(res_strict["ok"], res_strict)
+            res_dark = mod.analyze_png(p_dark, allow_dark_mode_ui=True)
+            self.assertTrue(res_dark["ok"], res_dark)
+            self.assertTrue(res_dark["dark_mode_ui_detected"])
+
+            p_edge = root / "sleep-edge-only.png"
+            p_edge.write_bytes(_make_edge_only_blank_png_bytes(180, 160))
+            self.assertFalse(mod.analyze_png(p_edge, allow_dark_mode_ui=True)["ok"])
+
+            p_black = root / "dead-black.png"
+            p_black.write_bytes(_make_png_bytes(180, 160, (0, 0, 0)))
+            self.assertFalse(mod.analyze_png(p_black, allow_dark_mode_ui=True)["ok"])
+
+    def test_12_uat48_display_pwr_wait_does_not_inflate_recover_ms(self) -> None:
+        mod = _load_mod()
+        cluster = _MockDeviceCluster(wake_display_lag_polls=3)
+        cluster.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                fake_now = {"t": 50.0}
+
+                def _clock() -> float:
+                    return fake_now["t"]
+
+                def _sleep(sec: float) -> None:
+                    fake_now["t"] += sec
+
+                client = mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=cluster.debugd_port,
+                    installer_port=cluster.installer_port,
+                    timeout=5.0,
+                )
+                st48, shots48 = mod._run_uat48_wifi_wake_rounds(
+                    client=client,
+                    shots_dir=Path(td) / "shots",
+                    rounds=2,
+                    sleep_s=2.5,
+                    max_recover_ms=3000.0,
+                    poll_timeout_s=5.0,
+                    settle_scale=1.0,
+                    sleep_fn=_sleep,
+                    clock_fn=_clock,
+                )
+                self.assertTrue(st48["ok"], st48)
+                self.assertEqual(len(shots48), 2)
+                self.assertTrue(all(s["ok"] for s in shots48))
+                for r in st48["rounds"]:
+                    # Display-power polling waited ~0.75s + 0.8s settle, yet recover_ms stays pure network latency (~0ms).
+                    self.assertLess(r["recover_ms"], 100.0)
+                    self.assertEqual(r["inner_display_pwr"], 1)
+        finally:
+            cluster.stop()
+
+    def test_13_real_wave3_honest_boundaries_and_strict_ui_core_never_exempt(self) -> None:
+        mod = _load_mod()
+        cluster = _MockDeviceCluster(
+            kobi_runtime_sigabrt=True,
+            delta_no_jit_sigtrap=True,
+            ppsspp_black_canvas=True,
+            files_dark_mode_ui=True,
+            boot_args_ufs_echo=True,
+        )
+        cluster.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                sb_ipa = _make_fake_ipa(
+                    root / "sameboy.ipa",
+                    app_name="SameBoy",
+                    bundle_id="com.github.liji32.sameboy.ios",
+                    executable="SameBoy",
+                )
+                kobi_ipa = _make_fake_ipa(
+                    root / "kobi.ipa",
+                    app_name="Runner",
+                    bundle_id="opensource.kobi",
+                    executable="Runner",
+                    flt_enable_impeller=False,
+                )
+                client = mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=cluster.debugd_port,
+                    installer_port=cluster.installer_port,
+                    timeout=10.0,
+                )
+                rep = mod.run_wave_session(
+                    client=client,
+                    out_dir=root / "out-wave3-boundaries",
+                    sameboy_ipa=sb_ipa,
+                    kobi_ipa=kobi_ipa,
+                    wake_rounds=2,
+                    settle_scale=0.0,
+                    sleep_fn=lambda _s: None,
+                    zctl_health_fn=lambda _h: SimpleNamespace(
+                        returncode=0,
+                        stdout="Crashes: 5\nDaemon split: ui_core=0 telemetry_bg=3 (blocking=2)\n",
+                    ),
+                )
+                st = rep["stages"]
+                self.assertEqual(st["uat54_sameboy"]["status"], "PASS")
+                self.assertEqual(st["uat55_kobi"]["status"], "HONEST_BOUNDARY_FLUTTER_RUNTIME_SIGABRT")
+                self.assertTrue(st["uat55_kobi"]["honest_boundary"])
+                self.assertEqual(st["uat57_heavy_apps"]["status"], "PASS_WITH_HONEST_BOUNDARIES")
+                by_slug = {a["slug"]: a for a in st["uat57_heavy_apps"]["apps"]}
+                self.assertEqual(by_slug["ppsspp"]["status"], "HONEST_BOUNDARY_BLACK_CANVAS_ZERO_CRASH")
+                self.assertEqual(by_slug["delta"]["status"], "HONEST_BOUNDARY_NO_JIT_SIGTRAP")
+                self.assertEqual(by_slug["ish"]["status"], "PASS")
+                self.assertEqual(st["uat46_files_storage"]["status"], "PASS")
+                self.assertEqual(st["uat48_wifi_wake10"]["status"], "PASS")
+
+                v = rep["wave_verdict"]
+                self.assertTrue(v["ok"], v)
+                self.assertEqual(v["ufs_timeout_count"], 0)
+                self.assertEqual(v["triage_blocking_raw_count"], 2)
+                self.assertEqual(v["triage_boundary_exempt_count"], 2)
+                self.assertEqual(v["triage_blocking_count"], 0)
+                self.assertEqual(v["health_blocking_crashes"], 0)
+                self.assertEqual(
+                    v["honest_boundaries"],
+                    [
+                        "UAT-55:HONEST_BOUNDARY_FLUTTER_RUNTIME_SIGABRT",
+                        "UAT-57:ppsspp:HONEST_BOUNDARY_BLACK_CANVAS_ZERO_CRASH",
+                        "UAT-57:delta:HONEST_BOUNDARY_NO_JIT_SIGTRAP",
+                    ],
+                )
+                self.assertGreaterEqual(cluster.opened.count("wake"), 8)
+        finally:
+            cluster.stop()
+
+        # ui_core daemon crash (SpringBoard) MUST NEVER be exempted even when kobi/Delta boundaries exist
+        cluster_uicore = _MockDeviceCluster(
+            kobi_runtime_sigabrt=True,
+            delta_no_jit_sigtrap=True,
+            inject_ui_core_crash=True,
+        )
+        cluster_uicore.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                kobi_ipa = _make_fake_ipa(
+                    root / "kobi.ipa",
+                    app_name="Runner",
+                    bundle_id="opensource.kobi",
+                    executable="Runner",
+                    flt_enable_impeller=False,
+                )
+                client = mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=cluster_uicore.debugd_port,
+                    installer_port=cluster_uicore.installer_port,
+                    timeout=10.0,
+                )
+                rep_ui = mod.run_wave_session(
+                    client=client,
+                    out_dir=root / "out-ui-core-fail",
+                    sameboy_ipa=None,
+                    kobi_ipa=kobi_ipa,
+                    skip_uat54=True,
+                    skip_uat46=True,
+                    skip_uat48=True,
+                    settle_scale=0.0,
+                    sleep_fn=lambda _s: None,
+                    zctl_health_fn=lambda _h: SimpleNamespace(
+                        returncode=1,
+                        stdout="Crashes: 3\nDaemon split: ui_core=1 telemetry_bg=0\n",
+                    ),
+                )
+                v_ui = rep_ui["wave_verdict"]
+                self.assertFalse(v_ui["ok"])
+                self.assertGreaterEqual(v_ui["triage_blocking_count"], 1)
+                self.assertGreaterEqual(v_ui["health_blocking_crashes"], 1)
+        finally:
+            cluster_uicore.stop()
+
+        # Delta SIGSEGV (not no-JIT SIGTRAP) MUST strictly fail
+        cluster_segv = _MockDeviceCluster(delta_sigsegv=True)
+        cluster_segv.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                client = mod.WaveDeviceClient(
+                    "127.0.0.1",
+                    debugd_port=cluster_segv.debugd_port,
+                    installer_port=cluster_segv.installer_port,
+                    timeout=10.0,
+                )
+                rep_segv = mod.run_wave_session(
+                    client=client,
+                    out_dir=Path(td) / "out-delta-segv",
+                    sameboy_ipa=None,
+                    kobi_ipa=None,
+                    skip_uat54=True,
+                    skip_uat55=True,
+                    skip_uat46=True,
+                    skip_uat48=True,
+                    settle_scale=0.0,
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertFalse(rep_segv["wave_verdict"]["ok"])
+                self.assertEqual(rep_segv["stages"]["uat57_heavy_apps"]["status"], "FAIL")
+        finally:
+            cluster_segv.stop()
 
 
 if __name__ == "__main__":

@@ -69,6 +69,8 @@ class _MockSubsystemDevice:
         thermal_cpu_mc: int = 58000,
     ) -> None:
         self.lock = threading.Lock()
+        self.open_targets: list[str] = []
+        self.keepalive_secs: list[int] = []
         self.klog_lines: list[str] = [
             "Darwin Kernel Version 24.6.0: arm64",
             "Pong RAM: 11 owned banks, 10207 MiB managed before kernel reservations, 4 KiB pages",
@@ -147,6 +149,13 @@ class _MockSubsystemDevice:
                 self.end_headers()
 
             def do_POST(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                with dev.lock:
+                    if parsed.path == "/api/open":
+                        dev.open_targets.append((qs.get("target") or [""])[0])
+                    elif parsed.path == "/api/keepalive":
+                        dev.keepalive_secs.append(int((qs.get("seconds") or ["0"])[0]))
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -247,6 +256,105 @@ class TestWaveVpuMicBtThermal(unittest.TestCase):
                 self.assertFalse(rep["stages"]["uat52_thermal_dual_cluster"]["ok"])
         finally:
             dev_bad.stop()
+
+    def test_autolock_wake_guard_budget_clamp_and_smmu_bootargs_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            soak60_img = _make_fake_boot_image(
+                root,
+                name="soak60-subsys",
+                toml_args="-v keepsyms=1 cpus=8 pong_gpu_pool_mib=1536 pong_autoreset=3600",
+            )
+            ok60, why60, meta60 = self.mod.verify_silent_wave_image(soak60_img)
+            self.assertTrue(ok60, why60)
+            self.assertEqual(meta60["autoreset_s"], 3600)
+
+            def fake_cmd(cmd, *, env, timeout=60.0):
+                return SimpleNamespace(returncode=0, stdout="DRY_RUN OK", stderr="")
+
+            self.assertEqual(
+                self.mod.run_wave_main(
+                    ["--image", str(soak60_img), "--out", str(root / "out60"), "--dry-run"],
+                    run_cmd_fn=fake_cmd,
+                ),
+                0,
+            )
+
+        # Full 20-min thermal run on 3600s budget: open wake must fire every <=30s
+        dev = _MockSubsystemDevice()
+        dev.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cli = self.mod.WaveDeviceClient("127.0.0.1", debugd_port=dev.port, timeout=5.0)
+                t_now = [0.0]
+                wake_times: list[float] = []
+                orig_open = cli.open_target
+
+                def _tracked_open(target: str, *, timeout: float = 15.0) -> int:
+                    if target == "wake":
+                        wake_times.append(t_now[0])
+                    return orig_open(target, timeout=timeout)
+
+                def _vsleep(sec: float) -> None:
+                    t_now[0] += float(sec)
+
+                cli.open_target = _tracked_open  # type: ignore[method-assign]
+                rep_full = self.mod.run_wave_session(
+                    client=cli,
+                    out_dir=Path(td) / "soak20m",
+                    vpu_cycles=1,
+                    bt_cycles=2,
+                    thermal_load_s=1200.0,
+                    thermal_cooldown_s=120.0,
+                    settle_scale=1.0,
+                    budget_deadline=3515.0,
+                    sleep_fn=_vsleep,
+                    clock_fn=lambda: t_now[0],
+                )
+                self.assertTrue(rep_full["wave_verdict"]["ok"], rep_full["wave_verdict"])
+                st52 = rep_full["stages"]["uat52_thermal_dual_cluster"]
+                self.assertEqual(st52["effective_load_s"], 1200.0)
+                self.assertEqual(st52["effective_cooldown_s"], 120.0)
+                self.assertGreaterEqual(st52["wake_pulses"], 45)
+                self.assertGreaterEqual(len(wake_times), 45)
+                max_gap = max(b - a for a, b in zip(wake_times, wake_times[1:]))
+                self.assertLessEqual(max_gap, 30.0, f"max gap between open wake calls={max_gap}s > 30s")
+
+                # Tight 420s image budget: clamps cleanly below budget_deadline (leaving >=85s for return)
+                t_now[0] = 0.0
+                tight_deadline = 140.0
+                rep_tight = self.mod.run_wave_session(
+                    client=cli,
+                    out_dir=Path(td) / "tight420",
+                    vpu_cycles=1,
+                    bt_cycles=1,
+                    thermal_load_s=1200.0,
+                    thermal_cooldown_s=120.0,
+                    settle_scale=1.0,
+                    budget_deadline=tight_deadline,
+                    sleep_fn=_vsleep,
+                    clock_fn=lambda: t_now[0],
+                )
+                self.assertTrue(rep_tight["wave_verdict"]["ok"], rep_tight["wave_verdict"])
+                st52_t = rep_tight["stages"]["uat52_thermal_dual_cluster"]
+                self.assertLess(st52_t["effective_load_s"] + st52_t["effective_cooldown_s"], tight_deadline)
+                self.assertLessEqual(t_now[0], tight_deadline + 1.0)
+        finally:
+            dev.stop()
+
+        # Benign zero-fault SMMU telemetry & boot-args echo must NOT trigger SMMU/slot false positives
+        benign_klog = (
+            "boot-args = -v cpus=8 smmu_fault=0 GPU_SLOT_REJECT=0\n"
+            "NativeAdreno: SMMU id0=0x1 scr0=0x2 fault=00000000 window=0\n"
+            "PONG GPU BO: m2 10 x 100 us (max 500); pool 1536 MiB, in use 100 peak 120, pooled +10 fell back +0, scattered +0\n"
+        )
+        m_ok = self.mod.analyze_wave_klog_metrics(benign_klog)
+        self.assertEqual(m_ok["smmu_fault_count"], 0)
+        self.assertEqual(m_ok["slot_reject_count"], 0)
+
+        real_fault_klog = benign_klog + "NativeAdreno: SMMU id0=0x1 scr0=0x2 fault=0x00000002 window=0\n"
+        m_bad = self.mod.analyze_wave_klog_metrics(real_fault_klog)
+        self.assertEqual(m_bad["smmu_fault_count"], 1)
 
 
 if __name__ == "__main__":

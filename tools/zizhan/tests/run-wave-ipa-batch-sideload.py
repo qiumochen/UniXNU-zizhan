@@ -99,6 +99,7 @@ class _MockBatchDevice:
         self.install_fail = install_fail
         self.lock = threading.Lock()
         self.uploaded: dict[str, bytes] = {}
+        self.events: list[str] = []
         self.klog_lines: list[str] = [
             "Darwin Kernel Version 24.6.0: arm64",
             "Pong RAM: 11 owned banks, 10207 MiB managed before kernel reservations, 4 KiB pages",
@@ -129,6 +130,7 @@ class _MockBatchDevice:
                 data = self.rfile.read(clen) if clen > 0 else b""
                 with dev.lock:
                     dev.uploaded[name] = data
+                    dev.events.append(f"upload:{name}")
                 body = f"UPLOADED:{name}".encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -153,6 +155,7 @@ class _MockBatchDevice:
                 except Exception:
                     pass
                 with dev.lock:
+                    dev.events.append(f"install:{name}")
                     dev.klog_lines.append(f"ZIZHAN_IPA_INSTALLER: INSTALL bundle={bid} ok=1 page_bytes=4096")
                 body = f"INSTALLED:{bid}".encode("utf-8")
                 self.send_response(200)
@@ -207,6 +210,13 @@ class _MockBatchDevice:
                 self.end_headers()
 
             def do_POST(self) -> None:
+                parsed = urllib.parse.urlparse(self.path)
+                qs = urllib.parse.parse_qs(parsed.query)
+                with dev.lock:
+                    if parsed.path == "/api/open":
+                        dev.events.append(f"open:{(qs.get('target') or [''])[0]}")
+                    elif parsed.path == "/api/keepalive":
+                        dev.events.append(f"keepalive:{(qs.get('seconds') or ['0'])[0]}")
                 body = b'{"ok":true}'
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
@@ -339,6 +349,59 @@ class TestWaveIpaBatchSideload(unittest.TestCase):
                 self.assertEqual(rep["apps"][0]["recommended_status"], "WARN_BLACK_OR_FROZEN")
         finally:
             dev_blk.stop()
+
+    def test_autolock_wake_brackets_every_ipa_install_and_smmu_filter(self) -> None:
+        dev = _MockBatchDevice(black_screen=False)
+        dev.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                for idx in range(1, 4):
+                    _make_fake_ipa(
+                        root / f"ipas/Pkg{idx}.ipa",
+                        name=f"Pkg{idx}",
+                        bundle_id=f"org.example.pkg{idx}",
+                    )
+                checked = self.mod.precheck_batch_candidates(self.mod.load_batch_candidates(ipa_dir=root / "ipas"))
+                cli = self.mod.WaveDeviceClient(
+                    "127.0.0.1", debugd_port=dev.dbg_port, installer_port=dev.inst_port, timeout=5.0
+                )
+                rep = self.mod.run_wave_session(
+                    client=cli,
+                    out_dir=root / "wake-bracket",
+                    candidates=checked,
+                    settle_scale=0.0,
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(rep["wave_verdict"]["ok"], rep["wave_verdict"])
+                events = dev.events
+                upload_idxs = [i for i, e in enumerate(events) if e.startswith("upload:")]
+                install_idxs = [i for i, e in enumerate(events) if e.startswith("install:")]
+                self.assertEqual(len(upload_idxs), 3)
+                self.assertEqual(len(install_idxs), 3)
+                for u_i, ins_i in zip(upload_idxs, install_idxs):
+                    self.assertIn("open:wake", events[max(0, u_i - 3) : u_i], f"missing pre-upload wake: {events}")
+                    self.assertTrue(
+                        any(e.startswith("keepalive:") for e in events[max(0, u_i - 3) : u_i]),
+                        f"missing pre-upload keepalive: {events}",
+                    )
+                    self.assertIn("open:wake", events[u_i + 1 : ins_i], f"missing pre-install wake: {events}")
+                    self.assertIn("open:wake", events[ins_i + 1 : ins_i + 4], f"missing post-install wake: {events}")
+        finally:
+            dev.stop()
+
+        benign = (
+            "boot-args = -v smmu_fault=0\n"
+            "NativeAdreno: SMMU id0=0x1 scr0=0x2 fault=00000000 window=0\n"
+            "PONG GPU BO: m2 10 x 100 us (max 500); pool 1536 MiB, in use 100 peak 120, pooled +10 fell back +0, scattered +0\n"
+        )
+        self.assertEqual(self.mod.analyze_wave_klog_metrics(benign)["smmu_fault_count"], 0)
+        self.assertEqual(
+            self.mod.analyze_wave_klog_metrics(benign + "NativeAdreno: SMMU id0=0x1 fault=0x00000010\n")[
+                "smmu_fault_count"
+            ],
+            1,
+        )
 
 
 if __name__ == "__main__":

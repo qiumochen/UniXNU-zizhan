@@ -62,12 +62,27 @@ RUNTIME_MAX_BATT_TEMP_C = 42.0
 DEFAULT_MAX_THERMAL_LVL = 3
 DEFAULT_MIN_BATT_MV = 3500
 DEFAULT_RETURN_MARGIN_S = 180.0
+MIN_STANDBY_RETURN_MARGIN_S = 180.0
 DEFAULT_DEBUGD_PORT = 8089
 MIN_REDLINE_CATEGORIES = 12
 
 VRR60_DEFAULT_MIN_AUTORESET_S = 1800
 STANDBY120_DEFAULT_MIN_AUTORESET_S = 3600
 MAX_LONGSOAK_AUTORESET_S = 8100
+
+# Source-verified kernel / userland sleep & wake bounds:
+# - userland/zizhan-debugd18.h: /api/power is absent (404); /api/input repeat_after_ms is clamped to [500, 15000] ms
+#   and runs in a userspace pthread (zdbg_delayed_input_thread) that freezes once ZizhanSleep enters SLEEP_STATE.
+# - drivers/ArmDTPlatform/ZizhanSleep.h: default zizhan_autosleep_s=4s after display_off (gBootGraceS=90s with debugd).
+# - drivers/ArmCpu/ArmCpu.cpp: hardware CNTV wake timer out of WFI comes solely from zizhan_sleep_wake_s /
+#   platform-sleep-wake-after (0 = ARMCPU_SLEEP_NEVER -> sleeps until pong_autoreset -> ABL Fastboot!).
+DEBUGD_REPEAT_AFTER_MIN_MS = 500
+DEBUGD_REPEAT_AFTER_MAX_MS = 15000
+DEFAULT_KERNEL_AUTOSLEEP_S = 4
+DEFAULT_KERNEL_BOOT_GRACE_S = 90
+SAFE_USERSPACE_REPEAT_MAX_MS = 2500
+STANDBY_WINDOW_OVERHEAD_S = 35.0
+VRR_MAX_IDLE_SLICE_S = 30.0
 
 DEFAULT_BRIGHTNESS_BANDS: tuple[float, ...] = (0.15, 0.35, 0.65, 0.90)
 LOW_BRIGHTNESS_LOCK_THRESHOLD = 0.35
@@ -89,6 +104,12 @@ VRR_SCROLL_APPS: tuple[str, ...] = (
     "bundle:tv.danmaku.bilianime",
     "bundle:com.apple.mobileslideshow",
 )
+
+RE_BOOT_ARGS_ECHO = re.compile(
+    r"^\s*(?:boot-args\s*=|DARWINBOOT24:|kern\.(?:zizhan_)?bootargs\b|ZIZHAN_BOOT_ARGS:)",
+    re.IGNORECASE,
+)
+RE_WIFI_MHI_TELEMETRY = re.compile(r"PongWifi:\s+MHI\s+dev_state\b", re.IGNORECASE)
 
 # --- VRR klog regexes ---
 RE_VRR_ENABLED = re.compile(r"PONG VRR:\s+(?:opt-in\s+)?enabled\b", re.IGNORECASE)
@@ -440,6 +461,9 @@ def verify_wave_image(
         "cpus": None,
         "autoreset_s": None,
         "pong_vrr": None,
+        "sleep_wake_s": 0,
+        "autosleep_s": DEFAULT_KERNEL_AUTOSLEEP_S,
+        "boot_grace_s": DEFAULT_KERNEL_BOOT_GRACE_S,
         "sources": [],
     }
     if mode not in ("vrr60", "standby120"):
@@ -495,6 +519,16 @@ def verify_wave_image(
         if any(val != 1 for _tok, val in matches):
             return False, f"forbidden non-1 value for {req_key} in {image_path.name}: {matches!r}", meta
 
+    # Match ArmCpu.cpp:321-323 first-wins precedence: platform-sleep-wake-after -> zizhan_sleep_wake_s
+    sleep_wake_s = guards.lookup_uint_bootarg(tokens, "platform-sleep-wake-after", None)
+    if sleep_wake_s is None:
+        sleep_wake_s = guards.lookup_uint_bootarg(tokens, "zizhan_sleep_wake_s", 0)
+    autosleep_s = guards.lookup_uint_bootarg(tokens, "zizhan_autosleep_s", DEFAULT_KERNEL_AUTOSLEEP_S)
+    boot_grace_s = guards.lookup_uint_bootarg(tokens, "zizhan_sleep_boot_grace_s", DEFAULT_KERNEL_BOOT_GRACE_S)
+    meta["sleep_wake_s"] = int(sleep_wake_s or 0)
+    meta["autosleep_s"] = int(autosleep_s if autosleep_s is not None else DEFAULT_KERNEL_AUTOSLEEP_S)
+    meta["boot_grace_s"] = min(300, int(boot_grace_s if boot_grace_s is not None else DEFAULT_KERNEL_BOOT_GRACE_S))
+
     if mode == "vrr60":
         vrr_matches = guards.lookup_all_uint_bootargs(tokens, "pong_vrr")
         if not vrr_matches or any(val != 1 for _tok, val in vrr_matches):
@@ -505,8 +539,100 @@ def verify_wave_image(
             )
         meta["pong_vrr"] = 1
 
-    extra_desc = ", pong_vrr=1" if mode == "vrr60" else ""
+    extra_desc = ", pong_vrr=1" if mode == "vrr60" else f", sleep_wake_s={meta['sleep_wake_s']}s"
     return True, f"ok (mode={mode}, cpus=8, autoreset={autoreset_s}s{extra_desc}, {', '.join(sources)})", meta
+
+
+def resolve_standby_sleep_plan(
+    *,
+    autoreset_s: int,
+    return_margin_s: float,
+    windows: int,
+    requested_window_sleep_s: float,
+    kernel_sleep_wake_s: int,
+    autosleep_s: int = DEFAULT_KERNEL_AUTOSLEEP_S,
+    boot_grace_s: int = DEFAULT_KERNEL_BOOT_GRACE_S,
+) -> dict[str, Any]:
+    """Align standby120 window duration & wake mechanism to kernel ArmCpu/ZizhanSleep/zizhand limits.
+
+    Ensures the final wakeup always leaves >= 180 s before `pong_autoreset` so `zctl reboot android`
+    never loses the race into ABL Fastboot.
+    """
+    eff_return_margin_s = max(MIN_STANDBY_RETURN_MARGIN_S, float(return_margin_s))
+    usable_s = max(0.0, float(autoreset_s) - eff_return_margin_s)
+    req_windows = max(1, int(windows))
+    req_sleep_s = max(0.5, float(requested_window_sleep_s))
+    k_wake_s = max(0, int(kernel_sleep_wake_s))
+    k_autosleep_s = max(1, int(autosleep_s))
+    k_boot_grace_s = max(0, int(boot_grace_s))
+
+    if k_wake_s > 0:
+        per_win_cost_s = float(k_wake_s) + float(k_autosleep_s) + STANDBY_WINDOW_OVERHEAD_S
+        avail_for_windows = max(0.0, usable_s - float(k_boot_grace_s))
+        max_safe_windows = int(avail_for_windows // per_win_cost_s) if per_win_cost_s > 0 else 0
+        eff_windows = min(req_windows, max(0, max_safe_windows))
+        return {
+            "wake_mechanism": "kernel_cntv_timer",
+            "safe_for_unattended_live": eff_windows >= 1,
+            "kernel_sleep_wake_s": k_wake_s,
+            "autosleep_s": k_autosleep_s,
+            "boot_grace_s": k_boot_grace_s,
+            "effective_window_sleep_s": float(k_wake_s),
+            "effective_windows": eff_windows,
+            "max_safe_windows": max_safe_windows,
+            "repeat_after_ms": 0,
+            "debugd_repeat_max_ms": DEBUGD_REPEAT_AFTER_MAX_MS,
+            "safe_userspace_repeat_max_ms": SAFE_USERSPACE_REPEAT_MAX_MS,
+            "effective_return_margin_s": eff_return_margin_s,
+            "block_reason": (
+                ""
+                if eff_windows >= 1
+                else f"kernel_sleep_wake_s={k_wake_s}s + overhead exceeds autoreset={autoreset_s}s - margin={eff_return_margin_s}s"
+            ),
+        }
+
+    req_ms = int(round(req_sleep_s * 1000.0))
+    if req_ms <= SAFE_USERSPACE_REPEAT_MAX_MS:
+        clamped_ms = max(DEBUGD_REPEAT_AFTER_MIN_MS, min(SAFE_USERSPACE_REPEAT_MAX_MS, req_ms))
+        per_win_cost_s = (clamped_ms / 1000.0) + 15.0
+        max_safe_windows = int(usable_s // per_win_cost_s) if per_win_cost_s > 0 else 0
+        eff_windows = min(req_windows, max(0, max_safe_windows))
+        return {
+            "wake_mechanism": "userspace_repeat_pre_willsleep",
+            "safe_for_unattended_live": eff_windows >= 1,
+            "kernel_sleep_wake_s": 0,
+            "autosleep_s": k_autosleep_s,
+            "boot_grace_s": k_boot_grace_s,
+            "effective_window_sleep_s": round(clamped_ms / 1000.0, 3),
+            "effective_windows": eff_windows,
+            "max_safe_windows": max_safe_windows,
+            "repeat_after_ms": clamped_ms,
+            "debugd_repeat_max_ms": DEBUGD_REPEAT_AFTER_MAX_MS,
+            "safe_userspace_repeat_max_ms": SAFE_USERSPACE_REPEAT_MAX_MS,
+            "effective_return_margin_s": eff_return_margin_s,
+            "block_reason": "",
+        }
+
+    return {
+        "wake_mechanism": "blocked_no_kernel_wake_timer",
+        "safe_for_unattended_live": False,
+        "kernel_sleep_wake_s": 0,
+        "autosleep_s": k_autosleep_s,
+        "boot_grace_s": k_boot_grace_s,
+        "effective_window_sleep_s": round(SAFE_USERSPACE_REPEAT_MAX_MS / 1000.0, 3),
+        "effective_windows": 0,
+        "max_safe_windows": 0,
+        "repeat_after_ms": SAFE_USERSPACE_REPEAT_MAX_MS,
+        "debugd_repeat_max_ms": DEBUGD_REPEAT_AFTER_MAX_MS,
+        "safe_userspace_repeat_max_ms": SAFE_USERSPACE_REPEAT_MAX_MS,
+        "effective_return_margin_s": eff_return_margin_s,
+        "block_reason": (
+            f"image has zizhan_sleep_wake_s=0 while window_sleep_s={req_sleep_s}s exceeds pre-WILL_SLEEP "
+            f"safe repeat_after_ms cap ({SAFE_USERSPACE_REPEAT_MAX_MS}ms; debugd hard max={DEBUGD_REPEAT_AFTER_MAX_MS}ms, "
+            f"ZizhanSleep autosleep={k_autosleep_s}s freezes userspace threads); repackage with zizhan_sleep_wake_s=<sec> "
+            "for unattended <1W deep sleep without trapping into ABL Fastboot"
+        ),
+    }
 
 
 def parse_brightness_bands(raw: str) -> list[float]:
@@ -527,10 +653,15 @@ def parse_brightness_bands(raw: str) -> list[float]:
 # ---------------------------------------------------------------------------
 
 
+def _filter_non_bootargs_klog(klog_text: str) -> str:
+    return "\n".join(ln for ln in (klog_text or "").splitlines() if not RE_BOOT_ARGS_ECHO.search(ln))
+
+
 def parse_vrr_klog(klog_text: str) -> dict[str, Any]:
     """Parse PONG VRR telemetry (`to60`, `to120`, `skips`, `errors`) from klog."""
-    enabled = bool(RE_VRR_ENABLED.search(klog_text))
-    target_hits = list(RE_VRR_TARGET.finditer(klog_text))
+    clean_klog = _filter_non_bootargs_klog(klog_text)
+    enabled = bool(RE_VRR_ENABLED.search(clean_klog))
+    target_hits = list(RE_VRR_TARGET.finditer(clean_klog))
     to60 = max((int(m.group(4)) for m in target_hits), default=0)
     to120 = max((int(m.group(5)) for m in target_hits), default=0)
     skips = max((int(m.group(6)) for m in target_hits), default=0)
@@ -538,7 +669,7 @@ def parse_vrr_klog(klog_text: str) -> dict[str, Any]:
     quarantines = sum(1 for m in target_hits if int(m.group(7)) != 0)
 
     summary_errors = 0
-    for ms in RE_VRR_SUMMARY.finditer(klog_text):
+    for ms in RE_VRR_SUMMARY.finditer(clean_klog):
         to60 = max(to60, int(ms.group(1)))
         to120 = max(to120, int(ms.group(2)))
         if ms.group(3) is not None:
@@ -546,7 +677,7 @@ def parse_vrr_klog(klog_text: str) -> dict[str, Any]:
         if ms.group(4) is not None:
             summary_errors = max(summary_errors, int(ms.group(4)))
 
-    legacy_lines = RE_VRR_LEGACY_SWITCH.findall(klog_text)
+    legacy_lines = RE_VRR_LEGACY_SWITCH.findall(clean_klog)
     legacy_errors = sum(
         1
         for ln in legacy_lines
@@ -721,7 +852,7 @@ def parse_wakeup_histogram(klog_text: str) -> dict[str, Any]:
 
     for raw_line in klog_text.splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line or RE_BOOT_ARGS_ECHO.search(line) or RE_WIFI_MHI_TELEMETRY.search(line):
             continue
         mw = RE_ZIZHAN_SLEEP_WOKE.search(line)
         if mw:
@@ -1203,10 +1334,27 @@ class LongSoakClient:
             "snapshot": snap,
         }
 
-    def trigger_deep_sleep(self, sleep_s: float) -> dict[str, Any]:
-        """Request deep sleep with timed repeat-after-ms wakeup via /api/power or /api/input."""
-        req_ms = max(500, int(round(max(0.5, float(sleep_s)) * 1000.0)))
-        code, _, raw = self.request(
+    def trigger_deep_sleep(self, sleep_s: float, *, kernel_sleep_wake_s: int = 0) -> dict[str, Any]:
+        """Request deep sleep aligned to kernel CNTV wake timer or safe pre-WILL_SLEEP userspace repeat.
+
+        Never sends an un-wakable `press_key("power", repeat_after_ms=0)` when `kernel_sleep_wake_s == 0`,
+        because `ZizhanSleep.h` freezes userspace threads and turns off Wi-Fi 4 s after display-off, which
+        would trap the phone in deep sleep until `pong_autoreset` drops it into ABL Fastboot.
+        """
+        k_wake_s = max(0, int(kernel_sleep_wake_s))
+        if k_wake_s > 0:
+            rc = self.press_key("power", ms=80, repeat_after_ms=0, timeout=10.0)
+            return {
+                "ok": rc == 200,
+                "method": "kernel_cntv_timer_power_key",
+                "repeat_after_ms": 0,
+                "kernel_sleep_wake_s": k_wake_s,
+                "http": rc,
+                "auto_wake": True,
+            }
+
+        req_ms = max(DEBUGD_REPEAT_AFTER_MIN_MS, int(round(max(0.5, float(sleep_s)) * 1000.0)))
+        code, _, _raw = self.request(
             "POST",
             "/api/power",
             {"op": "sleep", "repeat_after_ms": req_ms},
@@ -1217,26 +1365,38 @@ class LongSoakClient:
                 "ok": True,
                 "method": "api_power_repeat",
                 "repeat_after_ms": req_ms,
+                "kernel_sleep_wake_s": 0,
                 "http": code,
                 "auto_wake": True,
             }
-        # Current zizhand /api/input clamps repeat_after_ms to [500, 15000]
-        if req_ms <= 15000:
+
+        # Real zizhand lacks /api/power (404), clamps /api/input repeat_after_ms to [500, 15000] ms,
+        # and ZizhanSleep.h enters SLEEP_STATE (~4 s after screen-off), freezing zdbg_delayed_input_thread.
+        # Only pre-WILL_SLEEP repeat_after_ms <= SAFE_USERSPACE_REPEAT_MAX_MS (2500 ms) is safe without
+        # a kernel zizhan_sleep_wake_s hardware CNTV timer.
+        if DEBUGD_REPEAT_AFTER_MIN_MS <= req_ms <= SAFE_USERSPACE_REPEAT_MAX_MS:
             rc = self.press_key("power", ms=80, repeat_after_ms=req_ms, timeout=10.0)
             return {
                 "ok": rc == 200,
-                "method": "api_input_power_repeat",
+                "method": "api_input_power_repeat_pre_willsleep",
                 "repeat_after_ms": req_ms,
+                "kernel_sleep_wake_s": 0,
                 "http": rc,
                 "auto_wake": True,
             }
-        rc = self.press_key("power", ms=80, repeat_after_ms=0, timeout=10.0)
+
         return {
-            "ok": rc == 200,
-            "method": "api_input_power_manual_wake",
+            "ok": False,
+            "method": "refused_unbounded_deep_sleep",
             "repeat_after_ms": 0,
-            "http": rc,
+            "kernel_sleep_wake_s": 0,
+            "http": 0,
             "auto_wake": False,
+            "error": (
+                f"refused_unbounded_deep_sleep:req_ms={req_ms}>"
+                f"safe_pre_willsleep_max_ms={SAFE_USERSPACE_REPEAT_MAX_MS}"
+                f"(debugd_max_ms={DEBUGD_REPEAT_AFTER_MAX_MS},kernel_sleep_wake_s=0)"
+            ),
         }
 
     def capture_shot(
@@ -1408,10 +1568,9 @@ def run_vrr60_session(
             sleep_fn(sec * settle_scale)
 
     client.keepalive(3600, timeout=10.0)
+    client.open_target("wake", timeout=15.0)
     client.open_target("unlock", timeout=15.0)
     _slp(1.2)
-    client.swipe(1080, 1850, 1080, 400, ms=220, steps=12)
-    _slp(0.8)
 
     klog_parts: list[str] = []
     klog_cursor = 0
@@ -1424,6 +1583,52 @@ def run_vrr60_session(
     all_shots: list[dict[str, Any]] = []
     abort_reason = ""
     total_rounds_done = 0
+    vrr_wake_pulses = 1
+
+    def _sleep_vrr_idle_guarded(
+        total_s: float,
+        *,
+        band_idx: int,
+        round_idx: int,
+        stop_quietly_on_budget: bool = False,
+    ) -> str:
+        """Dwell in <=30s slices (preserving >=4..10s VRR 120->60 Hz windows) with `open wake` anti-autolock."""
+        nonlocal vrr_wake_pulses
+        if settle_scale <= 0.0 or total_s <= 0.0:
+            return ""
+        rem = float(total_s)
+        since_keepalive = 0.0
+        while rem > 0.5:
+            if budget_deadline is not None:
+                budget_left = budget_deadline - clock_fn()
+                if budget_left <= 0.5:
+                    if stop_quietly_on_budget:
+                        return ""
+                    return f"budget_deadline_band_{band_idx}_round_{round_idx}"
+                rem = min(rem, budget_left)
+            slice_s = min(rem, VRR_MAX_IDLE_SLICE_S)
+            sleep_fn(slice_s * settle_scale)
+            rem -= slice_s
+            since_keepalive += slice_s
+            # Non-swipe backlight wake resets iPadOS 18 2-min idle timer without disrupting VRR dwell
+            client.open_target("wake", timeout=12.0)
+            vrr_wake_pulses += 1
+            if since_keepalive >= 90.0:
+                client.keepalive(1800, timeout=10.0)
+                since_keepalive = 0.0
+            if rem > 0.5:
+                sc_i, st_i = client.debugd_status(timeout=6.0)
+                if sc_i != 200 or st_i.get("uptime_ms") is None:
+                    return f"disconnect_band_{band_idx}_round_{round_idx}_dwell"
+                s_err = _check_runtime_safety(
+                    _extract_batt_snapshot(st_i),
+                    max_thermal_lvl=max_thermal_lvl,
+                    runtime_max_batt_temp_c=runtime_max_batt_temp_c,
+                    min_batt_mv=min_batt_mv,
+                )
+                if s_err:
+                    return s_err
+        return ""
 
     for b_idx, level in enumerate(brightness_bands, start=1):
         if abort_reason:
@@ -1447,6 +1652,8 @@ def run_vrr60_session(
 
             r_t0 = clock_fn()
             client.keepalive(1800, timeout=10.0)
+            client.open_target("wake", timeout=12.0)
+            vrr_wake_pulses += 1
             st_code, st_doc = client.debugd_status(timeout=6.0)
             if st_code != 200 or st_doc.get("uptime_ms") is None:
                 abort_reason = f"disconnect_band_{b_idx}_round_{r}"
@@ -1474,9 +1681,12 @@ def run_vrr60_session(
                     client.swipe(1080, 480, 1080, 1450, ms=220, steps=12)
                 _slp(0.35)
 
-            # Idle 60 Hz desktop dwell
+            # Idle 60 Hz desktop dwell (>=4s uninterrupted window, chunked at <=30s if long)
             client.press_key("home", ms=75)
-            _slp(idle_dwell_s)
+            dwell_abort = _sleep_vrr_idle_guarded(idle_dwell_s, band_idx=b_idx, round_idx=r)
+            if dwell_abort:
+                abort_reason = dwell_abort
+                break
 
             if r == 1 or r == rounds_per_band:
                 pct_tag = int(round(level * 100))
@@ -1484,13 +1694,21 @@ def run_vrr60_session(
                 band_shots.append(sh)
                 all_shots.append(sh)
 
-            # Fill remaining round budget cleanly when running live (settle_scale > 0)
+            # Fill remaining round budget in <=30s wake-guarded idle slices (never >120s unattended!)
             if settle_scale > 0.0 and round_s > 0.0:
                 rem_round = round_s - (clock_fn() - r_t0)
                 if budget_deadline is not None:
                     rem_round = min(rem_round, max(0.0, budget_deadline - clock_fn()))
                 if rem_round > 0.5:
-                    sleep_fn(rem_round * settle_scale)
+                    fill_abort = _sleep_vrr_idle_guarded(
+                        rem_round,
+                        band_idx=b_idx,
+                        round_idx=r,
+                        stop_quietly_on_budget=True,
+                    )
+                    if fill_abort:
+                        abort_reason = fill_abort
+                        break
 
             chunk_r, klog_cursor = client.fetch_klog(klog_cursor, timeout=20.0)
             if chunk_r:
@@ -1517,7 +1735,9 @@ def run_vrr60_session(
         )
         prev_vrr = cur_vrr
 
-    # Final incremental klog flush
+    # Final wake + keepalive + incremental klog flush
+    client.open_target("wake", timeout=12.0)
+    client.keepalive(600, timeout=10.0)
     chunk_end, klog_cursor = client.fetch_klog(klog_cursor, timeout=30.0)
     if chunk_end:
         klog_parts.append(chunk_end)
@@ -1555,6 +1775,7 @@ def run_vrr60_session(
         "uat": "UAT-36",
         "rounds_completed": total_rounds_done,
         "rounds_target": len(brightness_bands) * max(1, int(rounds_per_band)),
+        "wake_pulses": vrr_wake_pulses,
         "abort_reason": abort_reason,
         "klog_bytes": len(full_klog),
         "vrr_metrics": overall_vrr,
@@ -1581,6 +1802,9 @@ def run_standby120_session(
     out_dir: Path,
     windows: int = DEFAULT_STANDBY_WINDOWS,
     window_sleep_s: float = DEFAULT_STANDBY_WINDOW_SLEEP_S,
+    kernel_sleep_wake_s: int = 0,
+    autosleep_s: int = DEFAULT_KERNEL_AUTOSLEEP_S,
+    boot_grace_s: int = DEFAULT_KERNEL_BOOT_GRACE_S,
     battery_capacity_mah: float = DEFAULT_BATTERY_CAPACITY_MAH,
     max_standby_mw: float = DEFAULT_MAX_STANDBY_MW,
     max_sleep_trans_s: float = DEFAULT_MAX_SLEEP_TRANS_S,
@@ -1599,6 +1823,11 @@ def run_standby120_session(
         if settle_scale > 0.0 and sec > 0.0:
             sleep_fn(sec * settle_scale)
 
+    k_wake_s = max(0, int(kernel_sleep_wake_s))
+    k_autosleep_s = max(1, int(autosleep_s))
+    k_boot_grace_s = max(0, int(boot_grace_s))
+
+    client.open_target("wake", timeout=12.0)
     klog_parts: list[str] = []
     klog_cursor = 0
     chunk0, klog_cursor = client.fetch_klog(klog_cursor, timeout=20.0)
@@ -1608,27 +1837,49 @@ def run_standby120_session(
     win_count = max(1, int(windows))
     win_records: list[dict[str, Any]] = []
     abort_reason = ""
+    stopped_for_return_margin = False
     total_sleep_s = 0.0
 
     for w_idx in range(1, win_count + 1):
-        rem_budget: float | None = None
-        if budget_deadline is not None:
-            rem_budget = budget_deadline - clock_fn()
-            if rem_budget <= 20.0:
-                abort_reason = f"budget_deadline_reached_window_{w_idx}"
-                break
-
-        eff_sleep_s = float(window_sleep_s)
-        if rem_budget is not None:
-            remaining_windows = max(1, win_count - w_idx + 1)
-            max_share = max(10.0, (rem_budget - 15.0) / float(remaining_windows))
-            eff_sleep_s = min(eff_sleep_s, max_share)
-
-        client.keepalive(int(max(600, eff_sleep_s + 300)), timeout=10.0)
+        client.keepalive(int(max(600, (k_wake_s if k_wake_s > 0 else window_sleep_s) + 300)), timeout=10.0)
         sc_pre, st_pre = client.debugd_status(timeout=8.0)
         if sc_pre != 200 or st_pre.get("uptime_ms") is None:
             abort_reason = f"disconnect_pre_window_{w_idx}"
             break
+
+        uptime_s = float(st_pre.get("uptime_ms") or 0) / 1000.0
+        boot_grace_rem_s = max(0.0, float(k_boot_grace_s) - uptime_s) if (w_idx == 1 and k_wake_s > 0) else 0.0
+
+        rem_budget: float | None = None
+        if budget_deadline is not None:
+            rem_budget = budget_deadline - clock_fn()
+
+        if k_wake_s > 0:
+            # Hardware CNTV timer in ArmCpu.cpp always sleeps for fixed `k_wake_s` seconds;
+            # never shrink `eff_sleep_s` below `k_wake_s`, and refuse launching a window that could
+            # intrude into the final >=180s return margin before pong_autoreset!
+            eff_sleep_s = float(k_wake_s)
+            need_s = eff_sleep_s + float(k_autosleep_s) + STANDBY_WINDOW_OVERHEAD_S + boot_grace_rem_s
+            if rem_budget is not None and rem_budget < need_s:
+                if win_records:
+                    stopped_for_return_margin = True
+                else:
+                    abort_reason = (
+                        f"budget_deadline_insufficient_window_{w_idx}:rem={rem_budget:.1f}s<need={need_s:.1f}s"
+                    )
+                break
+        else:
+            eff_sleep_s = float(window_sleep_s)
+            if rem_budget is not None:
+                if rem_budget <= 20.0:
+                    if win_records:
+                        stopped_for_return_margin = True
+                    else:
+                        abort_reason = f"budget_deadline_reached_window_{w_idx}"
+                    break
+                remaining_windows = max(1, win_count - w_idx + 1)
+                max_share = max(0.5, (rem_budget - 15.0) / float(remaining_windows))
+                eff_sleep_s = min(eff_sleep_s, max_share)
 
         k_pre, klog_cursor = client.fetch_klog(klog_cursor, timeout=20.0)
         if k_pre:
@@ -1645,22 +1896,22 @@ def run_standby120_session(
             break
 
         sl_t0 = clock_fn()
-        sleep_cmd = client.trigger_deep_sleep(eff_sleep_s)
+        sleep_cmd = client.trigger_deep_sleep(eff_sleep_s, kernel_sleep_wake_s=k_wake_s)
         if not sleep_cmd.get("ok"):
-            abort_reason = f"sleep_trigger_failed_window_{w_idx}:http={sleep_cmd.get('http')}"
+            abort_reason = str(sleep_cmd.get("error") or f"sleep_trigger_failed_window_{w_idx}:http={sleep_cmd.get('http')}")
             break
 
         if settle_scale > 0.0 and eff_sleep_s > 0.0:
-            sleep_fn((eff_sleep_s + 1.5) * settle_scale)
-        if not sleep_cmd.get("auto_wake"):
-            client.press_key("power", ms=80)
-            _slp(2.0)
+            extra_s = (float(k_autosleep_s) if k_wake_s > 0 else 0.0) + 1.5
+            sleep_fn((eff_sleep_s + extra_s) * settle_scale)
 
-        # Wait for post-wake debugd reconnection
+        # Wait for post-wake debugd reconnection (account for boot_grace on window 1 under CNTV timer)
         reconn_ok = False
         st_post: dict[str, Any] = {}
-        reconn_dl = clock_fn() + (45.0 if settle_scale > 0.0 else 2.0)
-        for _ in range(30):
+        reconn_window_s = max(45.0, boot_grace_rem_s + 45.0) if settle_scale > 0.0 else 2.0
+        reconn_dl = clock_fn() + reconn_window_s
+        max_polls = max(30, int(reconn_window_s / 1.5) + 5)
+        for _ in range(max_polls):
             sc_post, st_post = client.debugd_status(timeout=6.0)
             if sc_post == 200 and st_post.get("uptime_ms") is not None:
                 reconn_ok = True
@@ -1672,6 +1923,10 @@ def run_standby120_session(
         if not reconn_ok:
             abort_reason = f"wake_reconnect_lost_window_{w_idx}"
             break
+
+        # Keep screen & Wi-Fi awake while sampling post-wake telemetry and before next window/return
+        client.open_target("wake", timeout=12.0)
+        client.keepalive(int(max(600, eff_sleep_s + 300)), timeout=10.0)
 
         actual_sleep_s = round(max(eff_sleep_s if settle_scale == 0.0 else (clock_fn() - sl_t0), 0.1), 2)
         total_sleep_s += actual_sleep_s
@@ -1703,6 +1958,7 @@ def run_standby120_session(
                 "actual_sleep_s": actual_sleep_s,
                 "sleep_method": sleep_cmd.get("method"),
                 "repeat_after_ms": sleep_cmd.get("repeat_after_ms"),
+                "kernel_sleep_wake_s": k_wake_s,
                 "pre": pre_snap,
                 "post": post_snap,
                 "window_power_mw": w_mw,
@@ -1721,6 +1977,8 @@ def run_standby120_session(
             abort_reason = post_safety_err
             break
 
+    client.open_target("wake", timeout=12.0)
+    client.keepalive(600, timeout=10.0)
     chunk_end, klog_cursor = client.fetch_klog(klog_cursor, timeout=30.0)
     if chunk_end:
         klog_parts.append(chunk_end)
@@ -1776,6 +2034,8 @@ def run_standby120_session(
         "uat": "UAT-51",
         "windows_completed": len(win_records),
         "windows_target": win_count,
+        "kernel_sleep_wake_s": k_wake_s,
+        "stopped_for_return_margin": stopped_for_return_margin,
         "abort_reason": abort_reason,
         "klog_bytes": len(full_klog),
         "avg_standby_mw": analysis["avg_standby_mw"],
@@ -1926,6 +2186,11 @@ def build_parser(src: Path | None = None) -> argparse.ArgumentParser:
     ap.add_argument("--battery-capacity-mah", type=float, default=DEFAULT_BATTERY_CAPACITY_MAH)
     ap.add_argument("--max-standby-mw", type=float, default=DEFAULT_MAX_STANDBY_MW)
     ap.add_argument("--max-sleep-trans-s", type=float, default=DEFAULT_MAX_SLEEP_TRANS_S)
+    ap.add_argument(
+        "--allow-no-kernel-wake-timer",
+        action="store_true",
+        help="Expert override: allow live standby120 even when zizhan_sleep_wake_s=0 (only if device implements /api/power)",
+    )
     return ap
 
 
@@ -1980,6 +2245,23 @@ def run_wave_main(
         min_autoreset=args.min_autoreset,
     )
 
+    eff_return_margin_s = (
+        max(MIN_STANDBY_RETURN_MARGIN_S, float(args.return_margin_s))
+        if args.mode == "standby120"
+        else float(args.return_margin_s)
+    )
+    sleep_plan: dict[str, Any] | None = None
+    if ok_silent and args.mode == "standby120":
+        sleep_plan = resolve_standby_sleep_plan(
+            autoreset_s=int(img_meta.get("autoreset_s") or 3600),
+            return_margin_s=eff_return_margin_s,
+            windows=int(args.windows),
+            requested_window_sleep_s=float(args.window_sleep_s),
+            kernel_sleep_wake_s=int(img_meta.get("sleep_wake_s") or 0),
+            autosleep_s=int(img_meta.get("autosleep_s") or DEFAULT_KERNEL_AUTOSLEEP_S),
+            boot_grace_s=int(img_meta.get("boot_grace_s") or DEFAULT_KERNEL_BOOT_GRACE_S),
+        )
+
     if args.dry_run:
         if not ok_silent:
             print(f"DRY_RUN REFUSED: {why_silent}", file=sys.stderr)
@@ -1992,14 +2274,31 @@ def run_wave_main(
                 file=sys.stderr,
             )
             return 2
+        plan_note = ""
+        if sleep_plan is not None:
+            plan_note = (
+                f" wake_plan={sleep_plan['wake_mechanism']} eff_windows={sleep_plan['effective_windows']}"
+                f" eff_window_s={sleep_plan['effective_window_sleep_s']} return_margin_s={sleep_plan['effective_return_margin_s']}"
+            )
+            if not sleep_plan["safe_for_unattended_live"]:
+                plan_note += f" [LIVE_BLOCKED: {sleep_plan['block_reason']}]"
         print(
-            f"DRY_RUN OK: wave-{args.mode} image={img.name} boot_via={args.boot_via} check={why_silent} "
-            f"out={out_dir}"
+            f"DRY_RUN OK: wave-{args.mode} image={img.name} boot_via={args.boot_via} check={why_silent}"
+            f"{plan_note} out={out_dir}"
         )
         return 0
 
     if not ok_silent:
         print(f"PREFLIGHT REFUSED: {why_silent}", file=sys.stderr)
+        return 2
+
+    if (
+        args.mode == "standby120"
+        and sleep_plan is not None
+        and not sleep_plan["safe_for_unattended_live"]
+        and not args.allow_no_kernel_wake_timer
+    ):
+        print(f"PREFLIGHT REFUSED: {sleep_plan['block_reason']}", file=sys.stderr)
         return 2
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -2012,9 +2311,12 @@ def run_wave_main(
         "out": str(out_dir),
         "boot_via": args.boot_via,
         "return_via": effective_return_via,
+        "effective_return_margin_s": eff_return_margin_s,
         "boot_no_retry": True,
         "status": "INIT",
     }
+    if sleep_plan is not None:
+        summary["sleep_plan"] = sleep_plan
 
     host: str | None = None
     booted_ios = False
@@ -2127,7 +2429,7 @@ def run_wave_main(
             booted_ios = True
 
         boot_started = clock_fn()
-        budget_deadline = boot_started + max(60.0, float(autoreset_s) - float(args.return_margin_s))
+        budget_deadline = boot_started + max(60.0, float(autoreset_s) - eff_return_margin_s)
 
         if not host:
             host = active_discover(130.0)
@@ -2137,6 +2439,11 @@ def run_wave_main(
 
         token = _load_dbg_token(src)
         client = LongSoakClient(host, debugd_port=int(args.debugd_port), token=token, timeout=15.0)
+        sc_init, st_init = client.debugd_status(timeout=8.0)
+        if sc_init == 200 and isinstance(st_init.get("autoreset_rem_s"), (int, float)):
+            k_rem = float(st_init["autoreset_rem_s"])
+            if k_rem > 0.0:
+                budget_deadline = min(budget_deadline, clock_fn() + max(0.0, k_rem - eff_return_margin_s))
 
         if args.mode == "vrr60":
             session_rep = run_vrr60_session(
@@ -2156,11 +2463,25 @@ def run_wave_main(
                 clock_fn=clock_fn,
             )
         else:
+            k_wake_s = int(img_meta.get("sleep_wake_s") or 0)
+            eff_windows = (
+                int(sleep_plan["effective_windows"])
+                if (sleep_plan is not None and int(sleep_plan.get("effective_windows") or 0) > 0)
+                else int(args.windows)
+            )
+            eff_window_sleep_s = (
+                float(sleep_plan["effective_window_sleep_s"])
+                if (sleep_plan is not None and (k_wake_s > 0 or not args.allow_no_kernel_wake_timer))
+                else float(args.window_sleep_s)
+            )
             session_rep = run_standby120_session(
                 client=client,
                 out_dir=out_dir,
-                windows=int(args.windows),
-                window_sleep_s=float(args.window_sleep_s),
+                windows=eff_windows,
+                window_sleep_s=eff_window_sleep_s,
+                kernel_sleep_wake_s=k_wake_s,
+                autosleep_s=int(img_meta.get("autosleep_s") or DEFAULT_KERNEL_AUTOSLEEP_S),
+                boot_grace_s=int(img_meta.get("boot_grace_s") or DEFAULT_KERNEL_BOOT_GRACE_S),
                 battery_capacity_mah=float(args.battery_capacity_mah),
                 max_standby_mw=float(args.max_standby_mw),
                 max_sleep_trans_s=float(args.max_sleep_trans_s),

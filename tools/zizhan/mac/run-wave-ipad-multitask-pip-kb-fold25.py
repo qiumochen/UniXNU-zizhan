@@ -4,7 +4,7 @@
 
 Executes four iPadOS 18 multitasking, Picture-in-Picture, 4-way soft keyboard, and 25-round
 fold/wake verification stages within one bounded unattended silent boot (`cpus=8`,
-`pong_autoreset` in `[180, 900]`, `zizhan_pulse_dry=1`, `zizhan_haptics_dry=1`,
+`pong_autoreset` in `[180, 3600]`, `zizhan_pulse_dry=1`, `zizhan_haptics_dry=1`,
 `zizhan_debugd=1`, zero `attended` flags):
 
   1. UAT-33 (`--skip-uat33`): Trigger iPadOS 18 top multitasking 3-dot menu / Split View /
@@ -51,8 +51,10 @@ DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 MIN_AUTORESET_S = 180
-MAX_AUTORESET_S = 900
-RETURN_MARGIN_S = 65.0
+MAX_AUTORESET_S = 3600
+RETURN_MARGIN_S = 85.0
+AUTO_LOCK_WAKE_INTERVAL_S = 25.0
+FOLD_POWER_REPEAT_MS = 900
 MIN_REDLINE_CATEGORIES = 13
 
 DEFAULT_DEBUGD_PORT = 8089
@@ -65,7 +67,11 @@ ORIENT_ACCELS: dict[int, tuple[int, int, int]] = {
     4: (0, 4145, 8888),
 }
 
-# Soft keyboard key tap positions in scale=2 inner screenshot space (1080x958)
+# Soft keyboard key tap positions in scale=2 inner screenshot space (1080x958, 22H374 calibrated):
+#   ori=1 (portrait upright):     top y=0,   keyboard at physical bottom y in [0.52..1.0]
+#   ori=2 (portrait upside-down): top y=958, keyboard at physical top    y in [0.0..0.48]
+#   ori=3 (landscape left):       top x=0,   keyboard at physical right  x in [0.45..1.0]
+#   ori=4 (landscape right/wori4):top x=1080,keyboard at physical left   x in [0.0..0.55]
 KB_INPUT_TARGETS: tuple[dict[str, Any], ...] = (
     {
         "ori": 1,
@@ -73,30 +79,39 @@ KB_INPUT_TARGETS: tuple[dict[str, Any], ...] = (
         "open_target": "bundle:com.apple.mobilenotes",
         "focus_xy": (540, 320),
         "kb_roi_frac": (0.0, 0.52, 1.0, 1.0),
+        "key_taps": ((300, 740), (460, 740), (620, 740), (780, 740)),
     },
     {
         "ori": 2,
         "surface": "safari",
         "open_target": "bundle:com.apple.mobilesafari",
-        "focus_xy": (540, 74),
+        "focus_xy": (540, 884),
         "kb_roi_frac": (0.0, 0.0, 1.0, 0.48),
+        "key_taps": ((300, 220), (460, 220), (620, 220), (780, 220)),
     },
     {
         "ori": 3,
         "surface": "spotlight",
         "open_target": "home",
-        "focus_xy": (540, 380),
+        "focus_xy": (320, 479),
+        "spotlight_swipe": (280, 479, 620, 479),
         "kb_roi_frac": (0.45, 0.0, 1.0, 1.0),
+        "key_taps": ((800, 220), (800, 390), (800, 560), (800, 730)),
     },
     {
         "ori": 4,
         "surface": "notes",
         "open_target": "bundle:com.apple.mobilenotes",
-        "focus_xy": (540, 340),
+        "focus_xy": (740, 479),
         "kb_roi_frac": (0.0, 0.0, 0.55, 1.0),
+        "key_taps": ((280, 220), (280, 390), (280, 560), (280, 730)),
     },
 )
 
+RE_BOOT_ARGS_ECHO = re.compile(
+    r"^\s*(?:boot-args\s*=|DARWINBOOT24:|kern\.(?:zizhan_)?bootargs\b|ZIZHAN_BOOT_ARGS:)",
+    re.IGNORECASE,
+)
 RE_ZERO_SIZE_WINDOW = re.compile(
     r"(?:zero[- ]size\s+(?:window|frame|bounds|surface)|"
     r"window[^\r\n]*\b0x0\b|"
@@ -118,7 +133,7 @@ RE_GPU_SLOT_REJECT = re.compile(
     re.IGNORECASE,
 )
 RE_SMMU_FAULT = re.compile(
-    r"(?:SMMU[^\n]*(?:FAULT|fault|error=(?!none\b))|CB\d+\s+FAULT|"
+    r"(?:SMMU[^\n]*(?:\bfaults?\b(?!\s*=\s*(?:0x)?0+\b)|\bsmmu_fault=(?!0+\b|0x0+\b)|\berror=(?!none\b|0+\b))|CB\d+\s+FAULT|"
     r"(?<!\S)FSR=0x[1-9a-fA-F]|"
     r"PONG ADRENO[^\n]*(?:GPU fault|hang|reset|page fault|smmu fault))",
     re.IGNORECASE,
@@ -513,13 +528,23 @@ def analyze_wave_klog_metrics(klog_text: str) -> dict[str, Any]:
             bo_peak_mib = max(bo_peak_mib, int(m.group(3)))
             bo_fell_back_max = max(bo_fell_back_max, int(m.group(4)))
 
-    slot_reject_lines = [ln.strip() for ln in klog_text.splitlines() if RE_GPU_SLOT_REJECT.search(ln)]
+    slot_reject_lines = [
+        ln.strip()
+        for ln in klog_text.splitlines()
+        if not RE_BOOT_ARGS_ECHO.search(ln) and RE_GPU_SLOT_REJECT.search(ln)
+    ]
     smmu_fault_lines = [
         ln.strip()
         for ln in klog_text.splitlines()
-        if RE_SMMU_FAULT.search(ln) and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
+        if not RE_BOOT_ARGS_ECHO.search(ln)
+        and RE_SMMU_FAULT.search(ln)
+        and not RE_SMMU_BENIGN_VPU_FSR.search(ln)
     ]
-    zero_size_lines = [ln.strip() for ln in klog_text.splitlines() if RE_ZERO_SIZE_WINDOW.search(ln)]
+    zero_size_lines = [
+        ln.strip()
+        for ln in klog_text.splitlines()
+        if not RE_BOOT_ARGS_ECHO.search(ln) and RE_ZERO_SIZE_WINDOW.search(ln)
+    ]
     obs01_lines = [ln.strip() for ln in klog_text.splitlines() if RE_OBS01_BACKLIGHT_RECOVERY.search(ln)]
     return {
         "bo_samples": bo_samples,
@@ -672,6 +697,15 @@ class WaveDeviceClient:
         )
         return code
 
+    def reset_accel(self, *, timeout: float = 10.0) -> int:
+        code, _, _ = self.debugd_request(
+            "POST",
+            "/api/input",
+            {"op": "accel", "state": "auto"},
+            timeout=timeout,
+        )
+        return code
+
     def capture_shot(
         self,
         out_path: Path,
@@ -729,6 +763,67 @@ class WaveDeviceClient:
         return 0
 
 
+def _ensure_unfolded_awake(
+    client: WaveDeviceClient,
+    *,
+    settle_scale: float,
+    sleep_fn: Callable[[float], None],
+    restore_auto: bool = True,
+) -> dict[str, Any]:
+    """Force unfolded Hall state (`open` + optional `auto`), `open wake` + `open unlock`, and verify :8089 + inner_display_pwr=1."""
+
+    def _slp(sec: float) -> None:
+        if settle_scale > 0.0 and sec > 0.0:
+            sleep_fn(sec * settle_scale)
+
+    fo_http, _ = client.set_fold("open", timeout=12.0)
+    fa_http = 200
+    if restore_auto:
+        fa_http, _ = client.set_fold("auto", timeout=12.0)
+    wake_http = client.open_target("wake", timeout=12.0)
+    unlock_http = client.open_target("unlock", timeout=12.0)
+    _slp(0.5)
+
+    st_code = 0
+    inner_pwr = 0
+    lid_closed = -1
+    for attempt in range(3):
+        st_code, st_doc = client.debugd_status(timeout=6.0)
+        if st_code == 200:
+            inner_pwr = int(st_doc.get("inner_display_pwr", 0) or 0)
+            lid_closed = int(st_doc.get("lid_closed", -1))
+            if inner_pwr == 1 and lid_closed in (0, -1):
+                break
+        if attempt < 2:
+            if lid_closed == 1:
+                fo_http, _ = client.set_fold("open", timeout=12.0)
+                if restore_auto:
+                    fa_http, _ = client.set_fold("auto", timeout=12.0)
+            wake_http = client.open_target("wake", timeout=12.0)
+            unlock_http = client.open_target("unlock", timeout=12.0)
+            _slp(0.6)
+
+    ok = (
+        fo_http == 200
+        and fa_http == 200
+        and wake_http == 200
+        and unlock_http == 200
+        and st_code == 200
+        and inner_pwr == 1
+        and lid_closed in (0, -1)
+    )
+    return {
+        "ok": ok,
+        "fold_open_http": fo_http,
+        "fold_auto_http": fa_http,
+        "wake_http": wake_http,
+        "unlock_http": unlock_http,
+        "status_http": st_code,
+        "inner_display_pwr": inner_pwr,
+        "lid_closed": lid_closed,
+    }
+
+
 def _run_uat33_multitask_split(
     *,
     client: WaveDeviceClient,
@@ -745,30 +840,42 @@ def _run_uat33_multitask_split(
             sleep_fn(sec * settle_scale)
 
     k0 = client.get_klog_cursor()
-    open1 = client.open_target("bundle:com.apple.mobilesafari", timeout=15.0)
-    _slp(2.0)
-    # Tap top-center 3-dot multitasking control and choose Split View, then pair with Notes
-    tap_dots = client.tap(540, 22, scale=2, ms=55, timeout=12.0)
-    _slp(0.9)
-    tap_split = client.tap(540, 96, scale=2, ms=55, timeout=12.0)
-    _slp(1.2)
-    open2 = client.open_target("bundle:com.apple.mobilenotes", timeout=15.0)
-    _slp(1.8)
-    # Exercise divider drag for Split View / Slide Over geometry resize
-    drag_rc = client.swipe(540, 480, 360, 480, scale=2, ms=220, timeout=12.0)
-    _slp(1.0)
+    client.open_target("wake", timeout=12.0)
+    try:
+        # Align orientation to ori=1 (portrait upright) before tapping top-center 3-dot menu at (540, 22)
+        client.inject_accel(*ORIENT_ACCELS[1], timeout=10.0)
+        _slp(0.8)
+        open1 = client.open_target("bundle:com.apple.mobilesafari", timeout=15.0)
+        _slp(2.0)
+        # Tap top-center 3-dot multitasking control and choose Split View, then pair with Notes
+        tap_dots = client.tap(540, 22, scale=2, ms=55, timeout=12.0)
+        _slp(0.9)
+        tap_split = client.tap(540, 96, scale=2, ms=55, timeout=12.0)
+        _slp(1.2)
+        open2 = client.open_target("bundle:com.apple.mobilenotes", timeout=15.0)
+        _slp(1.8)
+        # Exercise divider drag for Split View / Slide Over geometry resize
+        drag_rc = client.swipe(540, 480, 360, 480, scale=2, ms=220, timeout=12.0)
+        _slp(1.0)
 
-    ori_shots_ok = 0
-    for ori in (1, 2, 3, 4):
-        client.inject_accel(*ORIENT_ACCELS[ori], timeout=10.0)
-        _slp(1.1)
-        sh = client.capture_shot(shots_dir / f"uat33-split-ori{ori}.png", timeout=25.0)
-        shots.append(sh)
-        if sh.get("ok") is True:
-            ori_shots_ok += 1
+        ori_shots_ok = 0
+        for ori in (1, 2, 3, 4):
+            client.open_target("wake", timeout=12.0)
+            client.inject_accel(*ORIENT_ACCELS[ori], timeout=10.0)
+            _slp(1.1)
+            sh = client.capture_shot(shots_dir / f"uat33-split-ori{ori}.png", timeout=25.0)
+            shots.append(sh)
+            if sh.get("ok") is True:
+                ori_shots_ok += 1
+    finally:
+        client.reset_accel(timeout=10.0)
 
     klog_delta, _ = client.fetch_klog(k0, max_bytes=1024 * 1024, timeout=20.0)
-    zero_size_hits = [ln.strip() for ln in klog_delta.splitlines() if RE_ZERO_SIZE_WINDOW.search(ln)]
+    zero_size_hits = [
+        ln.strip()
+        for ln in klog_delta.splitlines()
+        if not RE_BOOT_ARGS_ECHO.search(ln) and RE_ZERO_SIZE_WINDOW.search(ln)
+    ]
     crashes = triage_mod.triage_records(
         triage_mod.parse_log_crashes(klog_delta, source_name="uat33"),
         triage_mod.AdaptiveSymbolizer(),
@@ -814,10 +921,11 @@ def _run_uat34_pip_motion_rotate_fold(
             sleep_fn(sec * settle_scale)
 
     k0 = client.get_klog_cursor()
+    client.open_target("wake", timeout=12.0)
     target = "bundle:tv.danmaku.bilianime" if pip_source == "bilibili" else "bundle:com.apple.mobilesafari"
     open_http = client.open_target(target, timeout=15.0)
     _slp(2.2)
-    # Tap video player area to start / toggle fullscreen, then swipe Home to trigger PiP floating window
+    # Tap video player area to start / toggle fullscreen, then press Home to trigger PiP floating window
     play_http = client.tap(540, 360, scale=2, ms=55, timeout=12.0)
     _slp(1.4)
     home_http = client.press_key("home", ms=70, timeout=12.0)
@@ -847,23 +955,33 @@ def _run_uat34_pip_motion_rotate_fold(
         float(best_diff.get("mean_abs_diff", 0.0)) >= 0.5 or float(best_diff.get("changed_ratio", 0.0)) > 0.0
     )
 
-    # 4-way rotation with active PiP
     rot_ok = 0
-    for ori in (1, 2, 3, 4):
-        client.inject_accel(*ORIENT_ACCELS[ori], timeout=10.0)
-        _slp(0.9)
-        sh_r = client.capture_shot(shots_dir / f"uat34-pip-ori{ori}.png", timeout=25.0)
-        shots.append(sh_r)
-        if sh_r.get("ok") is True:
-            rot_ok += 1
+    fold_c = 0
+    fold_o = 0
+    sh_post_fold: dict[str, Any] = {"name": "uat34-pip-post-fold.png", "ok": False}
+    try:
+        # 4-way rotation with active PiP
+        for ori in (1, 2, 3, 4):
+            client.open_target("wake", timeout=12.0)
+            client.inject_accel(*ORIENT_ACCELS[ori], timeout=10.0)
+            _slp(0.9)
+            sh_r = client.capture_shot(shots_dir / f"uat34-pip-ori{ori}.png", timeout=25.0)
+            shots.append(sh_r)
+            if sh_r.get("ok") is True:
+                rot_ok += 1
 
-    # 1 fold/unfold round with PiP active
-    fold_c, _ = client.set_fold("closed", timeout=12.0)
-    _slp(1.2)
-    fold_o, _ = client.set_fold("open", timeout=12.0)
-    _slp(1.4)
-    sh_post_fold = client.capture_shot(shots_dir / "uat34-pip-post-fold.png", timeout=25.0)
-    shots.append(sh_post_fold)
+        # 1 fold/unfold round with PiP active (protected so Hall is always restored unfolded + awake)
+        fold_c, _ = client.set_fold("closed", timeout=12.0)
+        _slp(1.2)
+        fold_o, _ = client.set_fold("open", timeout=12.0)
+        client.open_target("wake", timeout=12.0)
+        client.open_target("unlock", timeout=12.0)
+        _slp(1.4)
+        sh_post_fold = client.capture_shot(shots_dir / "uat34-pip-post-fold.png", timeout=25.0)
+        shots.append(sh_post_fold)
+    finally:
+        client.reset_accel(timeout=10.0)
+        _ensure_unfolded_awake(client, settle_scale=settle_scale, sleep_fn=sleep_fn, restore_auto=True)
 
     klog_delta, _ = client.fetch_klog(k0, max_bytes=1024 * 1024, timeout=20.0)
     crashes = triage_mod.triage_records(
@@ -917,62 +1035,64 @@ def _run_uat35_soft_keyboard_orient4(
             sleep_fn(sec * settle_scale)
 
     k0 = client.get_klog_cursor()
-    for spec in KB_INPUT_TARGETS:
-        ori = int(spec["ori"])
-        surface = str(spec["surface"])
-        accel_http = client.inject_accel(*ORIENT_ACCELS[ori], timeout=10.0)
-        _slp(0.9)
-        if spec["open_target"] == "home":
-            open_http = client.press_key("home", ms=70, timeout=12.0)
+    try:
+        for spec in KB_INPUT_TARGETS:
+            ori = int(spec["ori"])
+            surface = str(spec["surface"])
+            client.open_target("wake", timeout=12.0)
+            accel_http = client.inject_accel(*ORIENT_ACCELS[ori], timeout=10.0)
+            _slp(0.9)
+            if spec["open_target"] == "home":
+                open_http = client.press_key("home", ms=70, timeout=12.0)
+                _slp(0.8)
+                # Pull down along orientation-calibrated logical downward axis to summon Spotlight + soft keyboard
+                sx0, sy0, sx1, sy1 = spec.get("spotlight_swipe", (540, 260, 540, 560))
+                focus_http = client.swipe(sx0, sy0, sx1, sy1, scale=2, ms=180, timeout=12.0)
+            else:
+                open_http = client.open_target(str(spec["open_target"]), timeout=15.0)
+                _slp(1.4)
+                fx, fy = spec["focus_xy"]
+                focus_http = client.tap(fx, fy, scale=2, ms=55, timeout=12.0)
+            _slp(1.2)
+
+            p_before = shots_dir / f"uat35-kb-ori{ori}-{surface}-before.png"
+            sh_before = client.capture_shot(p_before, timeout=25.0)
+            shots.append(sh_before)
+
+            # Tap 4 orientation-calibrated soft-keyboard keys inside this orientation's keyboard ROI
+            taps = spec.get("key_taps", ((300, 740), (460, 740), (620, 740), (780, 740)))
+            key_rcs = [client.tap(kx, ky, scale=2, ms=45, timeout=12.0) for kx, ky in taps]
             _slp(0.8)
-            # Pull down on Home Screen to summon Spotlight + soft keyboard
-            focus_http = client.swipe(540, 260, 540, 560, scale=2, ms=180, timeout=12.0)
-        else:
-            open_http = client.open_target(str(spec["open_target"]), timeout=15.0)
-            _slp(1.4)
-            fx, fy = spec["focus_xy"]
-            focus_http = client.tap(fx, fy, scale=2, ms=55, timeout=12.0)
-        _slp(1.2)
 
-        p_before = shots_dir / f"uat35-kb-ori{ori}-{surface}-before.png"
-        sh_before = client.capture_shot(p_before, timeout=25.0)
-        shots.append(sh_before)
+            p_after = shots_dir / f"uat35-kb-ori{ori}-{surface}-after.png"
+            sh_after = client.capture_shot(p_after, timeout=25.0)
+            shots.append(sh_after)
 
-        # Tap 4 soft-keyboard keys in the keyboard area to verify live key input response
-        key_rcs = [
-            client.tap(300, 740, scale=2, ms=45, timeout=12.0),
-            client.tap(460, 740, scale=2, ms=45, timeout=12.0),
-            client.tap(620, 740, scale=2, ms=45, timeout=12.0),
-            client.tap(780, 740, scale=2, ms=45, timeout=12.0),
-        ]
-        _slp(0.8)
-
-        p_after = shots_dir / f"uat35-kb-ori{ori}-{surface}-after.png"
-        sh_after = client.capture_shot(p_after, timeout=25.0)
-        shots.append(sh_after)
-
-        kb_roi_info = analyze_png(p_after, roi_frac=spec["kb_roi_frac"]) if sh_after.get("valid_png") else {"ok": False}
-        kb_nonblack_ok = bool(kb_roi_info.get("ok")) and float(kb_roi_info.get("nonblack_ratio", 0.0)) >= 0.05
-        input_diff = compare_png_diff(p_before, p_after)
-        ori_ok = (
-            accel_http == 200
-            and open_http == 200
-            and focus_http == 200
-            and all(rc == 200 for rc in key_rcs)
-            and bool(sh_before.get("ok"))
-            and bool(sh_after.get("ok"))
-            and kb_nonblack_ok
-        )
-        per_ori[str(ori)] = {
-            "ori": ori,
-            "surface": surface,
-            "kb_roi_nonblack_ratio": kb_roi_info.get("nonblack_ratio"),
-            "kb_roi_ok": kb_nonblack_ok,
-            "input_diff": input_diff,
-            "ok": ori_ok,
-        }
+            kb_roi_info = analyze_png(p_after, roi_frac=spec["kb_roi_frac"]) if sh_after.get("valid_png") else {"ok": False}
+            kb_nonblack_ok = bool(kb_roi_info.get("ok")) and float(kb_roi_info.get("nonblack_ratio", 0.0)) >= 0.05
+            input_diff = compare_png_diff(p_before, p_after)
+            ori_ok = (
+                accel_http == 200
+                and open_http == 200
+                and focus_http == 200
+                and all(rc == 200 for rc in key_rcs)
+                and bool(sh_before.get("ok"))
+                and bool(sh_after.get("ok"))
+                and kb_nonblack_ok
+            )
+            per_ori[str(ori)] = {
+                "ori": ori,
+                "surface": surface,
+                "kb_roi_nonblack_ratio": kb_roi_info.get("nonblack_ratio"),
+                "kb_roi_ok": kb_nonblack_ok,
+                "input_diff": input_diff,
+                "ok": ori_ok,
+            }
+    finally:
+        client.reset_accel(timeout=10.0)
 
     # Verify multi-language CJK/IME text input stack via ZizhanCompatSuite
+    client.open_target("wake", timeout=12.0)
     ml_http = client.open_target("zizhancompat://multilang", timeout=15.0)
     _slp(1.2)
     klog_delta, _ = client.fetch_klog(k0, max_bytes=1024 * 1024, timeout=20.0)
@@ -1019,62 +1139,90 @@ def _run_uat38_fold_wake_25(
     k0 = client.get_klog_cursor()
     target_rounds = max(1, int(fold_rounds))
     woke_ok = 0
+    post_recovery: dict[str, Any] = {"ok": False}
 
-    for idx in range(1, target_rounds + 1):
-        if budget_deadline is not None and clock_fn() >= budget_deadline:
-            rounds_log.append({"round": idx, "ok": False, "error": "budget_exhausted"})
-            break
-        if idx % 5 == 1:
-            client.keepalive(480, timeout=10.0)
+    try:
+        for idx in range(1, target_rounds + 1):
+            if budget_deadline is not None and clock_fn() >= budget_deadline:
+                rounds_log.append({"round": idx, "ok": False, "error": "budget_exhausted"})
+                break
+            if idx % 5 == 1:
+                client.keepalive(480, timeout=10.0)
 
-        fc_http, fc_st = client.set_fold("closed", timeout=12.0)
-        _slp(0.6)
-        fo_http, fo_st = client.set_fold("open", timeout=12.0)
-        _slp(0.6)
-        # Lock then wake with power key
-        sleep_http = client.press_key("power", ms=70, timeout=12.0)
-        _slp(0.8)
-        wake_http = client.press_key("power", ms=70, timeout=12.0)
-        _slp(0.7)
-        client.open_target("wake", timeout=12.0)
-        _slp(0.4)
+            fc_http, _fc_st = client.set_fold("closed", timeout=12.0)
+            _slp(0.6)
+            fo_http, _fo_st = client.set_fold("open", timeout=12.0)
+            _slp(0.6)
+            # Lock + device-local wake (900ms < 4000ms ZizhanSleep autosleep) so Wi-Fi jitter cannot trap in deep sleep
+            sleep_http = client.press_key(
+                "power",
+                ms=70,
+                repeat_after_ms=FOLD_POWER_REPEAT_MS,
+                timeout=12.0,
+            )
+            _slp(1.4)
+            wake_open_http = client.open_target("wake", timeout=12.0)
+            unlock_http = client.open_target("unlock", timeout=12.0)
+            _slp(0.4)
 
-        st_code, st_doc = client.debugd_status(timeout=5.0)
-        inner_pwr = int(st_doc.get("inner_display_pwr", 0) or 0) if st_code == 200 else 0
-        lid_closed = int(st_doc.get("lid_closed", -1)) if st_code == 200 else -1
-        round_ok = (
-            fc_http == 200
-            and fo_http == 200
-            and sleep_http == 200
-            and wake_http == 200
-            and st_code == 200
-            and inner_pwr == 1
-            and lid_closed in (0, -1)
+            st_code, st_doc = client.debugd_status(timeout=5.0)
+            inner_pwr = int(st_doc.get("inner_display_pwr", 0) or 0) if st_code == 200 else 0
+            lid_closed = int(st_doc.get("lid_closed", -1)) if st_code == 200 else -1
+            if st_code != 200 or inner_pwr != 1 or lid_closed == 1:
+                if lid_closed == 1:
+                    fo_http, _ = client.set_fold("open", timeout=12.0)
+                wake_open_http = client.open_target("wake", timeout=12.0)
+                unlock_http = client.open_target("unlock", timeout=12.0)
+                _slp(0.5)
+                st_code, st_doc = client.debugd_status(timeout=5.0)
+                inner_pwr = int(st_doc.get("inner_display_pwr", 0) or 0) if st_code == 200 else 0
+                lid_closed = int(st_doc.get("lid_closed", -1)) if st_code == 200 else -1
+
+            round_ok = (
+                fc_http == 200
+                and fo_http == 200
+                and sleep_http == 200
+                and wake_open_http == 200
+                and unlock_http == 200
+                and st_code == 200
+                and inner_pwr == 1
+                and lid_closed in (0, -1)
+            )
+            if round_ok:
+                woke_ok += 1
+            rounds_log.append(
+                {
+                    "round": idx,
+                    "fold_closed_http": fc_http,
+                    "fold_open_http": fo_http,
+                    "power_repeat_ms": FOLD_POWER_REPEAT_MS,
+                    "inner_display_pwr": inner_pwr,
+                    "lid_closed": lid_closed,
+                    "ok": round_ok,
+                }
+            )
+            if idx in (1, target_rounds // 2) and idx != target_rounds:
+                sh = client.capture_shot(shots_dir / f"uat38-fold-r{idx:02d}.png", timeout=25.0)
+                shots.append(sh)
+    finally:
+        # Force restore Hall open -> auto + open wake + open unlock and verify :8089 + inner display online
+        post_recovery = _ensure_unfolded_awake(
+            client,
+            settle_scale=settle_scale,
+            sleep_fn=sleep_fn,
+            restore_auto=True,
         )
-        if round_ok:
-            woke_ok += 1
-        rounds_log.append(
-            {
-                "round": idx,
-                "fold_closed_http": fc_http,
-                "fold_open_http": fo_http,
-                "inner_display_pwr": inner_pwr,
-                "lid_closed": lid_closed,
-                "ok": round_ok,
-            }
-        )
-        if idx in (1, target_rounds // 2, target_rounds):
-            sh = client.capture_shot(shots_dir / f"uat38-fold-r{idx:02d}.png", timeout=25.0)
-            shots.append(sh)
 
-    # Restore automatic Hall state
-    client.set_fold("auto", timeout=10.0)
+    sh_final = client.capture_shot(shots_dir / f"uat38-fold-r{target_rounds:02d}.png", timeout=25.0)
+    shots.append(sh_final)
+
     klog_delta, _ = client.fetch_klog(k0, max_bytes=2 * 1024 * 1024, timeout=25.0)
     obs01_markers = [ln.strip() for ln in klog_delta.splitlines() if RE_OBS01_BACKLIGHT_RECOVERY.search(ln)]
     shots_ok = len(shots) > 0 and all(bool(s.get("ok")) for s in shots)
     ok = (
         len(rounds_log) == target_rounds
         and woke_ok == target_rounds
+        and bool(post_recovery.get("ok"))
         and len(obs01_markers) > 0
         and shots_ok
     )
@@ -1086,6 +1234,7 @@ def _run_uat38_fold_wake_25(
             "target_rounds": target_rounds,
             "completed_rounds": len(rounds_log),
             "woke_ok": woke_ok,
+            "post_recovery": post_recovery,
             "obs01_recovery_markers": len(obs01_markers),
             "shots_ok": shots_ok,
             "rounds": rounds_log,
@@ -1222,78 +1371,84 @@ def run_wave_session(
         return budget_deadline is None or clock_fn() < budget_deadline
 
     client.keepalive(480, timeout=10.0)
+    client.open_target("wake", timeout=15.0)
     client.open_target("unlock", timeout=15.0)
     if settle_scale > 0.0:
         sleep_fn(1.2 * settle_scale)
-    client.swipe(540, 900, 540, 220, scale=2, ms=200)
-    if settle_scale > 0.0:
-        sleep_fn(0.8 * settle_scale)
 
-    if skip_uat33:
-        stages["uat33_multitask_split"] = {"uat": "UAT-33", "status": "SKIPPED", "ok": True}
-    elif not _within_budget():
-        stages["uat33_multitask_split"] = {"uat": "UAT-33", "status": "SKIPPED_BUDGET", "ok": False}
-    else:
-        st33, sh33 = _run_uat33_multitask_split(
-            client=client,
-            shots_dir=shots_dir,
-            triage_mod=triage_mod,
-            settle_scale=settle_scale,
-            sleep_fn=sleep_fn,
-        )
-        stages["uat33_multitask_split"] = st33
-        all_shots.extend(sh33)
+    try:
+        if skip_uat33:
+            stages["uat33_multitask_split"] = {"uat": "UAT-33", "status": "SKIPPED", "ok": True}
+        elif not _within_budget():
+            stages["uat33_multitask_split"] = {"uat": "UAT-33", "status": "SKIPPED_BUDGET", "ok": False}
+        else:
+            st33, sh33 = _run_uat33_multitask_split(
+                client=client,
+                shots_dir=shots_dir,
+                triage_mod=triage_mod,
+                settle_scale=settle_scale,
+                sleep_fn=sleep_fn,
+            )
+            stages["uat33_multitask_split"] = st33
+            all_shots.extend(sh33)
 
-    if skip_uat34:
-        stages["uat34_pip_motion"] = {"uat": "UAT-34", "status": "SKIPPED", "ok": True}
-    elif not _within_budget():
-        stages["uat34_pip_motion"] = {"uat": "UAT-34", "status": "SKIPPED_BUDGET", "ok": False}
-    else:
-        client.keepalive(480, timeout=10.0)
-        st34, sh34 = _run_uat34_pip_motion_rotate_fold(
-            client=client,
-            shots_dir=shots_dir,
-            pip_source=pip_source,
-            triage_mod=triage_mod,
-            settle_scale=settle_scale,
-            sleep_fn=sleep_fn,
-        )
-        stages["uat34_pip_motion"] = st34
-        all_shots.extend(sh34)
+        if skip_uat34:
+            stages["uat34_pip_motion"] = {"uat": "UAT-34", "status": "SKIPPED", "ok": True}
+        elif not _within_budget():
+            stages["uat34_pip_motion"] = {"uat": "UAT-34", "status": "SKIPPED_BUDGET", "ok": False}
+        else:
+            client.keepalive(480, timeout=10.0)
+            client.open_target("wake", timeout=12.0)
+            st34, sh34 = _run_uat34_pip_motion_rotate_fold(
+                client=client,
+                shots_dir=shots_dir,
+                pip_source=pip_source,
+                triage_mod=triage_mod,
+                settle_scale=settle_scale,
+                sleep_fn=sleep_fn,
+            )
+            stages["uat34_pip_motion"] = st34
+            all_shots.extend(sh34)
 
-    if skip_uat35:
-        stages["uat35_soft_keyboard4"] = {"uat": "UAT-35", "status": "SKIPPED", "ok": True}
-    elif not _within_budget():
-        stages["uat35_soft_keyboard4"] = {"uat": "UAT-35", "status": "SKIPPED_BUDGET", "ok": False}
-    else:
-        client.keepalive(480, timeout=10.0)
-        st35, sh35 = _run_uat35_soft_keyboard_orient4(
-            client=client,
-            shots_dir=shots_dir,
-            triage_mod=triage_mod,
-            settle_scale=settle_scale,
-            sleep_fn=sleep_fn,
-        )
-        stages["uat35_soft_keyboard4"] = st35
-        all_shots.extend(sh35)
+        if skip_uat35:
+            stages["uat35_soft_keyboard4"] = {"uat": "UAT-35", "status": "SKIPPED", "ok": True}
+        elif not _within_budget():
+            stages["uat35_soft_keyboard4"] = {"uat": "UAT-35", "status": "SKIPPED_BUDGET", "ok": False}
+        else:
+            client.keepalive(480, timeout=10.0)
+            client.open_target("wake", timeout=12.0)
+            st35, sh35 = _run_uat35_soft_keyboard_orient4(
+                client=client,
+                shots_dir=shots_dir,
+                triage_mod=triage_mod,
+                settle_scale=settle_scale,
+                sleep_fn=sleep_fn,
+            )
+            stages["uat35_soft_keyboard4"] = st35
+            all_shots.extend(sh35)
 
-    if skip_uat38:
-        stages["uat38_fold_wake25"] = {"uat": "UAT-38", "status": "SKIPPED", "ok": True}
-    elif not _within_budget():
-        stages["uat38_fold_wake25"] = {"uat": "UAT-38", "status": "SKIPPED_BUDGET", "ok": False}
-    else:
-        client.keepalive(480, timeout=10.0)
-        st38, sh38 = _run_uat38_fold_wake_25(
-            client=client,
-            shots_dir=shots_dir,
-            fold_rounds=fold_rounds,
-            settle_scale=settle_scale,
-            sleep_fn=sleep_fn,
-            clock_fn=clock_fn,
-            budget_deadline=budget_deadline,
-        )
-        stages["uat38_fold_wake25"] = st38
-        all_shots.extend(sh38)
+        if skip_uat38:
+            stages["uat38_fold_wake25"] = {"uat": "UAT-38", "status": "SKIPPED", "ok": True}
+        elif not _within_budget():
+            stages["uat38_fold_wake25"] = {"uat": "UAT-38", "status": "SKIPPED_BUDGET", "ok": False}
+        else:
+            client.keepalive(480, timeout=10.0)
+            client.open_target("wake", timeout=12.0)
+            st38, sh38 = _run_uat38_fold_wake_25(
+                client=client,
+                shots_dir=shots_dir,
+                fold_rounds=fold_rounds,
+                settle_scale=settle_scale,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+                budget_deadline=budget_deadline,
+            )
+            stages["uat38_fold_wake25"] = st38
+            all_shots.extend(sh38)
+    finally:
+        client.reset_accel(timeout=10.0)
+        _ensure_unfolded_awake(client, settle_scale=settle_scale, sleep_fn=sleep_fn, restore_auto=True)
+        client.keepalive(360, timeout=10.0)
 
     klog_text, _ = client.fetch_klog(0, max_bytes=4 * 1024 * 1024, timeout=45.0)
     (out_dir / "klog-ipad-multitask-pip-kb-fold25.txt").write_text(klog_text, encoding="utf-8", errors="replace")
@@ -1666,6 +1821,11 @@ def run_wave_main(
 
         token = _load_dbg_token(src)
         client = WaveDeviceClient(host, debugd_port=int(args.debugd_port), token=token, timeout=15.0)
+        st0_code, st0_doc = client.debugd_status(timeout=5.0)
+        if st0_code == 200:
+            rem_s = st0_doc.get("autoreset_rem_s")
+            if isinstance(rem_s, (int, float)) and rem_s > 0:
+                budget_deadline = min(budget_deadline, clock_fn() + max(30.0, float(rem_s) - RETURN_MARGIN_S))
 
         def _default_zctl_health(h: str):
             return run_cmd_fn(

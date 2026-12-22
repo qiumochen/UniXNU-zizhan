@@ -277,6 +277,147 @@ class TestRunWaveAudio30Safari12(unittest.TestCase):
         self.assertFalse(v_crash["ok"])
         self.assertFalse(v_crash["checks"]["zero_safari_webkit_crashes_ok"])
 
+    def test_6_real_hdev_codec_null_fsiz0_ignored_and_active_drift_caught(self) -> None:
+        mod = _load_mod()
+        real_table_klog = "\n".join(
+            [
+                "Dec 21 11:30:57 audiomxd[91] <Notice>: ZizhanAudio HAL: cfsz query req=1024 reply=1024 pid=0",
+                "Dec 21 11:30:59 audiomxd[91] <Notice>: ZizhanAudio HAL: hdev id=35 cls=0x61646576 hidn=0 uid=Codec livn=1 goin=0 gone=0 tran=0x626c746e sr=48000 fsiz=0 agrp=[-] grup=[-]",
+                "Dec 21 11:30:59 audiomxd[91] <Notice>: ZizhanAudio HAL: hdev id=47 cls=0x61646576 hidn=0 uid=Null_Device livn=1 goin=0 gone=0 tran=0x6e756c6c sr=44100 fsiz=0 agrp=[-] grup=[-]",
+                "Dec 21 11:30:59 audiomxd[91] <Notice>: ZizhanAudio HAL: hdev id=61 cls=0x61646576 hidn=0 uid=VirtualAudioDevice_Default livn=1 goin=0 gone=0 tran=0x00000000 sr=48000 fsiz=1024 agrp=[-] grup=[-]",
+                "Dec 21 11:30:59 audiomxd[91] <Notice>: ZizhanAudio HAL: hdev id=71 cls=0x61616767 hidn=0 uid=VAD [vdef] AggDev 2 livn=1 goin=0 gone=0 tran=0x67727570 sr=48000 fsiz=1024 agrp=[35] grup=[Codec]",
+                "Dec 21 11:30:59 audiomxd[91] <Notice>: ZizhanAudio HAL: hdev id=72 cls=0x61646576 hidn=0 uid=Codec livn=1 goin=0 gone=0 tran=0x626c746e sr=48000 fsiz=0 agrp=[-] grup=[-]",
+                "Dec 21 11:31:13 audiomxd[91] <Notice>: ZizhanAudio HAL: cfsz query req=4096 reply=1024 pid=0",
+            ]
+        )
+        kc = mod.analyze_audio_fsiz_and_safari_klog(real_table_klog)
+        self.assertTrue(kc["fsiz_1024_zero_jump_ok"], kc)
+        self.assertEqual(kc["distinct_fsiz"], [1024])
+        self.assertEqual(kc["hdev_fsiz_samples"], 2)
+        self.assertEqual(kc["ignored_placeholder_hdev_fsiz_samples"], 3)
+        self.assertEqual(kc["cfsz_reply_samples"], 2)
+
+        # Active AggDev / vdef drifting to 512, 2048, or 0 MUST fail
+        for bad_val in (512, 2048, 0):
+            bad_klog = real_table_klog.replace(
+                "uid=VAD [vdef] AggDev 2 livn=1 goin=0 gone=0 tran=0x67727570 sr=48000 fsiz=1024",
+                f"uid=VAD [vdef] AggDev 2 livn=1 goin=0 gone=0 tran=0x67727570 sr=48000 fsiz={bad_val}",
+            )
+            kc_bad = mod.analyze_audio_fsiz_and_safari_klog(bad_klog)
+            self.assertFalse(kc_bad["fsiz_1024_zero_jump_ok"], f"bad_val={bad_val}")
+            self.assertIn(bad_val, kc_bad["non_1024_fsiz"])
+
+        # cfsz reply drifting to 512 MUST fail
+        kc_cfsz = mod.analyze_audio_fsiz_and_safari_klog(real_table_klog.replace("reply=1024", "reply=512", 1))
+        self.assertFalse(kc_cfsz["fsiz_1024_zero_jump_ok"])
+        self.assertEqual(kc_cfsz["non_1024_fsiz"], [512])
+
+    def test_7_non_safari_sbrenderer_refused_separated_from_safari_oom_and_bo_fallback(self) -> None:
+        mod = _load_mod()
+        sbr_lines = tuple(
+            f"2026-12-22 15:47:06.{780 + i:03d} SBRendererService[293:4339] native-metal: surface import refused: no-copy buffer: OutOfMemory(Device)"
+            for i in range(27)
+        ) + (
+            "Pong Metal: c1716/0 d1716 p222 x178 R17346 D100447 F6136 M6124 C0 B266 native-metal: texture over buffer refused: texture over buffer: OutOfMemory(Device) | native-metal: texture over buffer refused: texture over buffer: OutOfMemory(Device) status=0x0",
+        )
+        klog_sbr = _healthy_audio_safari_klog(extra_lines=sbr_lines)
+        kc_sbr = mod.analyze_audio_fsiz_and_safari_klog(klog_sbr)
+        self.assertEqual(kc_sbr["non_safari_gpu_refused_count"], 28)
+        self.assertEqual(kc_sbr["out_of_memory_count"], 0)
+        self.assertEqual(kc_sbr["bo_fell_back_max"], 0)
+
+        with tempfile.TemporaryDirectory() as td:
+            def _zctl_sbr(host: str, *zargs: str, timeout: float = 30.0):
+                cmd = zargs[0]
+                if cmd == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 64, 64, (80, 120, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=klog_sbr, stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep_sbr = mod.run_audio30_safari12_session(
+                host="127.0.0.1",
+                out_dir=Path(td) / "sbr",
+                audio_rounds=6,
+                safari_tabs=4,
+                zctl_fn=_zctl_sbr,
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+            v_sbr = rep_sbr["audio30_safari12_verdict"]
+            self.assertTrue(v_sbr["ok"], v_sbr)
+            self.assertEqual(v_sbr["non_safari_gpu_refused_count"], 28)
+            self.assertEqual(v_sbr["out_of_memory_count"], 0)
+
+        # WebKit.GPU OOM MUST fail
+        kc_wk = mod.analyze_audio_fsiz_and_safari_klog(
+            _healthy_audio_safari_klog(
+                extra_lines=("2026-12-22 15:48:01.001 com.apple.WebKit.GPU[418:10] native-metal: buffer refused: OutOfMemory(Device)",)
+            )
+        )
+        self.assertEqual(kc_wk["out_of_memory_count"], 1)
+
+        # Global GPU BO pool fell_back > 0 MUST fail zero_out_of_memory_ok
+        klog_bo = _healthy_audio_safari_klog().replace("fell back +0", "fell back +2")
+        kc_bo = mod.analyze_audio_fsiz_and_safari_klog(klog_bo)
+        self.assertEqual(kc_bo["bo_fell_back_max"], 2)
+        with tempfile.TemporaryDirectory() as td:
+            def _zctl_bo(host: str, *zargs: str, timeout: float = 30.0):
+                cmd = zargs[0]
+                if cmd == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 64, 64, (80, 120, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=klog_bo, stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep_bo = mod.run_audio30_safari12_session(
+                host="127.0.0.1",
+                out_dir=Path(td) / "bo",
+                audio_rounds=6,
+                safari_tabs=4,
+                zctl_fn=_zctl_bo,
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+            self.assertFalse(rep_bo["audio30_safari12_verdict"]["ok"])
+            self.assertFalse(rep_bo["audio30_safari12_verdict"]["checks"]["zero_out_of_memory_ok"])
+
+    def test_8_periodic_open_wake_during_audio30_and_safari12(self) -> None:
+        mod = _load_mod()
+        calls: list[tuple[str, ...]] = []
+        with tempfile.TemporaryDirectory() as td:
+            def _zctl(host: str, *zargs: str, timeout: float = 30.0):
+                calls.append(tuple(zargs))
+                cmd = zargs[0]
+                if cmd == "shot":
+                    _make_png(Path(zargs[zargs.index("-o") + 1]), 64, 64, (80, 120, 160))
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if cmd == "log":
+                    return SimpleNamespace(returncode=0, stdout=_healthy_audio_safari_klog(), stderr="")
+                if cmd == "health":
+                    return SimpleNamespace(returncode=0, stdout="Crashes: 0\nDaemon split: ui_core=0 telemetry_bg=0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="OK\n", stderr="")
+
+            _, rep = mod.run_audio30_safari12_session(
+                host="127.0.0.1",
+                out_dir=Path(td),
+                audio_rounds=30,
+                safari_tabs=12,
+                zctl_fn=_zctl,
+                sleep_fn=lambda _s: None,
+                settle_scale=0.0,
+            )
+            self.assertTrue(rep["audio30_safari12_verdict"]["ok"])
+            wake_calls = [c for c in calls if c[:2] == ("open", "wake")]
+            # Initial wake + periodic Phase A wakes + 5 sleep-wake rounds + Phase B initial + periodic tab wakes
+            self.assertGreaterEqual(len(wake_calls), 15)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -67,17 +67,34 @@ class _MockCamDevice:
         mem_leak: bool = False,
         omit_exif_ori: int | None = None,
         bo_fell_back: int = 0,
+        emit_orient_status: bool = False,
+        orient_lag_polls: int = 0,
+        photos_ori1_black_first: bool = False,
+        emit_auto_stop: bool = False,
     ) -> None:
         self.drift_ms = drift_ms
         self.tkhd_rot = tkhd_rot
         self.mem_leak = mem_leak
         self.omit_exif_ori = omit_exif_ori
         self.bo_fell_back = bo_fell_back
+        self.emit_orient_status = emit_orient_status
+        self.orient_lag_polls = orient_lag_polls
+        self.photos_ori1_black_first = photos_ori1_black_first
+        self.emit_auto_stop = emit_auto_stop
         self.lock = threading.Lock()
-        self.cur_ori = 1
+        self.cur_ori = 4
+        self.prev_ori = 4
+        self.orient_poll_count_for_ori = 0
         self.in_video_mode = False
         self.recording = False
+        self.auto_stopped = False
         self.mem_tick = 0
+        self.video_shutter_taps = 0
+        self.opened_targets: list[str] = []
+        self.taps: list[tuple[int, int]] = []
+        self.shot_count = 0
+        self.ori1_photos_shots = 0
+        self.in_photos = False
         self.klog_lines: list[str] = [
             "Darwin Kernel Version 24.6.0: arm64",
             "Pong RAM: 11 owned banks, 10207 MiB managed before kernel reservations, 4 KiB pages",
@@ -106,6 +123,16 @@ class _MockCamDevice:
                     with dev.lock:
                         dev.mem_tick += 1
                         used_mib = 510 + (dev.mem_tick * 15 if dev.mem_leak else (dev.mem_tick % 2))
+                        if dev.emit_auto_stop and dev.recording and not dev.auto_stopped and dev.mem_tick >= 3:
+                            dev.auto_stopped = True
+                            dev.recording = False
+                            dev.klog_lines.append(
+                                "ZIZHAN_STOCK_CAMERA: VIDEO auto-stop reason=3 frames=900 elapsed_ms=60012 free_mib=8192"
+                            )
+                            dev.klog_lines.append(
+                                f"ZIZHAN_STOCK_CAMERA: VIDEO saved=2457600B frames=900 pcm_samples=2880000 "
+                                f"drift_ms={dev.drift_ms} lens=1 codec=sw-mjpeg-lpcm-passthrough count=1"
+                            )
                     klen = len(dev._klog_bytes())
                     body = json.dumps(
                         {
@@ -135,7 +162,14 @@ class _MockCamDevice:
                     self.wfile.write(chunk)
                     return
                 if parsed.path == "/api/screenshot":
-                    png = _make_png_bytes(108, 96, (60, 120, 180))
+                    with dev.lock:
+                        dev.shot_count += 1
+                        rgb = (60, 120, 180)
+                        if dev.photos_ori1_black_first and dev.in_photos and dev.cur_ori == 1:
+                            dev.ori1_photos_shots += 1
+                            if dev.ori1_photos_shots == 1:
+                                rgb = (0, 0, 0)
+                    png = _make_png_bytes(108, 96, rgb)
                     self.send_response(200)
                     self.send_header("Content-Type", "image/png")
                     self.send_header("Content-Length", str(len(png)))
@@ -154,6 +188,8 @@ class _MockCamDevice:
                         if op == "accel":
                             ax = int((qs.get("x") or ["0"])[0])
                             ay = int((qs.get("y") or ["0"])[0])
+                            dev.prev_ori = dev.cur_ori
+                            dev.orient_poll_count_for_ori = 0
                             if ax > 0:
                                 dev.cur_ori = 1
                             elif ax < 0:
@@ -165,31 +201,42 @@ class _MockCamDevice:
                         elif op == "tap":
                             tx = int((qs.get("x") or ["0"])[0]) // 2
                             ty = int((qs.get("y") or ["0"])[0]) // 2
-                            if (tx, ty) == (430, 775):
-                                dev.in_video_mode = True
-                            elif dev.in_video_mode and (tx, ty) == (540, 845):
+                            dev.taps.append((tx, ty))
+                            expected_shutter = {
+                                1: (540, 904),
+                                2: (540, 54),
+                                3: (54, 479),
+                                4: (1026, 479),
+                            }
+                            if (tx, ty) == (639, 884) and dev.cur_ori == 1:
+                                dev.in_video_mode = not dev.in_video_mode
+                                dev.klog_lines.append(
+                                    f"ZIZHAN_STOCK_CAMERA: MODE={'video' if dev.in_video_mode else 'photo'}"
+                                )
+                            elif dev.in_video_mode and (tx, ty) == (540, 904):
+                                dev.video_shutter_taps += 1
                                 if not dev.recording:
                                     dev.recording = True
                                     dev.klog_lines.append(
-                                        "ZIZHAN_STOCK_CAMERA: VIDEO start seq=1 lens=0 codec=sw-mjpeg-lpcm-passthrough"
+                                        "ZIZHAN_STOCK_CAMERA: VIDEO start seq=1 lens=1 codec=sw-mjpeg-lpcm-passthrough"
                                     )
                                     dev.klog_lines.append(
-                                        f"ZIZHAN_STOCK_CAMERA: VIDEO tkhd rot={dev.tkhd_rot} mirror=0 lid=0 win_ori=1 lens=0"
+                                        f"ZIZHAN_STOCK_CAMERA: VIDEO tkhd rot={dev.tkhd_rot} mirror=0 lid=0 win_ori=1 lens=1"
                                     )
                                 else:
                                     dev.recording = False
                                     dev.klog_lines.append(
                                         f"ZIZHAN_STOCK_CAMERA: VIDEO saved=2457600B frames=2700 pcm_samples=8640000 "
-                                        f"drift_ms={dev.drift_ms} lens=0 codec=sw-mjpeg-lpcm-passthrough count=1"
+                                        f"drift_ms={dev.drift_ms} lens=1 codec=sw-mjpeg-lpcm-passthrough count=1"
                                     )
-                            elif not dev.in_video_mode and (tx, ty) in ((540, 845), (540, 113), (960, 479), (120, 479)):
+                            elif not dev.in_video_mode and (tx, ty) == expected_shutter.get(dev.cur_ori):
                                 ori = dev.cur_ori
                                 if dev.omit_exif_ori != ori:
                                     dev.klog_lines.append(
                                         f"Zizhan avcap18: PHOTO_EXIF ori=1 pos=0 lid=0 win_ori={ori} bytes=412000"
                                     )
                                 dev.klog_lines.append(
-                                    f"ZIZHAN_STOCK_CAMERA: PHOTO saved=412000B lens=0 count={ori} pending=0"
+                                    f"ZIZHAN_STOCK_CAMERA: PHOTO saved=412000B lens=1 count={ori} pending=0"
                                 )
                     body = b'{"ok":true}'
                     self.send_response(200)
@@ -198,6 +245,24 @@ class _MockCamDevice:
                     self.wfile.write(body)
                     return
                 if parsed.path in ("/api/keepalive", "/api/open"):
+                    if parsed.path == "/api/open":
+                        target = (qs.get("target") or [""])[0]
+                        with dev.lock:
+                            dev.opened_targets.append(target)
+                            if target == "bundle:com.apple.mobileslideshow":
+                                dev.in_photos = True
+                            elif target == "bundle:com.apple.camera":
+                                dev.in_photos = False
+                            elif target == "orient-status" and dev.emit_orient_status:
+                                dev.orient_poll_count_for_ori += 1
+                                reported_ori = (
+                                    dev.prev_ori
+                                    if dev.orient_poll_count_for_ori <= dev.orient_lag_polls
+                                    else dev.cur_ori
+                                )
+                                dev.klog_lines.append(
+                                    f"Zizhan scene18: orient-status locked=0 lock_ori=0 active_ori={reported_ori} cc_state=0"
+                                )
                     body = b'{"ok":true}'
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(body)))
@@ -230,6 +295,23 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
             self.assertEqual(meta["cpus"], 8)
             self.assertEqual(meta["autoreset_s"], 420)
 
+            good_soak = _make_fake_boot_image(
+                root,
+                name="good3600",
+                toml_args="-v keepsyms=1 cpus=8 pong_gpu_pool_mib=1536 pong_autoreset=3600",
+            )
+            ok_soak, msg_soak, meta_soak = self.mod.verify_silent_wave_image(good_soak)
+            self.assertTrue(ok_soak, msg_soak)
+            self.assertEqual(meta_soak["autoreset_s"], 3600)
+
+            bad_over = _make_fake_boot_image(
+                root,
+                name="badover",
+                toml_args="-v keepsyms=1 cpus=8 pong_gpu_pool_mib=1536 pong_autoreset=4000",
+            )
+            ok_over, _, _ = self.mod.verify_silent_wave_image(bad_over)
+            self.assertFalse(ok_over)
+
             bad_att = _make_fake_boot_image(
                 root, name="badatt", chosen_args="zizhan_debugd=1 zizhan_pulse_dry=1 zizhan_haptics_dry=1 zizhan_audio_attended=1"
             )
@@ -242,12 +324,22 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
             ok3, _, _ = self.mod.verify_silent_wave_image(bad_cpu)
             self.assertFalse(ok3)
 
+        self.assertGreaterEqual(self.mod.RETURN_MARGIN_S, 85.0)
         eff_420, clamped_420 = self.mod.compute_safe_record_duration_s(180.0, autoreset_s=420, uat26_planned=True)
         self.assertTrue(clamped_420)
-        self.assertLessEqual(eff_420, 245.0)
+        self.assertLessEqual(eff_420, 200.0)
+        # Even after UAT-26 has run (~65s), 420s image must clamp 180s to leave >=85s return margin.
+        eff_420_live, clamped_420_live = self.mod.compute_safe_record_duration_s(
+            180.0, autoreset_s=420, elapsed_since_boot_s=65.0, uat26_planned=False
+        )
+        self.assertTrue(clamped_420_live)
+        self.assertLess(eff_420_live, 180.0)
         eff_900, clamped_900 = self.mod.compute_safe_record_duration_s(180.0, autoreset_s=900, uat26_planned=True)
         self.assertFalse(clamped_900)
         self.assertEqual(eff_900, 180.0)
+        eff_3600, clamped_3600 = self.mod.compute_safe_record_duration_s(180.0, autoreset_s=3600, uat26_planned=True)
+        self.assertFalse(clamped_3600)
+        self.assertEqual(eff_3600, 180.0)
 
     def test_dry_run_and_no_fastboot_atomic_summary(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -296,6 +388,8 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
                 self.assertTrue(rep["stages"]["uat27_avmux_3m"]["ok"])
                 self.assertTrue(rep["stages"]["uat27_avmux_3m"]["tkhd_ok"])
                 self.assertTrue(rep["stages"]["uat27_avmux_3m"]["drift_ok"])
+                self.assertGreaterEqual(rep["stages"]["uat27_avmux_3m"]["wake_keepalive_calls"], 6)
+                self.assertGreaterEqual(dev.opened_targets.count("wake"), 10)
         finally:
             dev.stop()
 
@@ -319,6 +413,70 @@ class TestWaveCamOrient4Avmux3m(unittest.TestCase):
                 self.assertTrue(rep["stages"]["uat27_avmux_3m"]["memory_slope"]["leak_detected"])
         finally:
             dev_bad.stop()
+
+    def test_calibrated_22h374_coords_orient_poll_and_cold_photos_retry(self) -> None:
+        spec = self.mod.ORIENT_ACCEL_SPEC
+        self.assertEqual(spec[1]["shutter_xy"], (540, 904))
+        self.assertEqual(spec[1]["thumb_xy"], (441, 904))
+        self.assertEqual(spec[1]["mode_video_xy"], (639, 884))
+        self.assertEqual(spec[2]["shutter_xy"], (540, 54))
+        self.assertEqual(spec[2]["thumb_xy"], (639, 54))
+        self.assertEqual(spec[3]["shutter_xy"], (54, 479))
+        self.assertEqual(spec[3]["thumb_xy"], (54, 380))
+        self.assertEqual(spec[4]["shutter_xy"], (1026, 479))
+        self.assertEqual(spec[4]["thumb_xy"], (1026, 578))
+
+        dev = _MockCamDevice(
+            drift_ms=1.8,
+            tkhd_rot=0,
+            emit_orient_status=True,
+            orient_lag_polls=2,
+            photos_ori1_black_first=True,
+        )
+        dev.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cli = self.mod.WaveDeviceClient("127.0.0.1", debugd_port=dev.port, timeout=5.0)
+                rep = self.mod.run_wave_session(
+                    client=cli,
+                    out_dir=Path(td) / "wave-orient-poll",
+                    autoreset_s=3600,
+                    record_duration_s=180.0,
+                    settle_scale=0.0,
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(rep["wave_verdict"]["ok"], rep["wave_verdict"])
+                st26 = rep["stages"]["uat26_cam_orient4"]
+                self.assertEqual(st26["orientations_passed"], 4)
+                for ori in ("1", "2", "3", "4"):
+                    self.assertEqual(st26["orientations"][ori]["orient_status"]["active_ori"], int(ori))
+                    self.assertGreaterEqual(st26["orientations"][ori]["orient_polls"], 3)
+                    self.assertEqual(st26["orientations"][ori]["photo_saved_count"], 1)
+                self.assertGreaterEqual(dev.ori1_photos_shots, 2)
+        finally:
+            dev.stop()
+
+    def test_uat27_auto_stop_does_not_restart_recording(self) -> None:
+        dev = _MockCamDevice(drift_ms=2.0, tkhd_rot=90, emit_auto_stop=True)
+        dev.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cli = self.mod.WaveDeviceClient("127.0.0.1", debugd_port=dev.port, timeout=5.0)
+                rep = self.mod.run_wave_session(
+                    client=cli,
+                    out_dir=Path(td) / "wave-autostop",
+                    autoreset_s=3600,
+                    record_duration_s=180.0,
+                    skip_uat26=True,
+                    settle_scale=0.0,
+                    sleep_fn=lambda _s: None,
+                )
+                self.assertTrue(rep["wave_verdict"]["ok"], rep["wave_verdict"])
+                st27 = rep["stages"]["uat27_avmux_3m"]
+                self.assertTrue(st27["stopped_by_auto_stop"])
+                self.assertEqual(dev.video_shutter_taps, 1)
+        finally:
+            dev.stop()
 
 
 if __name__ == "__main__":

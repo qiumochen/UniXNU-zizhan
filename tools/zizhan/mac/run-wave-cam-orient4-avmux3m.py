@@ -53,8 +53,8 @@ DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
 MIN_COOLDOWN_S = 2460
 MAX_BATT_TEMP_C = 36.0
 MIN_AUTORESET_S = 180
-MAX_AUTORESET_S = 900
-RETURN_MARGIN_S = 65.0
+MAX_AUTORESET_S = 3600
+RETURN_MARGIN_S = 85.0
 MIN_REDLINE_CATEGORIES = 13
 
 DEFAULT_DEBUGD_PORT = 8089
@@ -66,46 +66,60 @@ PCM_SAMPLE_RATE_HZ = 48000.0
 NOMINAL_SW_VIDEO_FPS = 15.0
 
 # 4-way accelerometer vectors aligned with `run-wave-cc30-stress.py` (`ori=1, 2, 3, 4`).
+# Coordinates are in `--scale 2` (1080x958) physical framebuffer space, matching both
+# `userland/zizhan-stock-camera18.h` (`zscam_vc_layout`: dock_h=152, sh_y=60, shutter center
+# `(cx, h-54)`, thumb `(cx-99, h-54)`, mode toggle `"照片"/"录像"` `(cx+99, h-74)`) and direct
+# pixel measurements on 22H374 `uat26-ori{1,2,3,4}-camera.png` captures.
 ORIENT_ACCEL_SPEC: dict[int, dict[str, Any]] = {
     1: {
         "name": "portrait",
         "accel": (4145, 0, 8888),
         "expected_exif_oris": (1, 6, 8),
-        "shutter_xy": (540, 845),
-        "thumb_xy": (150, 845),
-        "mode_video_xy": (430, 775),
-        "mode_photo_xy": (540, 775),
+        "shutter_xy": (540, 904),
+        "thumb_xy": (441, 904),
+        "mode_toggle_xy": (639, 884),
+        "mode_video_xy": (639, 884),
+        "mode_photo_xy": (639, 884),
     },
     2: {
         "name": "portrait_upside_down",
         "accel": (-4145, 0, 8888),
         "expected_exif_oris": (1, 3, 6, 8),
-        "shutter_xy": (540, 113),
-        "thumb_xy": (930, 113),
-        "mode_video_xy": (650, 183),
-        "mode_photo_xy": (540, 183),
+        "shutter_xy": (540, 54),
+        "thumb_xy": (639, 54),
+        "mode_toggle_xy": (441, 74),
+        "mode_video_xy": (441, 74),
+        "mode_photo_xy": (441, 74),
     },
     3: {
         "name": "landscape_left",
         "accel": (0, -4145, 8888),
         "expected_exif_oris": (1, 3, 6, 8),
-        "shutter_xy": (960, 479),
-        "thumb_xy": (960, 810),
-        "mode_video_xy": (880, 390),
-        "mode_photo_xy": (880, 479),
+        "shutter_xy": (54, 479),
+        "thumb_xy": (54, 380),
+        "mode_toggle_xy": (74, 578),
+        "mode_video_xy": (74, 578),
+        "mode_photo_xy": (74, 578),
     },
     4: {
         "name": "landscape_right",
         "accel": (0, 4145, 8888),
         "expected_exif_oris": (1, 3, 6, 8),
-        "shutter_xy": (120, 479),
-        "thumb_xy": (120, 148),
-        "mode_video_xy": (200, 568),
-        "mode_photo_xy": (200, 479),
+        "shutter_xy": (1026, 479),
+        "thumb_xy": (1026, 578),
+        "mode_toggle_xy": (1006, 380),
+        "mode_video_xy": (1006, 380),
+        "mode_photo_xy": (1006, 380),
     },
 }
 
 VALID_TKHD_ROTATIONS = frozenset({0, 90, 180, 270})
+
+RE_ORIENT_STATUS = re.compile(
+    r"Zizhan scene18:\s+(?:orient-status|boot orient state)\s+"
+    r"locked=(-?\d+)\s+lock_ori=(-?\d+)\s+active_ori=(-?\d+)(?:\s+cc_state=(-?\d+))?"
+)
+RE_CAMERA_MODE = re.compile(r"ZIZHAN_STOCK_CAMERA:\s+MODE=(video|photo)\b")
 
 RE_PHOTO_EXIF = re.compile(
     r"Zizhan avcap18:\s+PHOTO_EXIF\s+ori=(\d+)\s+pos=(\d+)\s+lid=(-?\d+)\s+win_ori=(-?\d+)\s+bytes=(\d+)"
@@ -478,12 +492,13 @@ def compute_safe_record_duration_s(
     """Compute a safe recording duration bounded by `pong_autoreset` and return margin.
 
     On `pong_autoreset <= 420` images, automatically clamps long 180s requests so the wave
-    always retains headroom for UAT-26, final klog-doctor/triage, and safe Android return.
-    On `600..900s` silent images, permits full 180.0s recording.
+    always retains `>= RETURN_MARGIN_S` (85 s) headroom for stop-recording, klog-doctor/triage,
+    and safe Android return (including boot time already elapsed before debugd comes up).
+    On `600..3600s` silent images (such as `unattended-v71-soak60-silent`), permits full 180.0s.
     """
     req = max(5.0, float(requested_s))
-    post_record_overhead_s = 35.0
-    boot_reserve_s = 100.0 if elapsed_since_boot_s <= 0.1 else 0.0
+    post_record_overhead_s = 45.0
+    boot_reserve_s = 100.0 if elapsed_since_boot_s <= 0.1 else 60.0
     uat26_reserve_s = 75.0 if (uat26_planned and elapsed_since_boot_s <= 0.1) else 0.0
     usable_s = (
         float(autoreset_s)
@@ -500,6 +515,58 @@ def compute_safe_record_duration_s(
     eff = min(req, max_safe)
     clamped = eff < req - 1e-6
     return round(eff, 2), clamped
+
+
+def parse_latest_orient_status(klog_text: str) -> dict[str, int] | None:
+    """Parse latest `Zizhan scene18: orient-status|boot orient state` line from klog."""
+    matches = list(RE_ORIENT_STATUS.finditer(klog_text or ""))
+    if not matches:
+        return None
+    m = matches[-1]
+    return {
+        "locked": int(m.group(1)),
+        "lock_ori": int(m.group(2)),
+        "active_ori": int(m.group(3)),
+        "cc_state": int(m.group(4)) if m.group(4) is not None else -1,
+    }
+
+
+def poll_orient_settled(
+    client: WaveDeviceClient,
+    target_ori: int,
+    *,
+    max_attempts: int = 6,
+    poll_wait_s: float = 0.5,
+    settle_scale: float = 1.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> tuple[dict[str, int] | None, int]:
+    """Bounded poll `open orient-status` (~3.0s max) until `active_ori == target_ori`.
+
+    Gracefully returns `(None, 0)` on the first probe when the target/stub does not emit
+    `Zizhan scene18: orient-status`, allowing callers to fall back to fixed settle timing.
+    """
+    attempts = max(1, int(max_attempts))
+    latest: dict[str, int] | None = None
+    polls = 0
+    for idx in range(attempts):
+        cursor = client.get_klog_cursor(timeout=5.0)
+        code = client.open_target("orient-status", timeout=8.0)
+        if code != 200:
+            break
+        if settle_scale > 0.0:
+            sleep_fn(0.25 * settle_scale)
+        delta, _ = client.fetch_klog(cursor, max_bytes=64 * 1024, timeout=10.0)
+        st = parse_latest_orient_status(delta)
+        if st is None:
+            # Stub or build without orient-status log output: fall back cleanly without wasting budget.
+            return None, 0
+        latest = st
+        polls = idx + 1
+        if st.get("active_ori") == int(target_ori):
+            return latest, polls
+        if idx < attempts - 1 and settle_scale > 0.0 and poll_wait_s > 0.0:
+            sleep_fn(poll_wait_s * settle_scale)
+    return latest, polls
 
 
 def build_tkhd_matrix_for_rot(deg_cw: int, mirror: bool = False) -> list[int]:
@@ -902,25 +969,47 @@ def _run_uat26_orient4_photos(
         spec = ORIENT_ACCEL_SPEC[ori]
         ax, ay, az = spec["accel"]
         k0 = client.get_klog_cursor()
+        client.open_target("wake", timeout=8.0)
         accel_http = client.inject_accel(ax, ay, az, timeout=10.0)
-        _slp(1.2)
+        _slp(0.6)
         cam_http = client.open_target("bundle:com.apple.camera", timeout=15.0)
-        _slp(2.2)
+        client.open_target("wake", timeout=8.0)
+        orient_st, orient_polls = poll_orient_settled(
+            client,
+            ori,
+            max_attempts=6,
+            poll_wait_s=0.5,
+            settle_scale=settle_scale,
+            sleep_fn=sleep_fn,
+        )
+        if orient_st is None:
+            _slp(2.2)
+        else:
+            _slp(0.8)
         sh_cam = client.capture_shot(shots_dir / f"uat26-ori{ori}-camera.png", timeout=25.0)
         shots.append(sh_cam)
 
         # Trigger shutter capture in current orientation
         sx, sy = spec["shutter_xy"]
         shutter_http = client.tap(sx, sy, scale=2, ms=60, timeout=12.0)
-        _slp(2.0)
+        _slp(2.2)
 
         # Tap thumbnail to jump to Photos.app, falling back to direct bundle open
         tx, ty = spec["thumb_xy"]
         thumb_http = client.tap(tx, ty, scale=2, ms=55, timeout=12.0)
         _slp(1.2)
+        client.open_target("wake", timeout=8.0)
         photos_http = client.open_target("bundle:com.apple.mobileslideshow", timeout=15.0)
-        _slp(1.8)
-        sh_photos = client.capture_shot(shots_dir / f"uat26-ori{ori}-photos.png", timeout=25.0)
+        _slp(2.4)
+        photos_path = shots_dir / f"uat26-ori{ori}-photos.png"
+        sh_photos = client.capture_shot(photos_path, timeout=25.0)
+        # Cold launch of Photos.app on ori=1 can briefly show a black splash with status bar; retry boundedly.
+        for _retry in range(2):
+            if sh_photos.get("ok"):
+                break
+            client.open_target("wake", timeout=8.0)
+            _slp(2.0)
+            sh_photos = client.capture_shot(photos_path, timeout=25.0)
         shots.append(sh_photos)
 
         klog_delta, _ = client.fetch_klog(k0, max_bytes=512 * 1024, timeout=20.0)
@@ -960,6 +1049,8 @@ def _run_uat26_orient4_photos(
             "accel": list(spec["accel"]),
             "accel_http": accel_http,
             "cam_http": cam_http,
+            "orient_status": orient_st,
+            "orient_polls": orient_polls,
             "shutter_http": shutter_http,
             "thumb_http": thumb_http,
             "photos_http": photos_http,
@@ -1022,29 +1113,59 @@ def _run_uat27_avmux_recording(
             clamped = True
 
     k0 = client.get_klog_cursor()
-    # Normalize to portrait (ori=1) and open stock Camera.app in VIDEO mode
-    client.inject_accel(*ORIENT_ACCEL_SPEC[1]["accel"], timeout=10.0)
-    _slp(0.8)
-    cam_http = client.open_target("bundle:com.apple.camera", timeout=15.0)
-    _slp(2.0)
+    wake_keepalive_calls = 0
 
-    # Switch to VIDEO mode and start recording
+    def _wake_keepalive() -> int:
+        nonlocal wake_keepalive_calls
+        wake_keepalive_calls += 1
+        return client.open_target("wake", timeout=8.0)
+
+    # Normalize to portrait (ori=1), keep display awake, and open stock Camera.app in VIDEO mode
+    _wake_keepalive()
+    client.inject_accel(*ORIENT_ACCEL_SPEC[1]["accel"], timeout=10.0)
+    _slp(0.6)
+    cam_http = client.open_target("bundle:com.apple.camera", timeout=15.0)
+    _wake_keepalive()
+    ori1_st, _ = poll_orient_settled(
+        client,
+        1,
+        max_attempts=6,
+        poll_wait_s=0.5,
+        settle_scale=settle_scale,
+        sleep_fn=sleep_fn,
+    )
+    if ori1_st is None:
+        _slp(2.0)
+    else:
+        _slp(0.8)
+
+    # Toggle photo -> video mode via `btn_mode` ("照片"/"录像"); if already video (toggled to photo), tap again.
+    mode_cursor = client.get_klog_cursor()
     vx, vy = ORIENT_ACCEL_SPEC[1]["mode_video_xy"]
     mode_http = client.tap(vx, vy, scale=2, ms=55, timeout=12.0)
     _slp(1.0)
+    mode_delta, _ = client.fetch_klog(mode_cursor, max_bytes=64 * 1024, timeout=10.0)
+    mode_events = RE_CAMERA_MODE.findall(mode_delta)
+    if mode_events and mode_events[-1] == "photo":
+        mode_http = client.tap(vx, vy, scale=2, ms=55, timeout=12.0)
+        _slp(0.8)
+
     sx, sy = ORIENT_ACCEL_SPEC[1]["shutter_xy"]
     start_http = client.tap(sx, sy, scale=2, ms=60, timeout=12.0)
     _slp(1.2)
     sh_rec_start = client.capture_shot(shots_dir / "uat27-avmux-recording-start.png", timeout=25.0)
     shots.append(sh_rec_start)
 
-    # Periodic memory & keepalive sampling across the recording window
+    # Periodic wake + keepalive + memory sampling across the recording window.
+    # Explicit `open wake` on every iteration prevents iPadOS 18's 2-minute auto-lock deep sleep
+    # (which otherwise drops Wi-Fi/:8089 around t~124s and blocks graceful return to Android).
     rec_t0 = clock_fn()
     mem_samples: list[dict[str, float]] = []
     sample_interval = max(1.0, float(mem_sample_interval_s))
     step_s = min(sample_interval, max(1.0, eff_dur_s / 6.0))
     last_cursor = k0
     max_iters = max(2, int(math.ceil(eff_dur_s / max(0.5, step_s))) + 4)
+    saw_auto_stop = False
 
     for idx in range(max_iters):
         now_t = clock_fn()
@@ -1054,9 +1175,12 @@ def _run_uat27_avmux_recording(
         if idx > 0 and elapsed_rec >= eff_dur_s:
             break
 
+        _wake_keepalive()
         client.keepalive(min(900, max(360, autoreset_s)), timeout=10.0)
         st_code, st_doc = client.debugd_status(timeout=5.0)
         chunk, last_cursor = client.fetch_klog(last_cursor, max_bytes=256 * 1024, timeout=15.0)
+        if RE_VIDEO_AUTO_STOP.search(chunk):
+            saw_auto_stop = True
         used_mib = _extract_latest_mem_used_mib(chunk, st_doc if st_code == 200 else {})
         if used_mib is not None:
             mem_samples.append({"t_s": round(elapsed_rec, 2), "used_mib": round(used_mib, 2)})
@@ -1077,9 +1201,14 @@ def _run_uat27_avmux_recording(
             if idx >= 4:
                 break
 
-    # Stop recording
-    stop_http = client.tap(sx, sy, scale=2, ms=60, timeout=12.0)
-    _slp(2.5)
+    # Keep screen awake before finalizing recording; avoid restarting a new clip if 60s segment cap auto-stopped.
+    _wake_keepalive()
+    if saw_auto_stop:
+        stop_http = 200
+        _slp(1.0)
+    else:
+        stop_http = client.tap(sx, sy, scale=2, ms=60, timeout=12.0)
+        _slp(2.5)
     sh_rec_done = client.capture_shot(shots_dir / "uat27-avmux-recording-done.png", timeout=25.0)
     shots.append(sh_rec_done)
 
@@ -1119,6 +1248,8 @@ def _run_uat27_avmux_recording(
             "effective_duration_s": float(eff_dur_s),
             "duration_clamped_by_autoreset": bool(clamped),
             "max_av_drift_ms": float(max_av_drift_ms),
+            "wake_keepalive_calls": wake_keepalive_calls,
+            "stopped_by_auto_stop": saw_auto_stop,
             "tkhd_ok": tkhd_ok,
             "tkhd": latest_tkhd,
             "drift_ok": drift_ok,
@@ -1264,12 +1395,10 @@ def run_wave_session(
         return budget_deadline is None or clock_fn() < budget_deadline
 
     client.keepalive(min(900, max(360, autoreset_s)), timeout=10.0)
+    client.open_target("wake", timeout=8.0)
     client.open_target("unlock", timeout=15.0)
     if settle_scale > 0.0:
         sleep_fn(1.2 * settle_scale)
-    client.swipe(540, 900, 540, 220, scale=2, ms=200)
-    if settle_scale > 0.0:
-        sleep_fn(0.8 * settle_scale)
 
     if skip_uat26:
         stages["uat26_cam_orient4"] = {"uat": "UAT-26", "status": "SKIPPED", "ok": True}

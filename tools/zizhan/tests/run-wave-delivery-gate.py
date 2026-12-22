@@ -2588,6 +2588,45 @@ class RunWaveDeliveryGateTests(unittest.TestCase):
             self.assertEqual(live_sum["return_via"], "reboot-android")
             self.assertTrue(live_sum["android_return"]["zero_abl_return"])
 
+    def test_no_undefined_lexical_symbols_in_delivery_gate(self) -> None:
+        """Guard against late-stage NameError (such as post-sleep-wake _discover vs active_discover)."""
+        import builtins
+        import symtable
+
+        src = MOD_PATH.read_text(encoding="utf-8")
+        st = symtable.symtable(src, str(MOD_PATH), "exec")
+        allowed = set(dir(builtins)) | {
+            "__file__",
+            "__name__",
+            "__doc__",
+            "__package__",
+            "__class__",
+            "__classdict__",
+            "__conditional_annotations__",
+        }
+        missing: list[tuple[str, int, str]] = []
+
+        def walk(tbl, enclosing: set[str]) -> None:
+            local_defs = {
+                s.get_name()
+                for s in tbl.get_symbols()
+                if s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace()
+            }
+            visible = enclosing | local_defs
+            for s in tbl.get_symbols():
+                name = s.get_name()
+                if s.is_referenced() and not (
+                    s.is_assigned() or s.is_imported() or s.is_parameter() or s.is_namespace()
+                ):
+                    if name not in visible and name not in allowed:
+                        missing.append((tbl.get_name(), tbl.get_lineno(), name))
+            next_enc = visible if tbl.get_type() != "class" else enclosing
+            for child in tbl.get_children():
+                walk(child, next_enc)
+
+        walk(st, set())
+        self.assertEqual(missing, [])
+
 
 if __name__ == "__main__":
     unittest.main()

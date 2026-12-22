@@ -2,7 +2,7 @@
 
 更新：2026-12-22（UTC+8）。本页只留当前有效状态，严格控在一页。
 
-**一句话结论**：`v71` + `v103-64g` 已通过独立 Carbon 门禁 #11（`UAT-67` `DELIVERY_GATE_PASS`，三波次机器全绿 + `100/100` PNG 目视通过）与 `UAT-24`（`IMX766 3/3 LOCKED` `DEVICE_VERIFIED`），`UAT-68` 候选包 `delivery-20261222-v71-v103-attended` 已离线就绪；`UAT-12` 与单次 `NO_FASTBOOT` 自救已实机验证，M4 免冷静窗 `esp-oneshot` 双启镜像已离线备妥。
+**一句话结论**：M4 `boot_b` 零冷静窗方案已实机落地（`zero_abl_fastboot=true`），机内已切至 `v71` + `v104-64g`（Mesa `0007`）；连续 6 轮零冷静窗实测中，`UAT-23` 10/10 零 `DeviceLost`、`UAT-48` 10 轮复网全通、`SameBoy` 实机通过使兼容表升至 **91/100**；门禁 #11 已签收的 `delivery-20261222-v71-v103-attended` 保持可用，`v104-64g` 待门禁 #12 通过后再封新版在场包。
 
 ## 推进与门禁纪律
 
@@ -15,32 +15,30 @@
 
 | 维度 | 证据级别 | 当前状态 |
 | --- | --- | --- |
-| Phase 104 门禁基线 | `DEVICE_VERIFIED` | `v71` + `v103-64g` 独立 Carbon 门禁 #11 `DELIVERY_GATE_PASS`（三波次 `MACHINE_PASS` + `100/100` PNG 目视全绿，`0/13` 红线、`0` 阻塞崩溃）。 |
-| Wi-Fi、远程与自救 | `DEVICE_VERIFIED` | `02:03:7f` 固定 MAC、250 ms 亮标、`zctl.py wait-boot` 与无线重启已签收；`no-fastboot-self-heal.py` 与 `UAT-12`（ADSP 独占 CC，软重置 `delta=0`）已实机验证。 |
-| 双启动与 M4 ESP | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `boot_b` 已落盘 8 核双启动菜单；`UAT-10` / `UAT-11` 实机通过；免冷静窗 M4 `esp-oneshot`（`esp.img +4096` 跳前清零 + `AndroidHandoff`）已离线备妥（`43/43` 单测通过）。 |
-| GPU 与 `DU-176` | `DEVICE_VERIFIED`（底图待续） | 32 槽 `v71` 门禁波次 2/3 BO 峰值 `757–780/1536 MiB`（`fell_back=0`）、`backboardd 568/640`、`WebKit 229/512`、`Photos 221/256` 零拒；`v71` `Maps 512 MiB` 瓦片底图待测。 |
-| 相机、相册与生态 | `DEVICE_VERIFIED` | `OV13B10` 已签收；`UAT-24` `IMX766 C-PHY LOCKED` `3/3`（零 SMMU fault、实拍入库 `Photos 107 -> 108`）实机验真；`18/18` 应用与 `IPA 安装器 v2`（`102` 包已装 `100`）通过。 |
+| M4 零冷静窗 `boot_b` | `DEVICE_VERIFIED` | `rehearse-ram`、`fastbootd` 刷写（回读 `aafb90d700ed…`）与三步验收全通，原厂 `boot_a`/`recovery_b` 未动。 |
+| 门禁基线与在场包 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `v71` + `v103-64g` 过 Carbon 门禁 #11（`100/100` PNG）；`delivery-20261222-v71-v103-attended` 就绪，`v104-64g` 待门禁 #12。 |
+| GPU 与 `v104-64g` | `DEVICE_VERIFIED` | Mesa `0007` 激活（`os_sha256=b6db1a645d46…`）；`UAT-23` 10/10 零 `DeviceLost`（`Maps 376/512 MiB`、BO `1053/1536`）；瓦片深灰底满 3 假设停放。 |
+| 网络、音频与存储 | `DEVICE_VERIFIED` | `UAT-48` 10 轮唤醒复网 `p50=323.5 ms`、`max=765.8 ms`；`UAT-40` 30 轮音频、`UAT-42` Safari 12 页、`UAT-46` 16 MiB 落盘子项均通。 |
+| 相机与应用生态 | `DEVICE_VERIFIED` | `OV13B10` 签收，`IMX766 3/3 LOCKED`（`UAT-24`）验真；`SameBoy` 通过使第三方渲染达 `91/100`（装通 `100/100`）；`kobi` 维持引擎边界。 |
 
 ## 里程碑与在办队列
 
 | 项目 | 状态 | 验收要点 | 下一步动作 |
 | --- | --- | --- | --- |
-| M0–M3 日用与双启动 | `DONE` | Phase 102 人工全项终验通过，`boot_b` 8 核双启动菜单落盘可用。 | 维持稳定回退链，按阶段推进 M4 与扩展回归。 |
-| `UAT-10`–`12` 与 M4 免冷静窗 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `UAT-10`/`11` 裸 UFS 动态引导与 `UAT-12` CC 软探测已实机验真；`esp-boot.py` 与 `m3-handoff-menu` `esp-oneshot` `192 MiB` 镜像已离线就绪。 | 待人工在场经 0 秒冷静窗 `fastbootd` 授权刷入 `boot_b`，彻底免除 42 分钟冷静窗。 |
-| `UAT-67` / `UAT-24` 门禁 #11 | `DELIVERY_GATE_PASS` | 三波次机器全绿（`blocking=0`）+ `100/100` PNG Carbon 目视通过；波次 3 `IMX766 3/3 LOCKED`（`UAT-24` `DEVICE_VERIFIED`）。 | 已结项；新候选包交 `UAT-68` 按需在场体验。 |
-| `UAT-68` 在场有声候选包 | `HOST_VERIFIED`（离线就绪） | `delivery-20261222-v71-v103-attended`（`f8344dfa2ffc…`，`kernel.macho 751be56bb70a…`）防误启 `rc=2` 且审计 `unauthorized=[]`。 | 严禁无人值守引导；按需供人工在场体验，见 [待人工清单](HUMAN_CHECKLIST.md)。 |
-| `UAT-23` / `UAT-26..59` | `HOST_VERIFIED`（静音波次待跑） | `v71` `Maps 512 MiB` 静音包与 11 套剩余静音波次执行器均已离线就绪。 | 自救冷静窗到期后执行 `UAT-23` `Maps 512 MiB` 有界单次重试，再序跑 `UAT-26..59`。 |
+| M4 `boot_b` 零冷静窗 | `DONE` | Stage 1–3 全通，`esp-oneshot` 直进静音 `v71` 且跳前清零，`zctl` 软重启回原厂 Android。 | 作为默认零冷静窗迭代通道长期复用。 |
+| `UAT-67` / `UAT-68`（`v103`） | `DELIVERY_GATE_PASS` | 门禁 #11 三波次机审与 `100/100` PNG 全绿；`delivery-20261222-v71-v103-attended` 防误启 `rc=2`。 | 按需供人工在场体验；严禁无人引导。 |
+| `UAT-23`/`48`/`54`（`v104`） | `DEVICE_VERIFIED` | `Maps` 零 `DeviceLost`、10 轮复网 `<766 ms`、`SameBoy` 实机渲染通过（`91/100`）。 | 已结项归档；`Maps` 矢量瓦片底图停放。 |
+| `UAT-29`/`32`/`26`/`27` 与扩展波次 | `HOST_VERIFIED` | 脚本已完成坐标与防 2 分钟自动锁屏校准（PR #99/#100）；`standby120` 补齐 `zizhan_sleep_wake_s=900`。 | 回原厂 Android 后零冷静窗复跑并续跑剩余波次。 |
+| `v71 + v104-64g` 门禁 #12 | `TODO` | 完整复测全功能三波次与 Carbon 目视审查，全绿前不封装新版在场包。 | 待扩展波次收敛后启动门禁 #12。 |
 
 ## 明确停放与不做边界
 
-- **硬件与平台边界**：未脱壳加密 IPA（`cryptid=1`）、蜂窝网络、FairPlay DRM、iCloud/APNs、VPU 硬件编码（EL2 限制）保持停放。
-- **默认关闭开关**：`zizhan_outer_native=0`（外屏原生）、`zizhan_cam_ife0=0`（`IMX766` 主摄）、`pong_vrr=0`（防 L18 切频色偏），均保留运行时开启与一键回退。
-- **可选人工体验**：`IMX766` 白天画质、蓝牙耳机配对（`PARK-05`）、室外 GPS 搜星（`PARK-03`），详见 [待人工清单](HUMAN_CHECKLIST.md)。
+- **硬件与平台边界**：未脱壳加密 IPA（`cryptid=1`）、蜂窝网络、FairPlay DRM、iCloud/APNs、VPU 硬件编码（EL2 限制）与 Flutter 3.29+/Impeller 保持停放。
+- **默认关闭开关**：`zizhan_outer_native=0`（外屏原生）、`zizhan_cam_ife0=0`（`IMX766` 主摄）、`pong_vrr=0`（防 L18 切频色偏），均保留运行时开启与回退。
+- **已停放调优项与可选体验**：`Maps` 矢量瓦片深灰底满 3 假设停放；`IMX766` 白天画质、蓝牙耳机（`PARK-05`）、室外 GPS（`PARK-03`）见 [待人工清单](HUMAN_CHECKLIST.md)。
 
 ## 相关索引
 
-- 可用性总表：[docs/DAILY-USE-READINESS-SUMMARY.zh.md](../DAILY-USE-READINESS-SUMMARY.zh.md)
-- 应用兼容总表：[docs/APP-COMPAT-MATRIX.zh.md](../APP-COMPAT-MATRIX.zh.md)
-- Phase 104 / 103 进展：[Phase 104 门禁 #11 全绿与 `UAT-68` 候选包](2026-12-22-phase104-gate11-pass-and-v71-v103-candidate.md) · [Phase 103B `UAT-11` 与波次 1](2026-12-22-phase103b-uat11-m4-and-gate11-wave1.md) · [Phase 103 首轮突破](2026-12-21-phase103-v70-livewindow-maps-residency.md)
-- 图形栈取证与 M4 方案：[DU-176 取证](../research/2026-12-21-du176-pongmetal-vectorkit-forensics.md) · [`NO_FASTBOOT` 与 M4](../research/2026-12-20-no-fastboot-root-cause-and-zero-cooldown-roadmap.md)
-- 历史分日归档：[docs/progress/README.md](README.md)（含 [Phase 101 终审](2026-12-20-phase101-obs14-15-16-gate9b-pass.md)、[Phase 100C 证伪](2026-12-19-phase100c-v64-du176-maps384-falsification.md)）
+- 总表：[可用性总表](../DAILY-USE-READINESS-SUMMARY.zh.md) · [应用兼容总表](../APP-COMPAT-MATRIX.zh.md)
+- 近期进展：[Phase 105 M4 落盘与 `v104` 波次](2026-12-22-phase105-m4-zero-cooldown-bootb-and-v104-waves.md) · [Phase 104 门禁 #11 与 `UAT-68`](2026-12-22-phase104-gate11-pass-and-v71-v103-candidate.md) · [Phase 103B](2026-12-22-phase103b-uat11-m4-and-gate11-wave1.md)
+- 专题研究：[DU-176 取证](../research/2026-12-21-du176-pongmetal-vectorkit-forensics.md) · [`NO_FASTBOOT` 与 M4](../research/2026-12-20-no-fastboot-root-cause-and-zero-cooldown-roadmap.md) · [历史归档](README.md)

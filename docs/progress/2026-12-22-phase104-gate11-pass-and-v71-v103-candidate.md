@@ -63,12 +63,17 @@
 | 启动参数边界 | `cmdline = 960 B <= 1020 B`（显式 `pong_autoreset=0`）；`/chosen zizhan-boot-args = 163 B`（含 `zizhan_audio_attended=1 zizhan_amp_lvl=1 zizhan_haptics_dry=0 zizhan_user_present=1`，零 `zizhan_debugd=1`） |
 | 清单与防误启校验 | 随包生成 `DELIVERY_MANIFEST.json`；`daily-use-regression.py --mode smoke --require-silent-bootargs --dry-run --image ...` 返回 `rc=2` 硬拒绝；`zizhan-delivery-gate-audit.py` 复验 `unauthorized_attended_packages=[]` |
 
-## 五、PR #91 自救联动与后续静音波次计划
+## 五、单次有界自救与 `UAT-12` 实机验证、以及 M4 免冷静窗 `esp-oneshot` 就绪
 
-PR #91（`bc56d27`）已合入单次有界自救流程：当 `consecutive_no_fastboot_count == 1` 时，按顺序执行被动等待 ABL 自动回落、`UAT-12` Type-C CC 软翻转、Wi-Fi `recover-usb --force` 与 42 分钟冷静窗单次重试；当 `count >= 2` 时立即硬锁并等待人工拔插，不放松既有保护门禁。
+1. **`UAT-12` 与 `no-fastboot-self-heal.py` 实机验真（`DEVICE_VERIFIED`）**：
+   - 第 3 次热切换尝试启动 `UAT-23` 时触发首次 `NO_FASTBOOT`（`count == 1`），脚本零盲重试停机。
+   - `no-fastboot-self-heal.py` 被动等待 `843.9 s` 自动回落原厂 Android 后，在真机执行 `UAT-12` `typec-cc-refresh.sh`：实测 SM8475 Type-C CC 由 ADSP `ucsi_glink` 独占（`port_type=unavailable`），`dwc3` UDC 软解绑/重绑成功（`rc=0`）但不拉低物理 CC `Rd`（宿主机连接计数 `delta=0`，结论 `NO_CC_EDGE_OBSERVED_SOFT_ONLY`）。
+   - 随后经 Wi-Fi 执行 `recover-usb --force`（`/usb-reset` + 干净 `/reboot`），有线 ADB 恢复在线，单次自救标记生效并进入 42 分钟冷静窗（`SELF_HEAL_ONCE_COOLDOWN_42M`）。
+2. **M4 免冷静窗 `esp-oneshot` + `m3-handoff-menu` 候选包离线就绪（`HOST_VERIFIED`，零分区刷写）**：
+   - 真机只读检查发现小米原厂 GKI 5.10 的 `/sys/bus/nvmem/devices/spmi_sdam1/nvmem` 暴露 `size=0`，用户态读取返回 0 字节 EOF。
+   - `ZizhanSliceChain.c`、`build-m4-slice-shell.py`、`esp-boot.py` 与 `build-m4-esp-aprime.py` 已升级默认 `esp-oneshot` 路径：利用 `esp.img` FAT32 保留扇区 `[4096, 8192)` 写入一次性标记 `ZIZ1SHOT`（含 IEEE CRC32），Stage-1 通过 `UniXNU` `[[block_slice]]` `writable = true` 在跳入 Stage-2 前先清零、刷盘并回读全零确认；标记为空时默认 10 秒倒计时进 `AndroidHandoff.efi` 回原厂 Android（`43/43` 单测通过，待人工在场经 0 秒冷静窗 `fastbootd` 授权刷入 `boot_b` 后即可彻底免除 42 分钟 ABL 冷静窗）。
 
-后续在无人静音通道按序推进三组实机验证：
+## 六、后续静音波次计划
 
-1. **`UAT-23`（`v71-tier2` `Maps 512 MiB`）**：验证 512 MiB 槽位下中央瓦片底图出图与多应用切换驻留。
-2. **`UAT-12`（Type-C CC 软翻转）**：实机核验 `/sys/class/typec/port0` 软翻转对宿主机连接计数与 Fastboot 恢复的效果。
-3. **`UAT-26..59` 扩展静音波次**：按预置顺序运行相机四向/音画复用、多任务分屏与折合、60 分钟 VRR 及 120 分钟待机等静音回归。
+1. **`UAT-23`（`v71-tier2` `Maps 512 MiB`）**：在单次自救冷静窗到期后执行唯一一次有界重试，验证 `512 MiB` 槽位下中央瓦片底图渲染与多应用驻留。
+2. **`UAT-26..59` 扩展静音波次**：继续按序运行相册编辑、控制中心 30 次压力、音频/Safari、相机四向/音画合成、多任务分屏与折合、60 分钟 VRR 及 120 分钟待机等静音回归。

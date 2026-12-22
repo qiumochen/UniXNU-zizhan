@@ -35,6 +35,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import struct
 import subprocess
@@ -44,6 +45,7 @@ import time
 from typing import Any, Callable, Sequence
 import urllib.error
 import urllib.request
+import zlib
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_SRC = Path(os.environ.get("ZIZHAN_SRC", str(REPO_ROOT.parent)))
@@ -63,11 +65,23 @@ DEFAULT_STAGE2_TIMEOUT_S = 1
 DEFAULT_CANDIDATE_SLOT_ID = "pong-xnu"
 DEFAULT_REMOTE_ESP_PATH = "/data/hackios/esp.img"
 DEFAULT_REMOTE_REBOOT_SCRIPT = "/data/local/tmp/reboot-to-ipados.sh"
+DEFAULT_PINALLOC_BIN = "/data/local/tmp/pinalloc"
+DEFAULT_USERDATA_DEV = "/dev/block/by-name/userdata"
 LOCAL_REBOOT_SCRIPT = REPO_ROOT / "tools/zizhan/phone/reboot-to-ipados.sh"
 ESP_SYNC_SCRIPT = Path(__file__).resolve().parent / "esp-sync.py"
+LAN_RESCUE_SCRIPT = Path(__file__).resolve().parent / "lan-rescue.py"
 ZCTL_SCRIPT = Path(__file__).resolve().parent / "zctl.py"
 WAIT_ANDROID_SCRIPT = Path(__file__).resolve().parent / "wait-android.py"
 MIB = 1 << 20
+
+ESP_ONESHOT_OFFSET_BYTES = 4096
+ESP_ONESHOT_SIZE_BYTES = 4096
+ESP_ONESHOT_MAGIC = b"ZIZ1SHOT"
+ESP_ONESHOT_VERSION = 1
+ESP_ONESHOT_FLAG_AUTO_BOOT_STAGE2 = 1
+ZERO_4K_SHA256 = hashlib.sha256(bytes(ESP_ONESHOT_SIZE_BYTES)).hexdigest()
+TRIGGER_MODES = ("esp-oneshot", "sdam", "recovery")
+DEFAULT_TRIGGER_MODE = "esp-oneshot"
 
 ATTENDED_PATH_RE = re.compile(r"(?:^|[-_/.])attended(?:$|[-_/.])", re.IGNORECASE)
 ADT_CHOSEN_KEY = b"zizhan-boot-args" + (b"\x00" * 16)
@@ -75,6 +89,7 @@ SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _ESP_STAGE_MOD = None
 _SLICE_SHELL_MOD = None
+_ESP_SYNC_MOD = None
 
 
 class GuardRefusedError(ValueError):
@@ -110,6 +125,122 @@ def _slice_shell():
     if _SLICE_SHELL_MOD is None:
         _SLICE_SHELL_MOD = _load_sibling_module("build-m4-slice-shell.py", "zizhan_esp_boot_slice_shell")
     return _SLICE_SHELL_MOD
+
+
+def _esp_sync():
+    global _ESP_SYNC_MOD
+    if _ESP_SYNC_MOD is None:
+        _ESP_SYNC_MOD = _load_sibling_module("esp-sync.py", "zizhan_esp_boot_sync")
+    return _ESP_SYNC_MOD
+
+
+def build_esp_oneshot_block(
+    *,
+    sequence: int = 1,
+    flags: int = ESP_ONESHOT_FLAG_AUTO_BOOT_STAGE2,
+) -> bytes:
+    """Build a 4096-byte ZizhanEspOneshotBlock matching ZizhanSliceChain.c."""
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0 or sequence > 0xFFFFFFFFFFFFFFFF:
+        raise ValueError(f"invalid oneshot sequence: {sequence!r}")
+    if isinstance(flags, bool) or not isinstance(flags, int) or flags < 0 or flags > 0xFFFFFFFF:
+        raise ValueError(f"invalid oneshot flags: {flags!r}")
+    hdr24 = struct.pack("<8sIIQ", ESP_ONESHOT_MAGIC, ESP_ONESHOT_VERSION, flags, sequence)
+    crc = zlib.crc32(hdr24) & 0xFFFFFFFF
+    block = bytearray(ESP_ONESHOT_SIZE_BYTES)
+    block[0:24] = hdr24
+    struct.pack_into("<I", block, 24, crc)
+    return bytes(block)
+
+
+def parse_esp_oneshot_block(raw: bytes) -> dict[str, Any]:
+    """Parse and validate a 4096-byte ZizhanEspOneshotBlock."""
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) < ESP_ONESHOT_SIZE_BYTES:
+        return {"valid": False, "all_zero": False, "reason": "short_buffer"}
+    blk = bytes(raw[:ESP_ONESHOT_SIZE_BYTES])
+    if blk == bytes(ESP_ONESHOT_SIZE_BYTES):
+        return {"valid": False, "all_zero": True, "reason": "all_zero"}
+    magic, version, flags, sequence, stored_crc = struct.unpack_from("<8sIIQI", blk, 0)
+    if magic != ESP_ONESHOT_MAGIC:
+        return {"valid": False, "all_zero": False, "reason": "bad_magic"}
+    if version != ESP_ONESHOT_VERSION:
+        return {"valid": False, "all_zero": False, "reason": f"bad_version:{version}"}
+    computed_crc = zlib.crc32(blk[0:24]) & 0xFFFFFFFF
+    if stored_crc != computed_crc:
+        return {"valid": False, "all_zero": False, "reason": "bad_crc32"}
+    auto_boot = bool(flags & ESP_ONESHOT_FLAG_AUTO_BOOT_STAGE2)
+    return {
+        "valid": auto_boot,
+        "all_zero": False,
+        "magic": magic.decode("ascii"),
+        "version": version,
+        "flags": flags,
+        "auto_boot_stage2": auto_boot,
+        "sequence": sequence,
+        "crc32": f"0x{stored_crc:08x}",
+        "reason": "ok" if auto_boot else "auto_boot_flag_unset",
+    }
+
+
+def inject_esp_oneshot_block(
+    esp_img: Path,
+    *,
+    sequence: int | None = None,
+    flags: int = ESP_ONESHOT_FLAG_AUTO_BOOT_STAGE2,
+) -> dict[str, Any]:
+    """Write a 4 KiB ZIZ1SHOT block into FAT32 esp.img reserved offset [4096, 8192) and read-back verify."""
+    if esp_img.is_symlink() or not esp_img.is_file():
+        raise ValueError(f"ESP image not found or symlink: {esp_img}")
+    size = esp_img.stat().st_size
+    if size < 16384 or (size % 4096) != 0:
+        raise ValueError(f"ESP image size {size} too small or not 4096-aligned for oneshot injection")
+
+    eff_seq = int(time.time()) if sequence is None else sequence
+    block = build_esp_oneshot_block(sequence=eff_seq, flags=flags)
+
+    with esp_img.open("r+b") as fh:
+        fh.seek(0)
+        bpb = fh.read(512)
+        if len(bpb) != 512 or bpb[510:512] != b"\x55\xaa":
+            raise ValueError("ESP image missing FAT32 0x55AA boot signature")
+        bps = struct.unpack_from("<H", bpb, 11)[0]
+        rsvd = struct.unpack_from("<H", bpb, 14)[0]
+        fsinfo_sec = struct.unpack_from("<H", bpb, 48)[0]
+        bk_boot_sec = struct.unpack_from("<H", bpb, 50)[0]
+        if bps != 512:
+            raise ValueError(f"ESP FAT32 bytes_per_sector={bps} != 512")
+        if rsvd * bps < ESP_ONESHOT_OFFSET_BYTES + ESP_ONESHOT_SIZE_BYTES:
+            raise ValueError(
+                f"ESP FAT32 reserved region ({rsvd * bps} B) overlaps oneshot block [4096, 8192)"
+            )
+        oneshot_secs = range(ESP_ONESHOT_OFFSET_BYTES // bps, (ESP_ONESHOT_OFFSET_BYTES + ESP_ONESHOT_SIZE_BYTES) // bps)
+        protected_secs = {0, fsinfo_sec, bk_boot_sec, bk_boot_sec + 1 if bk_boot_sec else 0}
+        if any(sec in oneshot_secs for sec in protected_secs):
+            raise ValueError(
+                f"ESP FAT32 metadata sectors {sorted(protected_secs)} overlap oneshot sectors {list(oneshot_secs)}"
+            )
+
+        fh.seek(ESP_ONESHOT_OFFSET_BYTES)
+        fh.write(block)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+        fh.seek(ESP_ONESHOT_OFFSET_BYTES)
+        readback = fh.read(ESP_ONESHOT_SIZE_BYTES)
+
+    if readback != block:
+        raise RuntimeError("ESP oneshot local write read-back mismatch")
+    parsed = parse_esp_oneshot_block(readback)
+    if not parsed.get("valid"):
+        raise RuntimeError(f"ESP oneshot read-back failed validation: {parsed!r}")
+    return {
+        "ok": True,
+        "offset_bytes": ESP_ONESHOT_OFFSET_BYTES,
+        "size_bytes": ESP_ONESHOT_SIZE_BYTES,
+        "sequence": parsed["sequence"],
+        "flags": parsed["flags"],
+        "crc32": parsed["crc32"],
+        "esp_sha256": sha256_file(esp_img),
+    }
 
 
 def _now_utc_iso() -> str:
@@ -759,6 +890,68 @@ def trigger_phone_reboot(
     }
 
 
+def trigger_plain_warm_reboot(
+    *,
+    reboot_via: str = "lan-rescue",
+    lan_host: str | None = None,
+    lan_port: int = 8090,
+    adb_bin: str = "adb",
+    serial: str | None = None,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = _default_run_cmd,
+    timeout_s: float = 30.0,
+    env: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Trigger a plain Android warm reboot (zero spmi_sdam1/nvmem dependency)."""
+    if reboot_via not in ("lan-rescue", "adb", "auto"):
+        raise ValueError(f"unsupported reboot_via {reboot_via!r}")
+
+    lan_err: str | None = None
+    if reboot_via in ("lan-rescue", "auto"):
+        lan_cmd = [sys.executable, str(LAN_RESCUE_SCRIPT)]
+        if lan_host:
+            lan_cmd.extend(["--host", lan_host])
+        if lan_port != 8090:
+            lan_cmd.extend(["--port", str(lan_port)])
+        lan_cmd.append("reboot")
+        res = run_cmd(lan_cmd, timeout=timeout_s, env=env)
+        combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+        if res.returncode == 0:
+            return {
+                "ok": True,
+                "trigger_mode": "esp-oneshot",
+                "method": "lan-rescue",
+                "nvmem_touched": False,
+                "rc": res.returncode,
+                "output": combined[:512],
+            }
+        lan_err = f"lan-rescue.py reboot failed (rc={res.returncode}): {combined}"
+        if reboot_via == "lan-rescue":
+            raise RuntimeError(lan_err)
+
+    # Explicit adb or auto fallback: plain `adb shell svc power reboot`
+    base = _adb_base_cmd(adb_bin, serial)
+    adb_cmd = [*base, "shell", "svc power reboot"]
+    adb_res = run_cmd(adb_cmd, timeout=timeout_s, env=env)
+    combined = ((adb_res.stdout or "") + "\n" + (adb_res.stderr or "")).strip()
+    low = combined.lower()
+    # Rebooting severs ADB transport (rc=255/137/1) after svc power reboot starts.
+    if adb_res.returncode not in (0, 1, 137, 255) or any(
+        err_tok in low for err_tok in ("no devices", "device offline", "not found", "permission denied", "error:")
+    ):
+        prefix = f"{lan_err}; fallback " if lan_err else ""
+        raise RuntimeError(
+            f"{prefix}adb shell svc power reboot failed (rc={adb_res.returncode}): {combined}"
+        )
+    return {
+        "ok": True,
+        "trigger_mode": "esp-oneshot",
+        "method": "adb-svc-power-reboot",
+        "nvmem_touched": False,
+        "rc": adb_res.returncode,
+        "output": combined[:512],
+    }
+
+
 def probe_android_lan_8090(host: str, port: int = 8090, timeout: float = 3.0) -> dict[str, Any]:
     """Bounded read-only HTTP GET probe of Android LAN rescue `:8090/status`."""
     url = f"http://{host}:{port}/status"
@@ -899,6 +1092,30 @@ def run_boot(
                 timeout_s=args.timeout_s,
                 allow_small_adt=bool(getattr(args, "allow_small_adt", False)),
             )
+            if args.trigger_mode == "esp-oneshot":
+                oneshot_info = inject_esp_oneshot_block(
+                    esp_img_path,
+                    sequence=getattr(args, "oneshot_sequence", None),
+                )
+                # Re-run full FAT32 verify-fat AFTER injecting offset +4096 ZIZ1SHOT block!
+                vfat_after = _esp_stage().verify_fat32_esp_image(
+                    esp_img_path,
+                    strict_macho=True,
+                    check_unattended=not attended_ok,
+                    require_explicit_dry_flags=not attended_ok,
+                    allow_attended=attended_ok,
+                )
+                if vfat_after["sha256"] != oneshot_info["esp_sha256"]:
+                    raise RuntimeError("ESP SHA-256 changed unexpectedly during post-oneshot verify-fat")
+                esp_info["esp_sha256"] = vfat_after["sha256"]
+                evidence["esp_oneshot"] = {
+                    "offset_bytes": oneshot_info["offset_bytes"],
+                    "size_bytes": oneshot_info["size_bytes"],
+                    "sequence": oneshot_info["sequence"],
+                    "flags": oneshot_info["flags"],
+                    "crc32": oneshot_info["crc32"],
+                    "verify_fat_after_inject": True,
+                }
             evidence["esp_sha256"] = esp_info["esp_sha256"]
             evidence["esp_size_bytes"] = esp_info["esp_size_bytes"]
             evidence["dual_slot"] = esp_info["dual_slot"]
@@ -972,17 +1189,29 @@ def run_boot(
             evidence["changed_chunk_count"] = sync_doc.get("changed_chunk_count")
             evidence["transferred_bytes"] = sync_doc.get("transferred_bytes")
 
-            # One-shot trigger reboot (sdam or recovery)
+            # Trigger warm reboot
             t_boot0 = clock()
-            trig = trigger_phone_reboot(
-                trigger_mode=args.trigger_mode,
-                adb_bin=args.adb_bin,
-                serial=args.serial,
-                use_su=not args.no_su,
-                force_sdam=args.force_sdam,
-                run_cmd=run_cmd,
-                timeout_s=args.trigger_timeout_s,
-            )
+            if args.trigger_mode == "esp-oneshot":
+                trig = trigger_plain_warm_reboot(
+                    reboot_via=getattr(args, "reboot_via", "lan-rescue"),
+                    lan_host=getattr(args, "lan_host", None),
+                    lan_port=getattr(args, "lan_rescue_port", 8090),
+                    adb_bin=args.adb_bin,
+                    serial=args.serial,
+                    run_cmd=run_cmd,
+                    timeout_s=args.trigger_timeout_s,
+                    env=env,
+                )
+            else:
+                trig = trigger_phone_reboot(
+                    trigger_mode=args.trigger_mode,
+                    adb_bin=args.adb_bin,
+                    serial=args.serial,
+                    use_su=not args.no_su,
+                    force_sdam=args.force_sdam,
+                    run_cmd=run_cmd,
+                    timeout_s=args.trigger_timeout_s,
+                )
             evidence["trigger"] = trig
 
             # Wait for iPadOS :8089 via zctl.py wait-boot
@@ -1134,6 +1363,144 @@ def run_return_android(
         return RC_ERR, evidence, evidence_path
 
 
+def run_clear_oneshot(
+    args: argparse.Namespace,
+    *,
+    run_cmd: Callable[..., subprocess.CompletedProcess[str]] = _default_run_cmd,
+    env: dict[str, str] | None = None,
+) -> tuple[int, dict[str, Any], Path]:
+    """Zero out [4096, 8192) inside pinned /data/hackios/esp.img via pinned-raw and verify read-back."""
+    src_root = Path(args.zizhan_src) if getattr(args, "zizhan_src", None) else DEFAULT_SRC
+    run_id = secrets.token_hex(4)
+    evidence_path = args.evidence_out or _default_evidence_path(src_root, run_id)
+    started_at = _now_utc_iso()
+    sync_mod = _esp_sync()
+
+    evidence: dict[str, Any] = {
+        "schema": SCHEMA_VERSION,
+        "action": "clear-oneshot",
+        "run_id": run_id,
+        "started_at": started_at,
+        "finished_at": None,
+        "status": "RUNNING",
+        "dry_run": bool(args.dry_run),
+        "storage_backend": "pinned-raw",
+        "remote_esp_path": args.remote_esp_path,
+        "userdata_dev": args.userdata_dev,
+        "oneshot_offset_bytes": ESP_ONESHOT_OFFSET_BYTES,
+        "oneshot_size_bytes": ESP_ONESHOT_SIZE_BYTES,
+        "expected_phys_offset_bytes": args.expected_phys_offset,
+        "userdata_phys_offset_bytes": None,
+        "cleared_phys_offset_bytes": None,
+        "zero_4k_sha256": ZERO_4K_SHA256,
+        "readback_sha256": None,
+        "verified_zero": False,
+    }
+
+    try:
+        sync_mod.validate_pinned_raw_target(args.remote_esp_path)
+        sync_mod.validate_userdata_block_device(args.userdata_dev)
+        sync_mod.validate_pinalloc_binary_path(args.pinalloc_bin)
+
+        if args.dry_run:
+            evidence["status"] = "DRY_RUN_OK"
+            evidence["finished_at"] = _now_utc_iso()
+            atomic_write_json(evidence_path, evidence)
+            return RC_OK, evidence, evidence_path
+
+        base = _adb_base_cmd(args.adb_bin, args.serial)
+        use_su = not args.no_su
+
+        def _shell_run(script: str) -> subprocess.CompletedProcess[str]:
+            cmd_str = f"su -c {shlex.quote(script)}" if use_su else script
+            return run_cmd([*base, "shell", cmd_str], timeout=args.timeout_s, env=env)
+
+        q_pin = shlex.quote(args.pinalloc_bin)
+        q_esp = shlex.quote(args.remote_esp_path)
+        map_res = _shell_run(f"{q_pin} map {q_esp}")
+        if map_res.returncode != 0:
+            raise RuntimeError(
+                f"pinalloc map failed (rc={map_res.returncode}): "
+                f"{(map_res.stderr or map_res.stdout or '').strip()}"
+            )
+        parsed_map = sync_mod.parse_pinalloc_output(map_res.stdout)
+        if parsed_map.get("pin", 0) < 1:
+            raise RuntimeError(f"remote esp.img is not pinned (pin={parsed_map.get('pin')!r})")
+        extents = parsed_map.get("extents") or []
+        if len(extents) != 1:
+            raise RuntimeError(f"remote esp.img must have 1 contiguous extent, got {len(extents)}")
+        ext0 = extents[0]
+        if int(ext0.get("flags", 0)) & sync_mod.PINALLOC_BAD_EXTENT_FLAGS:
+            raise RuntimeError(f"remote esp.img extent has forbidden flags: 0x{int(ext0['flags']):x}")
+        phys0 = int(ext0["physical"])
+        length = int(ext0["length"])
+        if phys0 < MIB or (phys0 % 4096) != 0:
+            raise RuntimeError(f"invalid pinned physical offset {phys0}")
+        if length < ESP_ONESHOT_OFFSET_BYTES + ESP_ONESHOT_SIZE_BYTES or (length % 4096) != 0:
+            raise RuntimeError(f"invalid pinned extent length {length}")
+        if args.expected_phys_offset is not None and phys0 != args.expected_phys_offset:
+            raise OffsetDriftError(
+                f"PHYSICAL OFFSET DRIFT DETECTED: remote userdata_phys_offset_bytes={phys0} "
+                f"!= --expected-phys-offset={args.expected_phys_offset}; refusing clear-oneshot write"
+            )
+
+        target_phys = phys0 + ESP_ONESHOT_OFFSET_BYTES
+        if not (phys0 <= target_phys and target_phys + ESP_ONESHOT_SIZE_BYTES <= phys0 + length):
+            raise RuntimeError("oneshot clear target out of pinned extent bounds")
+        seek_4k = target_phys // 4096
+        evidence["userdata_phys_offset_bytes"] = phys0
+        evidence["userdata_length_bytes"] = length
+        evidence["cleared_phys_offset_bytes"] = target_phys
+
+        q_dev = shlex.quote(args.userdata_dev)
+        zero_script = (
+            f"dd if=/dev/zero of={q_dev} bs=4096 seek={seek_4k} count=1 conv=notrunc,fsync 2>/dev/null"
+        )
+        wr_res = _shell_run(zero_script)
+        if wr_res.returncode != 0:
+            raise RuntimeError(
+                f"pinned-raw clear-oneshot dd failed (rc={wr_res.returncode}): "
+                f"{(wr_res.stderr or wr_res.stdout or '').strip()}"
+            )
+
+        rb_script = f"dd if={q_dev} bs=4096 skip={seek_4k} count=1 2>/dev/null | sha256sum"
+        rb_res = _shell_run(rb_script)
+        if rb_res.returncode != 0:
+            raise RuntimeError(
+                f"pinned-raw clear-oneshot readback failed (rc={rb_res.returncode}): "
+                f"{(rb_res.stderr or rb_res.stdout or '').strip()}"
+            )
+        got_sha = ""
+        for line in (rb_res.stdout or "").splitlines():
+            parts = line.strip().split()
+            if parts and SHA256_HEX_RE.fullmatch(parts[0].lower()):
+                got_sha = parts[0].lower()
+                break
+        evidence["readback_sha256"] = got_sha or None
+        if got_sha != ZERO_4K_SHA256:
+            raise RuntimeError(
+                f"clear-oneshot read-back SHA-256 mismatch: got {got_sha!r} != expected all-zero {ZERO_4K_SHA256}"
+            )
+
+        evidence["verified_zero"] = True
+        evidence["status"] = "PASS"
+        evidence["finished_at"] = _now_utc_iso()
+        atomic_write_json(evidence_path, evidence)
+        return RC_OK, evidence, evidence_path
+    except OffsetDriftError as exc:
+        evidence["status"] = "REFUSED_OFFSET_DRIFT"
+        evidence["reason"] = str(exc)
+        evidence["finished_at"] = _now_utc_iso()
+        atomic_write_json(evidence_path, evidence)
+        return RC_OFFSET_DRIFT, evidence, evidence_path
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        evidence["status"] = "FAIL"
+        evidence["reason"] = str(exc)
+        evidence["finished_at"] = _now_utc_iso()
+        atomic_write_json(evidence_path, evidence)
+        return RC_ERR, evidence, evidence_path
+
+
 def _add_common_image_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--image", required=True, type=Path, help="Candidate pong-xnu-initial.img or out/stage dir")
     p.add_argument("--known-good-image", type=Path, default=None, help="Optional known-good fallback image/dir")
@@ -1156,7 +1523,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_boot.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
     p_boot.add_argument("--expected-phys-offset", type=_parse_int_arg, default=None,
                         help="Expected userdata physical byte offset for Stage-1 [[block_slice]] (drift -> rc=3)")
-    p_boot.add_argument("--trigger-mode", choices=("sdam", "recovery"), default="sdam")
+    p_boot.add_argument("--trigger-mode", choices=TRIGGER_MODES, default=DEFAULT_TRIGGER_MODE,
+                        help="One-shot trigger channel (default: esp-oneshot at esp.img +4096)")
+    p_boot.add_argument("--oneshot-sequence", type=_parse_int_arg, default=None,
+                        help="Optional explicit sequence number for ZIZ1SHOT control block")
+    p_boot.add_argument("--reboot-via", choices=("lan-rescue", "adb", "auto"), default="lan-rescue",
+                        help="Warm-reboot transport for esp-oneshot mode (default: lan-rescue)")
+    p_boot.add_argument("--lan-host", default=None, help="Optional Android LAN IP for lan-rescue.py reboot")
+    p_boot.add_argument("--lan-rescue-port", type=int, default=8090)
     p_boot.add_argument("--force-sdam", action="store_true", help="Pass --force-sdam to reboot-to-ipados.sh")
     p_boot.add_argument("--fat-size-mib", type=int, default=DEFAULT_FAT_SIZE_MIB)
     p_boot.add_argument("--timeout-s", type=int, default=DEFAULT_STAGE2_TIMEOUT_S)
@@ -1186,6 +1560,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_ret.add_argument("--lan-rescue-port", type=int, default=8090)
     p_ret.add_argument("--lan-wait-timeout-s", type=float, default=30.0)
     p_ret.add_argument("--evidence-out", type=Path, default=None)
+
+    p_clr = sub.add_parser("clear-oneshot", help="Zero out esp.img offset [4096, 8192) via pinned-raw and read-back verify")
+    p_clr.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
+    p_clr.add_argument("--remote-esp-path", default=DEFAULT_REMOTE_ESP_PATH)
+    p_clr.add_argument("--userdata-dev", default=DEFAULT_USERDATA_DEV)
+    p_clr.add_argument("--pinalloc-bin", default=DEFAULT_PINALLOC_BIN)
+    p_clr.add_argument("--expected-phys-offset", type=_parse_int_arg, default=None)
+    p_clr.add_argument("--adb-bin", default="adb")
+    p_clr.add_argument("-s", "--serial", default=None)
+    p_clr.add_argument("--no-su", action="store_true")
+    p_clr.add_argument("--timeout-s", type=float, default=30.0)
+    p_clr.add_argument("--zizhan-src", type=Path, default=None)
+    p_clr.add_argument("--evidence-out", type=Path, default=None)
 
     return ap
 
@@ -1222,6 +1609,15 @@ def main(
 
     if args.cmd == "return-android":
         rc, ev, ev_path = run_return_android(args, run_cmd=run_cmd, probe_lan=probe_lan, env=env)
+        if rc == RC_OK and args.dry_run:
+            print(f"DRY_RUN OK evidence={ev_path}")
+        print(json.dumps(ev, indent=2, sort_keys=True))
+        if rc != RC_OK and ev.get("reason"):
+            print(f"ERROR (rc={rc}): {ev['reason']}", file=sys.stderr)
+        return rc
+
+    if args.cmd == "clear-oneshot":
+        rc, ev, ev_path = run_clear_oneshot(args, run_cmd=run_cmd, env=env)
         if rc == RC_OK and args.dry_run:
             print(f"DRY_RUN OK evidence={ev_path}")
         print(json.dumps(ev, indent=2, sort_keys=True))

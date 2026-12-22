@@ -342,6 +342,7 @@ class BuildM4EspAprimeTests(unittest.TestCase):
             buf1 = io.StringIO()
             with redirect_stdout(buf1):
                 rc1 = self.mod.main([
+                    "--boot-architecture", "inverted-sdam",
                     "--uefi-fd", str(fd_p),
                     "--dtb", str(dtb_p),
                     "--stock-boot", str(stock_p),
@@ -356,6 +357,7 @@ class BuildM4EspAprimeTests(unittest.TestCase):
             self.assertEqual(rc1, 0)
             res1 = json.loads(buf1.getvalue())
             self.assertTrue(res1["ok"])
+            self.assertEqual(res1["boot_architecture"], "inverted-sdam")
             self.assertFalse(res1["contains_xnu"])
             self.assertFalse(res1["force_uefi_rehearsal"])
             self.assertLess(res1["stage1_pongfat_bytes"], 8 * 1024 * 1024)
@@ -365,8 +367,10 @@ class BuildM4EspAprimeTests(unittest.TestCase):
             self.assertEqual(cand_img.stat().st_size, 201_326_592)
             cand_m = json.loads((out_dir / "candidate.manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(cand_m["schema"], "zizhan-m4-esp-aprime-v1")
+            self.assertEqual(cand_m["boot_architecture"], "inverted-sdam")
             self.assertTrue(cand_m["zero_partition_write_enforced"])
             self.assertFalse(cand_m["contains_xnu"])
+            self.assertFalse(cand_m["slice"]["writable"])
             self.assertEqual(cand_m["trigger"]["sdam_cell"], "0x54")
             self.assertEqual(cand_m["trigger"]["sdam_magics"], ["0xa5", "0x5a"])
             self.assertEqual(cand_m["trigger"]["spmi_core_base"], "0x0c400000")
@@ -375,6 +379,7 @@ class BuildM4EspAprimeTests(unittest.TestCase):
             buf2 = io.StringIO()
             with redirect_stdout(buf2):
                 rc2 = self.mod.main([
+                    "--boot-architecture", "inverted-sdam",
                     "--uefi-fd", str(fd_p),
                     "--dtb", str(dtb_p),
                     "--stock-boot", str(stock_p),
@@ -441,6 +446,103 @@ class BuildM4EspAprimeTests(unittest.TestCase):
         src = (ROOT / "tools/zizhan/mac/build-m4-esp-aprime.py").read_text(encoding="utf-8")
         for forbidden in ("fastboot flash", "fastboot boot", "adb ", "dd if=", "lan-rescue"):
             self.assertNotIn(forbidden, src, f"forbidden device command token {forbidden!r} found in packer")
+
+    def test_06_build_m3_handoff_menu_192mib_aprime_image(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="m4-aprime-m3-") as td:
+            base = Path(td)
+            fd_p = base / "SILICIUM_UEFI.fd"
+            dtb_p = base / "zizhan.dtb"
+            stock_p = base / "boot_b.img"
+            efi_p = base / "UniXNU.efi"
+            handoff_p = base / "AndroidHandoff.efi"
+            m3_shim_p = base / "bootshim.bin"
+            fd_p.write_bytes(_make_synthetic_uefi_fd(include_m3_handoff=True))
+            dtb_p.write_bytes(_make_synthetic_dtb())
+            stock_p.write_bytes(_make_synthetic_stock_boot_v4())
+            efi_p.write_bytes(_make_pe_arm64(10, marker=b"block_slice"))
+            handoff_p.write_bytes(_make_pe_arm64(10, marker=b"ANDROID_HANDOFF"))
+            m3_shim_p.write_bytes(_make_fake_prebuilt_shim())
+
+            extra_chain: list[str] = []
+            if not self.shell.has_efi_pe_toolchain():
+                pre_chain = base / "prebuilt-chain.efi"
+                pre_chain.write_bytes(_make_pe_arm64(10))
+                extra_chain = ["--prebuilt-chainloader-efi", str(pre_chain)]
+
+            # Missing --android-handoff-efi or --m3-bootshim-bin or mixing --force-uefi-rehearsal rejected before mkdir
+            out_miss1 = base / "out-miss-handoff"
+            with self.assertRaises(ValueError):
+                self.mod.build_m4_esp_aprime(
+                    uefi_fd=fd_p, dtb=dtb_p, stock_boot=stock_p, stage1_boot_efi=efi_p,
+                    slice_offset=99033808896, slice_length=268435456, out_dir=out_miss1,
+                    boot_architecture="m3-handoff-menu", prebuilt_bootshim_bin=m3_shim_p,
+                )
+            self.assertFalse(out_miss1.exists())
+
+            out_miss2 = base / "out-miss-shim"
+            with self.assertRaises(ValueError):
+                self.mod.build_m4_esp_aprime(
+                    uefi_fd=fd_p, dtb=dtb_p, stock_boot=stock_p, stage1_boot_efi=efi_p,
+                    slice_offset=99033808896, slice_length=268435456, out_dir=out_miss2,
+                    boot_architecture="m3-handoff-menu", android_handoff_efi=handoff_p,
+                )
+            self.assertFalse(out_miss2.exists())
+
+            out_mix = base / "out-mix-rehearsal"
+            with self.assertRaises(ValueError):
+                self.mod.build_m4_esp_aprime(
+                    uefi_fd=fd_p, dtb=dtb_p, stock_boot=stock_p, stage1_boot_efi=efi_p,
+                    slice_offset=99033808896, slice_length=268435456, out_dir=out_mix,
+                    boot_architecture="m3-handoff-menu", android_handoff_efi=handoff_p,
+                    prebuilt_bootshim_bin=m3_shim_p, force_uefi_rehearsal=True,
+                )
+            self.assertFalse(out_mix.exists())
+
+            # Default --boot-architecture is m3-handoff-menu!
+            out_dir = base / "out-m3-handoff"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = self.mod.main([
+                    "--uefi-fd", str(fd_p),
+                    "--dtb", str(dtb_p),
+                    "--stock-boot", str(stock_p),
+                    "--stage1-boot-efi", str(efi_p),
+                    "--android-handoff-efi", str(handoff_p),
+                    "--m3-bootshim-bin", str(m3_shim_p),
+                    "--slice-offset", "99033808896",
+                    "--slice-length", "268435456",
+                    "--out", str(out_dir),
+                    "--manifest-name", "handoff.manifest.json",
+                    *extra_chain,
+                ])
+            self.assertEqual(rc, 0)
+            res = json.loads(buf.getvalue())
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["boot_architecture"], "m3-handoff-menu")
+            self.assertFalse(res["contains_xnu"])
+            self.assertTrue(res["slice"]["writable"])
+            self.assertLess(res["stage1_pongfat_bytes"], 8 * 1024 * 1024)
+
+            out_img = out_dir / "m4-esp-aprime-handoff-candidate.img"
+            self.assertTrue(out_img.is_file())
+            self.assertEqual(out_img.stat().st_size, 201_326_592)
+
+            manifest = json.loads((out_dir / "handoff.manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["boot_architecture"], "m3-handoff-menu")
+            self.assertTrue(manifest["slice"]["writable"])
+            self.assertTrue(manifest["audit"]["writable_slice"])
+            self.assertTrue(manifest["audit"]["has_android_handoff"])
+            self.assertEqual(manifest["trigger"]["mode"], "esp-oneshot")
+            self.assertEqual(manifest["trigger"]["oneshot_offset_bytes"], 4096)
+            self.assertEqual(manifest["trigger"]["magic"], "ZIZ1SHOT")
+            self.assertEqual(manifest["trigger"]["menu_timeout_s"], 10)
+            self.assertEqual(manifest["trigger"]["fallback_efi"], "EFI/UniXNU/AndroidHandoff.efi")
+            self.assertIn("EFI/UniXNU/AndroidHandoff.efi", manifest["audit"]["stage1_files"])
+
+            toml_doc = tomllib.loads(manifest["stage1_pongfat"]["unixnu_toml"])
+            self.assertTrue(toml_doc["block_slice"][0]["writable"])
+            self.assertEqual(toml_doc["block_slice"][0]["offset"], 99033808896)
+            self.assertEqual(toml_doc["block_slice"][0]["length"], 268435456)
 
 
 if __name__ == "__main__":

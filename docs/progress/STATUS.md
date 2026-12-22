@@ -2,7 +2,7 @@
 
 更新：2026-12-22（UTC+8）。本页只留当前有效状态，严格控在一页。
 
-**一句话结论**：PR #91 单次有界 `NO_FASTBOOT` 自救合入后，`v71` + `v103-64g` 通过独立 Carbon 门禁 #11（`UAT-67` `DELIVERY_GATE_PASS`，三波次机器全绿 + `100/100` PNG 目视通过），波次 3 同步完成 `UAT-24`（`IMX766 3/3 LOCKED` `DEVICE_VERIFIED`），`UAT-68` 新 8 核在场有声候选包 `delivery-20261222-v71-v103-attended` 已纯主机离线就绪。
+**一句话结论**：`v71` + `v103-64g` 已通过独立 Carbon 门禁 #11（`UAT-67` `DELIVERY_GATE_PASS`，三波次机器全绿 + `100/100` PNG 目视通过）与 `UAT-24`（`IMX766 3/3 LOCKED` `DEVICE_VERIFIED`），`UAT-68` 候选包 `delivery-20261222-v71-v103-attended` 已离线就绪；`UAT-12` 与单次 `NO_FASTBOOT` 自救已实机验证，M4 免冷静窗 `esp-oneshot` 双启镜像已离线备妥。
 
 ## 推进与门禁纪律
 
@@ -16,8 +16,8 @@
 | 维度 | 证据级别 | 当前状态 |
 | --- | --- | --- |
 | Phase 104 门禁基线 | `DEVICE_VERIFIED` | `v71` + `v103-64g` 独立 Carbon 门禁 #11 `DELIVERY_GATE_PASS`（三波次 `MACHINE_PASS` + `100/100` PNG 目视全绿，`0/13` 红线、`0` 阻塞崩溃）。 |
-| Wi-Fi、远程与自救 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `02:03:7f` 固定 MAC、250 ms 亮标、`zctl.py wait-boot` 与无线重启已签收；PR #91 单次有界 `NO_FASTBOOT` 自救已合入 `main`。 |
-| 双启动与 M4 ESP | `DEVICE_VERIFIED` | `boot_b` 已落盘 8 核双启动菜单；`UAT-10` / `UAT-11` 实机通过（`5.82 MiB` 无内核壳 `0.437 s` 挂载裸 UFS `esp.img` 进 8 核 `v71`）。 |
+| Wi-Fi、远程与自救 | `DEVICE_VERIFIED` | `02:03:7f` 固定 MAC、250 ms 亮标、`zctl.py wait-boot` 与无线重启已签收；`no-fastboot-self-heal.py` 与 `UAT-12`（ADSP 独占 CC，软重置 `delta=0`）已实机验证。 |
+| 双启动与 M4 ESP | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `boot_b` 已落盘 8 核双启动菜单；`UAT-10` / `UAT-11` 实机通过；免冷静窗 M4 `esp-oneshot`（`esp.img +4096` 跳前清零 + `AndroidHandoff`）已离线备妥（`43/43` 单测通过）。 |
 | GPU 与 `DU-176` | `DEVICE_VERIFIED`（底图待续） | 32 槽 `v71` 门禁波次 2/3 BO 峰值 `757–780/1536 MiB`（`fell_back=0`）、`backboardd 568/640`、`WebKit 229/512`、`Photos 221/256` 零拒；`v71` `Maps 512 MiB` 瓦片底图待测。 |
 | 相机、相册与生态 | `DEVICE_VERIFIED` | `OV13B10` 已签收；`UAT-24` `IMX766 C-PHY LOCKED` `3/3`（零 SMMU fault、实拍入库 `Photos 107 -> 108`）实机验真；`18/18` 应用与 `IPA 安装器 v2`（`102` 包已装 `100`）通过。 |
 
@@ -26,10 +26,10 @@
 | 项目 | 状态 | 验收要点 | 下一步动作 |
 | --- | --- | --- | --- |
 | M0–M3 日用与双启动 | `DONE` | Phase 102 人工全项终验通过，`boot_b` 8 核双启动菜单落盘可用。 | 维持稳定回退链，按阶段推进 M4 与扩展回归。 |
-| `UAT-10` / `UAT-11` M4 ESP | `DEVICE_VERIFIED` | 单段连续 `pinned-raw` `esp.img` 与 `5.82 MiB` 无内核壳动态加载 8 核 `v71` 进桌面，`0/13` 红线、`0` 崩溃。 | 保持就绪；配合 `UAT-12` 验证 Type-C CC 软翻转。 |
+| `UAT-10`–`12` 与 M4 免冷静窗 | `DEVICE_VERIFIED` + `HOST_VERIFIED` | `UAT-10`/`11` 裸 UFS 动态引导与 `UAT-12` CC 软探测已实机验真；`esp-boot.py` 与 `m3-handoff-menu` `esp-oneshot` `192 MiB` 镜像已离线就绪。 | 待人工在场经 0 秒冷静窗 `fastbootd` 授权刷入 `boot_b`，彻底免除 42 分钟冷静窗。 |
 | `UAT-67` / `UAT-24` 门禁 #11 | `DELIVERY_GATE_PASS` | 三波次机器全绿（`blocking=0`）+ `100/100` PNG Carbon 目视通过；波次 3 `IMX766 3/3 LOCKED`（`UAT-24` `DEVICE_VERIFIED`）。 | 已结项；新候选包交 `UAT-68` 按需在场体验。 |
 | `UAT-68` 在场有声候选包 | `HOST_VERIFIED`（离线就绪） | `delivery-20261222-v71-v103-attended`（`f8344dfa2ffc…`，`kernel.macho 751be56bb70a…`）防误启 `rc=2` 且审计 `unauthorized=[]`。 | 严禁无人值守引导；按需供人工在场体验，见 [待人工清单](HUMAN_CHECKLIST.md)。 |
-| `UAT-23` / `UAT-12` / `UAT-26..59` | `HOST_VERIFIED`（静音波次待跑） | `v71` `Maps 512 MiB` 静音包、`UAT-12` CC 软翻转与 12 套静音波次执行器均已就绪。 | 下一轮静音实机优先推进 `UAT-23` `Maps 512 MiB` 瓦片底图，再序跑 `UAT-12` 与 `UAT-26..59`。 |
+| `UAT-23` / `UAT-26..59` | `HOST_VERIFIED`（静音波次待跑） | `v71` `Maps 512 MiB` 静音包与 11 套剩余静音波次执行器均已离线就绪。 | 自救冷静窗到期后执行 `UAT-23` `Maps 512 MiB` 有界单次重试，再序跑 `UAT-26..59`。 |
 
 ## 明确停放与不做边界
 

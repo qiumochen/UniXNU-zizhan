@@ -216,6 +216,65 @@ int main(void) {
     assert(zsc_dp_prefix_len(unterminated, sizeof(unterminated), &plen) == -1);
   }
 
+  /* 4. ZizhanEspOneshotBlock: IEEE CRC32, pack/validate, corruption rejection, and LBA geometry */
+  {
+    const uint8_t check_vec[] = {'1','2','3','4','5','6','7','8','9'};
+    assert(zsc_crc32_ieee(check_vec, sizeof(check_vec)) == 0xCBF43926u);
+    assert(zsc_crc32_ieee(NULL, 0u) == 0u);
+
+    uint8_t blk[4096];
+    assert(zsc_oneshot_pack(NULL, sizeof(blk), ZSC_ONESHOT_FLAG_AUTO_BOOT, 1ULL) == -1);
+    assert(zsc_oneshot_pack(blk, 4095u, ZSC_ONESHOT_FLAG_AUTO_BOOT, 1ULL) == -1);
+    assert(zsc_oneshot_pack(blk, sizeof(blk), ZSC_ONESHOT_FLAG_AUTO_BOOT, 42ULL) == 0);
+
+    uint32_t out_flags = 0u;
+    uint64_t out_seq = 0ULL;
+    assert(zsc_oneshot_validate(blk, sizeof(blk), &out_flags, &out_seq) == 1);
+    assert(out_flags == ZSC_ONESHOT_FLAG_AUTO_BOOT);
+    assert(out_seq == 42ULL);
+    assert(zsc_buffer_is_all_zero(blk, sizeof(blk)) == 0);
+
+    /* Short buffer / NULL rejected */
+    assert(zsc_oneshot_validate(NULL, sizeof(blk), NULL, NULL) == 0);
+    assert(zsc_oneshot_validate(blk, 4095u, NULL, NULL) == 0);
+
+    /* Single-bit corruption in magic, version, flags, sequence, or crc32 MUST fail validation */
+    for (size_t i = 0; i < 28u; ++i) {
+      blk[i] ^= 0x01u;
+      assert(zsc_oneshot_validate(blk, sizeof(blk), NULL, NULL) == 0);
+      blk[i] ^= 0x01u;
+    }
+
+    /* flags bit 0 == 0 (valid CRC, auto_boot not set) MUST NOT trigger auto-boot */
+    assert(zsc_oneshot_pack(blk, sizeof(blk), 0u, 99ULL) == 0);
+    assert(zsc_oneshot_validate(blk, sizeof(blk), NULL, NULL) == 0);
+
+    /* All-zero block MUST NOT trigger auto-boot and passes zsc_buffer_is_all_zero */
+    memset(blk, 0, sizeof(blk));
+    assert(zsc_buffer_is_all_zero(blk, sizeof(blk)) == 1);
+    assert(zsc_oneshot_validate(blk, sizeof(blk), NULL, NULL) == 0);
+    blk[4095] = 0x01u;
+    assert(zsc_buffer_is_all_zero(blk, sizeof(blk)) == 0);
+
+    /* Block geometry conversion for 4096-byte and 512-byte sectors + boundary checks */
+    uint64_t lba = 0ULL, blocks = 0ULL;
+    assert(zsc_oneshot_block_geometry(4096u, 65535ULL, &lba, &blocks) == 0);
+    assert(lba == 1ULL && blocks == 1ULL);
+    assert(zsc_oneshot_block_geometry(4096u, 1ULL, &lba, &blocks) == 0);
+    assert(zsc_oneshot_block_geometry(4096u, 0ULL, &lba, &blocks) == -1);
+
+    assert(zsc_oneshot_block_geometry(512u, 524287ULL, &lba, &blocks) == 0);
+    assert(lba == 8ULL && blocks == 8ULL);
+    assert(zsc_oneshot_block_geometry(512u, 15ULL, &lba, &blocks) == 0);
+    assert(zsc_oneshot_block_geometry(512u, 14ULL, &lba, &blocks) == -1);
+
+    /* Invalid / non-divisor / oversized block sizes rejected */
+    assert(zsc_oneshot_block_geometry(0u, 100ULL, &lba, &blocks) == -1);
+    assert(zsc_oneshot_block_geometry(300u, 100ULL, &lba, &blocks) == -1);
+    assert(zsc_oneshot_block_geometry(8192u, 100ULL, &lba, &blocks) == -1);
+    assert(zsc_oneshot_block_geometry(4096u, 100ULL, NULL, &blocks) == -1);
+  }
+
   printf("ZSC_ASAN_OK\n");
   return 0;
 }
@@ -247,7 +306,7 @@ class BuildM4SliceShellTests(unittest.TestCase):
             self.assertEqual(info["sha256"], hashlib.sha256(raw).hexdigest())
 
     def test_slice_chainloader_device_path_logic_host_asan_ubsan(self):
-        cc = shutil.which("clang") or "/usr/bin/clang"
+        cc = "/usr/bin/clang" if Path("/usr/bin/clang").is_file() else (shutil.which("clang") or "/usr/bin/clang")
         with tempfile.TemporaryDirectory(prefix="zsc-asan-") as td:
             base = Path(td)
             harness = base / "test_zsc.c"
@@ -393,6 +452,34 @@ class BuildM4SliceShellTests(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", v2_img, 40)[0], 2)
             self.assertIn(b"\xd0\x0d\xfe\xed", v2_img)
             self.assertIn(b"DTBO" * 16, v2_img)
+
+            # 4. Optional --writable-slice and --android-handoff-efi support
+            handoff_efi = base / "AndroidHandoff.efi"
+            handoff_efi.write_bytes(_make_pe_arm64(10, fill=b"\x99"))
+            out_rw = base / "out-rw-handoff"
+            buf_rw = io.StringIO()
+            with redirect_stdout(buf_rw):
+                rc_rw = mod.main([
+                    "--boot-template", str(boot_v4),
+                    "--slice-offset", "16777216",
+                    "--slice-length", "268435456",
+                    "--writable-slice",
+                    "--stage1-boot-efi", str(stage1_boot_efi),
+                    "--android-handoff-efi", str(handoff_efi),
+                    "--no-auto-boot-efi",
+                    "--out", str(out_rw),
+                    *cli_extra_args,
+                ])
+            self.assertEqual(rc_rw, 0)
+            rw_out = json.loads(buf_rw.getvalue())
+            self.assertTrue(rw_out["slice"]["writable"])
+            self.assertTrue(rw_out["android_handoff_included"])
+            rw_manifest = json.loads((out_rw / "m4-slice-shell-manifest.json").read_text(encoding="utf-8"))
+            rw_toml = tomllib.loads(rw_manifest["stage1_unixnu_toml"])
+            self.assertTrue(rw_toml["block_slice"][0]["writable"])
+            rw_fat_files = mod.inspect_fat_image_bytes((out_rw / "stage1-fat.img").read_bytes())
+            self.assertIn("EFI/UniXNU/AndroidHandoff.efi", rw_fat_files)
+            self.assertEqual(rw_fat_files["EFI/UniXNU/AndroidHandoff.efi"], handoff_efi.read_bytes())
 
 
 if __name__ == "__main__":
